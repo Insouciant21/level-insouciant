@@ -8,6 +8,17 @@ export const tokenSettings = z.object({
   days: z.coerce.number().int().min(1).max(365),
 })
 
+export const tokenUpdateSettings = z
+  .object({
+    id: z.string().trim().min(1),
+    access: z.enum(["READ", "DRAFT", "PUBLISH"]).optional(),
+    days: z.coerce.number().int().min(1).max(365).optional(),
+  })
+  .refine(
+    (value) => value.access !== undefined || value.days !== undefined,
+    { message: "NO_CHANGES" }
+  )
+
 function digest(secret: string) {
   return createHash("sha256").update(secret).digest("hex")
 }
@@ -66,4 +77,42 @@ export async function revokeAgentToken(ownerId: string, id: string) {
     data: { revokedAt: new Date() },
   })
   return result.count > 0
+}
+
+export async function updateAgentToken(
+  ownerId: string,
+  input: z.infer<typeof tokenUpdateSettings>
+) {
+  const existing = await prisma.agentToken.findFirst({
+    where: { id: input.id, ownerId },
+    select: { id: true, revokedAt: true },
+  })
+
+  if (!existing) {
+    return { status: "not_found" as const }
+  }
+
+  if (existing.revokedAt !== null) {
+    return { status: "revoked" as const }
+  }
+
+  const token = await prisma.agentToken.update({
+    where: { id: existing.id },
+    data: {
+      ...(input.access !== undefined ? { access: input.access } : {}),
+      ...(input.days !== undefined
+        ? { expiresAt: new Date(Date.now() + input.days * 86_400_000) }
+        : {}),
+    },
+    select: {
+      id: true,
+      name: true,
+      access: true,
+      createdAt: true,
+      expiresAt: true,
+      revokedAt: true,
+    },
+  })
+
+  return { status: "updated" as const, token }
 }

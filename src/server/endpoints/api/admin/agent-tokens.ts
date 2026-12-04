@@ -4,6 +4,8 @@ import {
   listAgentTokens,
   revokeAgentToken,
   tokenSettings,
+  tokenUpdateSettings,
+  updateAgentToken,
 } from "@/lib/agent-tokens"
 
 export async function GET() {
@@ -35,4 +37,26 @@ export async function DELETE(request: Request) {
   return revoked
     ? Response.json({ ok: true })
     : Response.json({ error: "TOKEN_NOT_FOUND" }, { status: 404 })
+}
+
+export async function PATCH(request: Request) {
+  const admin = await getCurrentAdmin()
+  if (!admin) return Response.json({ error: "AUTH_REQUIRED" }, { status: 401 })
+
+  const input = tokenUpdateSettings.safeParse(
+    await request.json().catch(() => null)
+  )
+  if (!input.success) {
+    return Response.json({ error: "INVALID_TOKEN_SETTINGS" }, { status: 400 })
+  }
+
+  const result = await updateAgentToken(admin.id, input.data)
+  if (result.status === "not_found") {
+    return Response.json({ error: "TOKEN_NOT_FOUND" }, { status: 404 })
+  }
+  if (result.status === "revoked") {
+    return Response.json({ error: "TOKEN_REVOKED" }, { status: 409 })
+  }
+
+  return Response.json(result.token)
 }
