@@ -1,0 +1,1 @@
+ALTER TABLE "AgentToken" ALTER COLUMN "expiresAt" DROP NOT NULL;

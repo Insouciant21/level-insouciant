@@ -27,7 +27,7 @@ beforeEach(() => {
 })
 
 describe("POST /api/admin/agent-tokens", () => {
-  it("passes custom days when creating a token", async () => {
+  it("passes custom days or null (never-expiring) when creating a token", async () => {
     vi.mocked(issueAgentToken).mockResolvedValue("li_secret")
 
     const response = await POST(
@@ -46,6 +46,24 @@ describe("POST /api/admin/agent-tokens", () => {
       name: "ChatGPT",
       access: "PUBLISH",
       days: 180,
+    })
+
+    const neverResponse = await POST(
+      new Request("http://localhost/api/admin/agent-tokens", {
+        method: "POST",
+        body: JSON.stringify({
+          name: "Permanent",
+          access: "READ",
+          days: null,
+        }),
+      })
+    )
+
+    expect(neverResponse.status).toBe(201)
+    expect(issueAgentToken).toHaveBeenLastCalledWith("admin-1", {
+      name: "Permanent",
+      access: "READ",
+      days: null,
     })
   })
 })
@@ -126,5 +144,23 @@ describe("PATCH /api/admin/agent-tokens", () => {
       days: 90,
     })
     expect(await response.json()).toEqual(updated)
+
+    const permanent = { ...updated, expiresAt: null }
+    vi.mocked(updateAgentToken).mockResolvedValueOnce({
+      status: "updated",
+      token: permanent as never,
+    })
+    const neverResponse = await PATCH(
+      new Request("http://localhost/api/admin/agent-tokens", {
+        method: "PATCH",
+        body: JSON.stringify({ id: "tok-1", days: null }),
+      })
+    )
+    expect(neverResponse.status).toBe(200)
+    expect(updateAgentToken).toHaveBeenLastCalledWith("admin-1", {
+      id: "tok-1",
+      days: null,
+    })
+    expect(await neverResponse.json()).toEqual(permanent)
   })
 })

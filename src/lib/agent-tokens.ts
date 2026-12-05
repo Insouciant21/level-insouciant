@@ -2,17 +2,22 @@ import { createHash, randomBytes } from "node:crypto"
 import { z } from "zod"
 import { prisma } from "@/lib/prisma"
 
+const validDaysSchema = z.union([
+  z.null(),
+  z.coerce.number().int().min(1).max(365),
+])
+
 export const tokenSettings = z.object({
   name: z.string().trim().min(1).max(80),
   access: z.enum(["READ", "DRAFT", "PUBLISH"]),
-  days: z.coerce.number().int().min(1).max(365),
+  days: validDaysSchema,
 })
 
 export const tokenUpdateSettings = z
   .object({
     id: z.string().trim().min(1),
     access: z.enum(["READ", "DRAFT", "PUBLISH"]).optional(),
-    days: z.coerce.number().int().min(1).max(365).optional(),
+    days: validDaysSchema.optional(),
   })
   .refine(
     (value) => value.access !== undefined || value.days !== undefined,
@@ -21,6 +26,10 @@ export const tokenUpdateSettings = z
 
 function digest(secret: string) {
   return createHash("sha256").update(secret).digest("hex")
+}
+
+function resolveExpiresAt(days: number | null): Date | null {
+  return days === null ? null : new Date(Date.now() + days * 86_400_000)
 }
 
 export async function issueAgentToken(
@@ -34,7 +43,7 @@ export async function issueAgentToken(
       name: settings.name,
       access: settings.access,
       digest: digest(secret),
-      expiresAt: new Date(Date.now() + settings.days * 86_400_000),
+      expiresAt: resolveExpiresAt(settings.days),
     },
   })
   return secret
@@ -49,7 +58,7 @@ export async function authenticateAgent(request: Request) {
     where: {
       digest: digest(match[1]),
       revokedAt: null,
-      expiresAt: { gt: new Date() },
+      OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
       owner: { role: "ADMIN" },
     },
     select: { id: true, name: true, access: true, ownerId: true },
@@ -101,7 +110,7 @@ export async function updateAgentToken(
     data: {
       ...(input.access !== undefined ? { access: input.access } : {}),
       ...(input.days !== undefined
-        ? { expiresAt: new Date(Date.now() + input.days * 86_400_000) }
+        ? { expiresAt: resolveExpiresAt(input.days) }
         : {}),
     },
     select: {

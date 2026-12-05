@@ -33,7 +33,7 @@ it("requires an active credential belonging to a current administrator", async (
     expect.objectContaining({
       where: expect.objectContaining({
         revokedAt: null,
-        expiresAt: { gt: expect.any(Date) },
+        OR: [{ expiresAt: null }, { expiresAt: { gt: expect.any(Date) } }],
         owner: { role: "ADMIN" },
       }),
     })

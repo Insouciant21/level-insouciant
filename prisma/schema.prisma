@@ -58,7 +58,7 @@ model AgentToken {
   digest    String      @unique
   access    AgentAccess @default(DRAFT)
   createdAt DateTime    @default(now())
-  expiresAt DateTime
+  expiresAt DateTime?
   revokedAt DateTime?
 
   @@index([ownerId, createdAt])

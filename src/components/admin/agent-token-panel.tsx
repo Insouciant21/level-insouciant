@@ -8,14 +8,14 @@ type AgentToken = {
   id: string
   name: string
   access: "READ" | "DRAFT" | "PUBLISH"
-  expiresAt: string
+  expiresAt: string | null
   revokedAt: string | null
 }
 
 const accessLabels = { READ: "只读", DRAFT: "读写草稿", PUBLISH: "可发布" }
 const presetDayOptions = [7, 30, 90, 180, 365] as const
 
-type ExpiryPresetValue = `${(typeof presetDayOptions)[number]}` | "custom"
+type ExpiryPresetValue = "never" | `${(typeof presetDayOptions)[number]}` | "custom"
 type EditExpiryOption = "keep" | ExpiryPresetValue
 
 function parseValidDays(raw: string): number | null {
@@ -56,12 +56,14 @@ export function AgentTokenPanel() {
   }, [])
 
   const createDays =
-    expiryPreset === "custom"
-      ? parseValidDays(customDays)
-      : Number(expiryPreset)
+    expiryPreset === "never"
+      ? null
+      : expiryPreset === "custom"
+        ? parseValidDays(customDays)
+        : Number(expiryPreset)
 
   async function create() {
-    if (createDays === null) {
+    if (expiryPreset === "custom" && createDays === null) {
       setError("有效期需为 1 到 365 之间的整数天数")
       return
     }
@@ -97,17 +99,22 @@ export function AgentTokenPanel() {
     const nextDays =
       editExpiryOption === "keep"
         ? undefined
-        : editExpiryOption === "custom"
-          ? parseValidDays(editCustomDays)
-          : Number(editExpiryOption)
+        : editExpiryOption === "never"
+          ? null
+          : editExpiryOption === "custom"
+            ? parseValidDays(editCustomDays)
+            : Number(editExpiryOption)
 
-    if (nextDays === null) {
+    if (editExpiryOption === "custom" && nextDays === null) {
       setError("有效期需为 1 到 365 之间的整数天数")
       return
     }
 
     const accessChanged = editAccess !== token.access
-    if (!accessChanged && nextDays === undefined) {
+    const expiryChanged =
+      nextDays !== undefined &&
+      !(nextDays === null && token.expiresAt === null)
+    if (!accessChanged && !expiryChanged) {
       setEditingId(null)
       return
     }
@@ -122,7 +129,7 @@ export function AgentTokenPanel() {
         body: JSON.stringify({
           id: token.id,
           ...(accessChanged ? { access: editAccess } : {}),
-          ...(nextDays !== undefined ? { days: nextDays } : {}),
+          ...(expiryChanged ? { days: nextDays } : {}),
         }),
       })
       const data = (await response.json().catch(() => null)) as
@@ -167,7 +174,7 @@ export function AgentTokenPanel() {
   }
 
   const editPreviewDays =
-    editExpiryOption === "keep"
+    editExpiryOption === "keep" || editExpiryOption === "never"
       ? null
       : editExpiryOption === "custom"
         ? parseValidDays(editCustomDays)
@@ -232,13 +239,18 @@ export function AgentTokenPanel() {
                 {daysOption} 天
               </option>
             ))}
+            <option value="never">永不过期</option>
             <option value="custom">自定义天数</option>
           </select>
         </div>
         <Button
           type="button"
           onClick={() => void create()}
-          disabled={busy || !name.trim() || createDays === null}
+          disabled={
+            busy ||
+            !name.trim() ||
+            (expiryPreset === "custom" && createDays === null)
+          }
         >
           <Plus />
           创建令牌
@@ -293,7 +305,9 @@ export function AgentTokenPanel() {
         {tokens.map((token) => {
           const isRevoked = token.revokedAt !== null
           const isExpired =
-            !isRevoked && new Date(token.expiresAt).getTime() <= Date.now()
+            !isRevoked &&
+            token.expiresAt !== null &&
+            new Date(token.expiresAt).getTime() <= Date.now()
           const isEditing = editingId === token.id
           const isSaving = savingId === token.id
 
@@ -314,9 +328,11 @@ export function AgentTokenPanel() {
                   <span className={isExpired ? "text-[#f08b81]" : undefined}>
                     {isRevoked
                       ? "已撤销"
-                      : isExpired
-                        ? `已过期（${new Date(token.expiresAt).toLocaleDateString("zh-CN")}）`
-                        : `至 ${new Date(token.expiresAt).toLocaleDateString("zh-CN")}`}
+                      : token.expiresAt === null
+                        ? "永不过期"
+                        : isExpired
+                          ? `已过期（${new Date(token.expiresAt).toLocaleDateString("zh-CN")}）`
+                          : `至 ${new Date(token.expiresAt).toLocaleDateString("zh-CN")}`}
                   </span>
                   {!isRevoked ? (
                     <>
@@ -393,6 +409,7 @@ export function AgentTokenPanel() {
                           自今日起 {daysOption} 天
                         </option>
                       ))}
+                      <option value="never">永不过期</option>
                       <option value="custom">自定义天数</option>
                     </select>
                   </div>
@@ -432,7 +449,11 @@ export function AgentTokenPanel() {
                       取消
                     </Button>
                   </div>
-                  {editPreviewDays !== null ? (
+                  {editExpiryOption === "never" ? (
+                    <p className="text-xs text-white/60 sm:col-span-3">
+                      新到期状态：永不过期
+                    </p>
+                  ) : editPreviewDays !== null ? (
                     <p className="text-xs text-white/60 sm:col-span-3">
                       新到期日期：{previewExpiryDate(editPreviewDays)}
                     </p>

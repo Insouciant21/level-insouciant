@@ -31,11 +31,19 @@ afterEach(() => {
 })
 
 describe("agent tokens service", () => {
-  it("validates token creation and update settings", () => {
+  it("validates token creation and update settings including never-expiring", () => {
     expect(
       tokenSettings.safeParse({ name: "ChatGPT", access: "DRAFT", days: 30 })
         .success
     ).toBe(true)
+    expect(
+      tokenSettings.safeParse({ name: "ChatGPT", access: "DRAFT", days: null })
+        .success
+    ).toBe(true)
+    expect(
+      tokenSettings.safeParse({ name: "ChatGPT", access: "DRAFT", days: 0 })
+        .success
+    ).toBe(false)
     expect(
       tokenSettings.safeParse({ name: "ChatGPT", access: "DRAFT", days: 400 })
         .success
@@ -48,9 +56,12 @@ describe("agent tokens service", () => {
     expect(
       tokenUpdateSettings.safeParse({ id: "tok-1", days: 180 }).success
     ).toBe(true)
+    expect(
+      tokenUpdateSettings.safeParse({ id: "tok-1", days: null }).success
+    ).toBe(true)
   })
 
-  it("issues a token using the requested validity days", async () => {
+  it("issues a token using the requested validity days or never-expiring", async () => {
     vi.mocked(prisma.agentToken.create).mockResolvedValue({} as never)
 
     const secret = await issueAgentToken("admin-1", {
@@ -68,9 +79,23 @@ describe("agent tokens service", () => {
         expiresAt: new Date("2027-01-03T00:00:00.000Z"),
       }),
     })
+
+    await issueAgentToken("admin-1", {
+      name: "Permanent",
+      access: "READ",
+      days: null,
+    })
+    expect(prisma.agentToken.create).toHaveBeenLastCalledWith({
+      data: expect.objectContaining({
+        ownerId: "admin-1",
+        name: "Permanent",
+        access: "READ",
+        expiresAt: null,
+      }),
+    })
   })
 
-  it("updates access and expiration for an active token", async () => {
+  it("updates access and expiration including setting never-expiring", async () => {
     const updated = {
       id: "tok-1",
       name: "ChatGPT",
@@ -83,7 +108,7 @@ describe("agent tokens service", () => {
       id: "tok-1",
       revokedAt: null,
     } as never)
-    vi.mocked(prisma.agentToken.update).mockResolvedValue(updated as never)
+    vi.mocked(prisma.agentToken.update).mockResolvedValueOnce(updated as never)
 
     const result = await updateAgentToken("admin-1", {
       id: "tok-1",
@@ -107,6 +132,30 @@ describe("agent tokens service", () => {
       },
     })
     expect(result).toEqual({ status: "updated", token: updated })
+
+    const permanent = { ...updated, expiresAt: null }
+    vi.mocked(prisma.agentToken.update).mockResolvedValueOnce(
+      permanent as never
+    )
+    const permanentResult = await updateAgentToken("admin-1", {
+      id: "tok-1",
+      days: null,
+    })
+    expect(prisma.agentToken.update).toHaveBeenLastCalledWith({
+      where: { id: "tok-1" },
+      data: {
+        expiresAt: null,
+      },
+      select: {
+        id: true,
+        name: true,
+        access: true,
+        createdAt: true,
+        expiresAt: true,
+        revokedAt: true,
+      },
+    })
+    expect(permanentResult).toEqual({ status: "updated", token: permanent })
   })
 
   it("rejects updates for missing or revoked tokens", async () => {
