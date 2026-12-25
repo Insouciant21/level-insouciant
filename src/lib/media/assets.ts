@@ -22,7 +22,12 @@ import {
 import { prisma } from "@/lib/prisma"
 import { invalidatePublicPages } from "@/server/public-page-cache"
 import { canonicalizeAssetUrl } from "@/lib/media/reference-sync"
-import { removeImageReferences } from "@/lib/media/references"
+import {
+  articleForMediaSelect,
+  buildArticleRewrites,
+  finalizeRemotePurgedAsset,
+  isPrismaRecordNotFound,
+} from "@/lib/media/purge-cleanup"
 import {
   normalizeMediaServiceError,
   REMOTE_DELETING_LEASE_MS,
@@ -94,42 +99,6 @@ export type DeleteMediaResult = {
   affectedArticleCount: number
   cachePurged?: boolean | null
 }
-
-type ArticleForMedia = Pick<
-  Article,
-  | "id"
-  | "slug"
-  | "title"
-  | "desc"
-  | "category"
-  | "tags"
-  | "content"
-  | "cover"
-  | "draft"
-  | "publishedAt"
-> & {
-  version?: string
-}
-
-type ArticleRewrite = {
-  article: ArticleForMedia
-  content: string
-  cover: string | null
-}
-
-const articleForMediaSelect = {
-  id: true,
-  version: true,
-  slug: true,
-  title: true,
-  desc: true,
-  category: true,
-  tags: true,
-  content: true,
-  cover: true,
-  draft: true,
-  publishedAt: true,
-} as const
 
 const localListableAssetStatuses: MediaAssetStatus[] = [
   "ACTIVE",
@@ -226,9 +195,27 @@ export async function listMediaAssets(
       : localListableAssetStatuses
 
   const where: Prisma.MediaAssetWhereInput = {
-    status: {
-      in: listableStatuses,
-    },
+    ...(backend === "remote"
+      ? {
+          OR: [
+            {
+              status: {
+                in: listableStatuses,
+              },
+            },
+            {
+              status: "DELETED",
+              articleReferences: {
+                some: {},
+              },
+            },
+          ],
+        }
+      : {
+          status: {
+            in: listableStatuses,
+          },
+        }),
     ...(normalizedQuery
       ? {
           displayName: {
@@ -497,50 +484,6 @@ export async function restoreMediaAsset(
   })
 }
 
-async function buildArticleRewrites(
-  asset: MediaAssetRecord,
-  articles: ArticleForMedia[]
-): Promise<ArticleRewrite[]> {
-  return articles.flatMap((article) => {
-    let rewrittenContent: string
-
-    try {
-      rewrittenContent = removeImageReferences(
-        article.content,
-        asset.publicUrl
-      ).source
-    } catch {
-      throw new Error("MEDIA_REFERENCE_REWRITE_FAILED")
-    }
-
-    const coverMatches =
-      article.cover !== null &&
-      canonicalizeAssetUrl(article.cover) ===
-        canonicalizeAssetUrl(asset.publicUrl)
-
-    if (rewrittenContent === article.content && !coverMatches) {
-      return []
-    }
-
-    return [
-      {
-        article,
-        content: rewrittenContent,
-        cover: coverMatches ? null : article.cover,
-      },
-    ]
-  })
-}
-
-function isPrismaRecordNotFound(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    (error as { code?: unknown }).code === "P2025"
-  )
-}
-
 function normalizePurgeWorkerError(error: unknown): Error {
   if (
     error instanceof MediaServiceError &&
@@ -561,171 +504,6 @@ function isExplicitPreR2PurgeRejection(code: string): boolean {
     code === "MEDIA_ASSET_VERSION_CONFLICT" ||
     code === "MEDIA_ASSET_NOT_AVAILABLE"
   )
-}
-
-/**
- * After Worker has authoritatively confirmed `DELETED`, rewrite any linked articles
- * with Article.version CAS (retrying on concurrent version rotations such as
- * setArticleDraftState or a sibling image purge), remove ArticleMediaReference rows,
- * and mark the local MediaAsset tombstone as `DELETED`.
- */
-async function finalizeRemotePurgedAsset(input: {
-  id: string
-  asset: MediaAssetRecord
-  expectedVersion: number
-  claimTime: Date | null
-  editorUserId: string | null
-  cachePurged?: boolean | null
-}): Promise<DeleteMediaResult> {
-  const { id, asset, expectedVersion, claimTime, editorUserId, cachePurged } =
-    input
-  const maxAttempts = 4
-  let rewrittenCount = 0
-
-  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    const linkedArticles = await prisma.article.findMany({
-      where: {
-        mediaReferences: {
-          some: {
-            mediaAssetId: id,
-          },
-        },
-      },
-      select: articleForMediaSelect,
-    })
-
-    const rewritable: ArticleRewrite[] = []
-    const unrewritableArticleIds = new Set<string>()
-    for (const linked of linkedArticles) {
-      try {
-        const [rewrite] = await buildArticleRewrites(asset, [linked])
-        if (rewrite) {
-          rewritable.push(rewrite)
-        }
-      } catch {
-        unrewritableArticleIds.add(linked.id)
-      }
-    }
-
-    let versionConflict = false
-    await prisma.$transaction(async (tx) => {
-      for (const rewrite of rewritable) {
-        const hasVersion = typeof rewrite.article.version === "string"
-        let updated: Article
-        try {
-          updated = await tx.article.update({
-            where: hasVersion
-              ? { id: rewrite.article.id, version: rewrite.article.version }
-              : { id: rewrite.article.id },
-            data: {
-              content: rewrite.content,
-              cover: rewrite.cover,
-              searchDocument: buildSearchDocument({
-                title: rewrite.article.title,
-                desc: rewrite.article.desc,
-                category: rewrite.article.category,
-                tags: rewrite.article.tags,
-                content: rewrite.content,
-              }),
-              ...(editorUserId ? { lastEditedByUserId: editorUserId } : {}),
-            },
-          })
-        } catch (error) {
-          if (isPrismaRecordNotFound(error)) {
-            versionConflict = true
-            throw new Error("RETRY_FINALIZE_ARTICLE_VERSION", { cause: error })
-          }
-          throw error
-        }
-
-        await createArticleRevisionSnapshot(
-          tx,
-          updated,
-          editorUserId ?? asset.uploadedByUserId ?? null,
-          `Media asset permanently deleted: ${asset.displayName}`
-        )
-      }
-
-      if (unrewritableArticleIds.size > 0) {
-        await tx.articleMediaReference.deleteMany({
-          where: {
-            mediaAssetId: id,
-            articleId: { notIn: [...unrewritableArticleIds] },
-          },
-        })
-      } else {
-        await tx.articleMediaReference.deleteMany({
-          where: { mediaAssetId: id },
-        })
-      }
-
-      const now = new Date()
-      const txMedia = tx.mediaAsset as typeof tx.mediaAsset & {
-        updateMany?: typeof tx.mediaAsset.updateMany
-      }
-      if (typeof txMedia.updateMany === "function") {
-        await txMedia.updateMany({
-          where: claimTime
-            ? {
-                id,
-                status: "DELETING",
-                remoteVersion: expectedVersion,
-                updatedAt: claimTime,
-              }
-            : { id, status: { not: "DELETED" } },
-          data: {
-            status: "DELETED",
-            remoteVersion: Math.max(asset.remoteVersion, expectedVersion + 1),
-            deletedAt: now,
-            syncedAt: now,
-          },
-        })
-      } else {
-        await tx.mediaAsset.update({
-          where: { id },
-          data: {
-            status: "DELETED",
-            remoteVersion: Math.max(asset.remoteVersion, expectedVersion + 1),
-            deletedAt: now,
-            syncedAt: now,
-          },
-        })
-      }
-    }).catch((error: unknown) => {
-      if (
-        versionConflict &&
-        error instanceof Error &&
-        error.message === "RETRY_FINALIZE_ARTICLE_VERSION" &&
-        attempt < maxAttempts - 1
-      ) {
-        return
-      }
-      if (
-        versionConflict &&
-        error instanceof Error &&
-        error.message === "RETRY_FINALIZE_ARTICLE_VERSION"
-      ) {
-        throw new Error("ARTICLE_VERSION_CONFLICT", { cause: error })
-      }
-      throw error
-    })
-
-    if (!versionConflict) {
-      rewrittenCount = rewritable.length
-      break
-    }
-  }
-
-  if (rewrittenCount > 0) {
-    invalidatePublicPages()
-  }
-
-  return {
-    assetId: id,
-    status: "DELETED",
-    affectedArticleCount: rewrittenCount,
-    ...(cachePurged !== undefined ? { cachePurged } : {}),
-  }
 }
 
 export async function deleteMediaAsset(
@@ -849,6 +627,9 @@ export async function deleteMediaAsset(
     })
     await buildArticleRewrites(projectedAsset, linkedArticles)
     const expectedArticleIds = new Set(linkedArticles.map((a) => a.id))
+    const expectedVersionByArticleId = new Map(
+      linkedArticles.map((a) => [a.id, a.version])
+    )
     const canonicalUrl = canonicalizeAssetUrl(projectedAsset.publicUrl)
     const urlCandidates = canonicalUrl.endsWith("://")
       ? [canonicalUrl]
@@ -910,6 +691,23 @@ export async function deleteMediaAsset(
         for (const ref of currentRefs) {
           if (!expectedArticleIds.has(ref.articleId)) {
             throw new Error("ARTICLE_VERSION_CONFLICT")
+          }
+        }
+        if (currentRefs.length > 0 && txWithOptional.article?.findMany) {
+          const currentLinked = await txWithOptional.article.findMany({
+            where: { id: { in: currentRefs.map((ref) => ref.articleId) } },
+            select: articleForMediaSelect,
+          })
+          for (const currentArticle of currentLinked ?? []) {
+            const expectedVersion = expectedVersionByArticleId.get(
+              currentArticle.id
+            )
+            if (
+              typeof expectedVersion === "string" &&
+              currentArticle.version !== expectedVersion
+            ) {
+              await buildArticleRewrites(projectedAsset, [currentArticle])
+            }
           }
         }
       }
@@ -1169,6 +967,40 @@ export async function retryMediaAssetDeletion(
       throw new Error("MEDIA_ASSET_NOT_FOUND")
     }
 
+    const canonicalUrl = canonicalizeAssetUrl(asset.publicUrl)
+    const urlCandidates = canonicalUrl.endsWith("://")
+      ? [canonicalUrl]
+      : [canonicalUrl, `${canonicalUrl}/`]
+
+    if (asset.status === "DELETED") {
+      const prismaWithRefs = prisma as typeof prisma & {
+        articleMediaReference?: typeof prisma.articleMediaReference
+        unresolvedMediaReference?: typeof prisma.unresolvedMediaReference
+      }
+      const pendingResolvedCount =
+        typeof prismaWithRefs.articleMediaReference?.count === "function"
+          ? await prismaWithRefs.articleMediaReference.count({
+              where: { mediaAssetId: id },
+            })
+          : 0
+      const pendingUnresolvedCount =
+        typeof prismaWithRefs.unresolvedMediaReference?.count === "function"
+          ? await prismaWithRefs.unresolvedMediaReference.count({
+              where: { publicUrl: { in: urlCandidates } },
+            })
+          : 0
+      if (pendingResolvedCount === 0 && pendingUnresolvedCount === 0) {
+        throw new Error("MEDIA_ASSET_NOT_RETRYABLE")
+      }
+      return finalizeRemotePurgedAsset({
+        id,
+        asset,
+        expectedVersion: asset.remoteVersion,
+        claimTime: null,
+        editorUserId: editorUserId ?? null,
+      })
+    }
+
     const nowCheck = new Date()
     const staleCutoff = new Date(nowCheck.getTime() - REMOTE_DELETING_LEASE_MS)
     const isRetryableLocalStatus =
@@ -1188,12 +1020,12 @@ export async function retryMediaAssetDeletion(
     }
 
     if (remoteAsset.status === "DELETED") {
-      await prisma.$transaction(async (tx) => {
-        await upsertProjectedMediaAsset(tx, remoteAsset)
-      })
+      const projectedDeleted = await prisma.$transaction(async (tx) =>
+        upsertProjectedMediaAsset(tx, remoteAsset)
+      )
       return finalizeRemotePurgedAsset({
         id,
-        asset,
+        asset: projectedDeleted ?? asset,
         expectedVersion: Math.max(asset.remoteVersion, remoteAsset.version - 1),
         claimTime: null,
         editorUserId: editorUserId ?? null,
@@ -1239,11 +1071,9 @@ export async function retryMediaAssetDeletion(
     })
     await buildArticleRewrites(asset, linkedArticles)
     const expectedArticleIds = new Set(linkedArticles.map((a) => a.id))
-
-    const canonicalUrl = canonicalizeAssetUrl(asset.publicUrl)
-    const urlCandidates = canonicalUrl.endsWith("://")
-      ? [canonicalUrl]
-      : [canonicalUrl, `${canonicalUrl}/`]
+    const expectedVersionByArticleId = new Map(
+      linkedArticles.map((a) => [a.id, a.version])
+    )
 
     const claimTime = new Date()
     const claimStaleCutoff = new Date(
@@ -1296,6 +1126,23 @@ export async function retryMediaAssetDeletion(
         for (const ref of currentRefs) {
           if (!expectedArticleIds.has(ref.articleId)) {
             throw new Error("MEDIA_ASSET_IN_USE")
+          }
+        }
+        if (currentRefs.length > 0 && txOptional.article?.findMany) {
+          const currentLinked = await txOptional.article.findMany({
+            where: { id: { in: currentRefs.map((ref) => ref.articleId) } },
+            select: articleForMediaSelect,
+          })
+          for (const currentArticle of currentLinked ?? []) {
+            const expectedVersion = expectedVersionByArticleId.get(
+              currentArticle.id
+            )
+            if (
+              typeof expectedVersion === "string" &&
+              currentArticle.version !== expectedVersion
+            ) {
+              await buildArticleRewrites(asset, [currentArticle])
+            }
           }
         }
       }

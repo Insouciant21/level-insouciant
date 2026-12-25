@@ -15,6 +15,7 @@ import {
   getRemoteMediaClient,
 } from "@/lib/media/config"
 import { canonicalizeAssetUrl } from "@/lib/media/reference-sync"
+import { reconcilePendingDeletedAssetCleanups } from "@/lib/media/purge-cleanup"
 import { prisma } from "@/lib/prisma"
 
 const AUTO_SYNC_MIN_INTERVAL_MS = 5_000
@@ -169,7 +170,7 @@ export async function reconcilePendingUnresolvedReferences(
   const matchedAssets = await tx.mediaAsset.findMany({
     where: {
       publicUrl: { in: candidateUrls },
-      status: { in: ["ACTIVE", "TRASHED"] },
+      status: { in: ["ACTIVE", "TRASHED", "DELETED"] },
     },
     select: {
       id: true,
@@ -539,6 +540,7 @@ async function runIncrementalSync(maxPages: number): Promise<SyncRemoteMediaResu
   }
 
   lastAutoSyncCompletedAt = Date.now()
+  await reconcilePendingDeletedAssetCleanups()
   return {
     skipped: false,
     syncedEvents,

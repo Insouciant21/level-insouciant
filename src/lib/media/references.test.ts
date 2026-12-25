@@ -150,6 +150,15 @@ describe("MDX image references", () => {
       `![photo][p]`,
       "",
       `[ext-def]: https://cdn.example.com/images/cross-node.png`,
+      "",
+      "<div>",
+      `![indented-ref][ind-pic]`,
+      "",
+      `    [ind-pic]: https://cdn.example.com/images/indented-def.png`,
+      "",
+      `    ![indented-md](https://cdn.example.com/images/indented-md.png)`,
+      "",
+      `    <img src="https://cdn.example.com/images/indented-jsx.png" />`,
     ].join("\n")
 
     expect(extractFallbackImageReferences(source)).toEqual([
@@ -161,6 +170,9 @@ describe("MDX image references", () => {
       { url: "https://cdn.example.com/images/quoted.png", count: 1 },
       { url: "https://cdn.example.com/images/nested.png", count: 1 },
       { url: "https://cdn.example.com/images/inside-def.png", count: 1 },
+      { url: "https://cdn.example.com/images/indented-jsx.png", count: 1 },
+      { url: "https://cdn.example.com/images/indented-def.png", count: 1 },
+      { url: "https://cdn.example.com/images/indented-md.png", count: 1 },
       { url: "https://cdn.example.com/images/pre node.png", count: 1 },
       { url: "https://cdn.example.com/images/cross-node.png", count: 1 },
     ])

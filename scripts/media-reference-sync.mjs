@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client"
 import remarkGfm from "remark-gfm"
 import remarkMath from "remark-math"
 import remarkMdx from "remark-mdx"
@@ -12,6 +13,20 @@ const mdxImageParser = unified()
   .use(remarkMath, { singleDollarTextMath: true })
 
 const commonMarkFallbackParser = unified().use(remarkParse).use(remarkGfm)
+
+function isFencedCodeNode(source, node) {
+  const start = node?.position?.start?.offset
+  const end = node?.position?.end?.offset
+  if (start === undefined || end === undefined || start >= end) {
+    return false
+  }
+  const firstLineEnd = source.indexOf("\n", start)
+  const firstLine = source.slice(
+    start,
+    firstLineEnd === -1 || firstLineEnd > end ? end : firstLineEnd
+  )
+  return /^(?:[ \t]*>[ \t]?)* {0,3}(?:`{3,}|~{3,})/.test(firstLine)
+}
 
 const HTML_IMG_SRC_RE =
   /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi
@@ -105,7 +120,14 @@ export function collectArticleMediaUrlReferences(content, cover) {
         addRef(jsxSrc)
         return
       }
-      if (node?.type === "html" && typeof node?.value === "string") {
+      const isIndentedCodeNode =
+        parseFailed &&
+        node?.type === "code" &&
+        !isFencedCodeNode(content, node)
+      if (
+        (node?.type === "html" || isIndentedCodeNode) &&
+        typeof node?.value === "string"
+      ) {
         if (node.value.includes("![")) {
           hasHtmlImageMarker = true
         }
@@ -182,61 +204,114 @@ export function collectArticleMediaUrlReferences(content, cover) {
   return refsByUrl
 }
 
-export async function syncArticleMediaReferences(client, article, assetIdByNormalizedUrl) {
-  const refsByUrl = collectArticleMediaUrlReferences(
-    article.content,
-    article.cover
-  )
-
-  let lookupMap = assetIdByNormalizedUrl
-
-  if (!lookupMap && refsByUrl.size > 0) {
-    const candidateUrls = [
-      ...new Set(
-        [...refsByUrl.keys()].flatMap((url) =>
-          url.endsWith("://") ? [url] : [url, `${url}/`]
-        )
-      ),
-    ]
-    const matchedAssets = await client.mediaAsset.findMany({
-      where: {
-        publicUrl: { in: candidateUrls },
-        status: { in: ["ACTIVE", "TRASHED"] },
-      },
-      select: { id: true, publicUrl: true },
-    })
-    lookupMap = new Map(
-      matchedAssets.map((asset) => [canonicalizeAssetUrl(asset.publicUrl), asset.id])
+async function lockAndMatchAssets(tx, candidateUrls) {
+  if (candidateUrls.length === 0) return []
+  if (typeof tx.$queryRaw === "function") {
+    return tx.$queryRaw(
+      Prisma.sql`
+        SELECT "id", "publicUrl", "status"
+        FROM "MediaAsset"
+        WHERE "publicUrl" IN (${Prisma.join(candidateUrls)})
+        ORDER BY "id" ASC
+        FOR SHARE
+      `
     )
   }
+  return tx.mediaAsset.findMany({
+    where: { publicUrl: { in: candidateUrls } },
+    select: { id: true, publicUrl: true, status: true },
+  })
+}
 
-  const rows = []
-  const unresolvedRows = []
-
-  for (const [normalizedUrl, counts] of refsByUrl.entries()) {
-    const mediaAssetId = lookupMap?.get(normalizedUrl)
-    if (mediaAssetId) {
-      rows.push({
-        articleId: article.id,
-        mediaAssetId,
-        contentReferenceCount: counts.contentReferenceCount,
-        coverReference: counts.coverReference,
-      })
-    } else {
-      unresolvedRows.push({
-        articleId: article.id,
-        publicUrl: normalizedUrl,
-        contentReferenceCount: counts.contentReferenceCount,
-        coverReference: counts.coverReference,
-      })
-    }
-  }
-
+export async function syncArticleMediaReferences(client, article, assetIdByNormalizedUrl) {
   await client.$transaction(async (tx) => {
+    let currentArticle = article
+    if (typeof tx.$queryRaw === "function") {
+      const freshRows = await tx.$queryRaw(
+        Prisma.sql`
+          SELECT "id", "content", "cover"
+          FROM "Article"
+          WHERE "id" = ${article.id}
+          FOR SHARE
+        `
+      )
+      if (!Array.isArray(freshRows) || freshRows.length === 0) {
+        return
+      }
+      currentArticle = freshRows[0]
+    }
+
+    const refsByUrl = collectArticleMediaUrlReferences(
+      currentArticle.content,
+      currentArticle.cover
+    )
+    let lookupMap = assetIdByNormalizedUrl
+
+    if (!lookupMap && refsByUrl.size > 0) {
+      const candidateUrls = [
+        ...new Set(
+          [...refsByUrl.keys()].flatMap((url) =>
+            url.endsWith("://") ? [url] : [url, `${url}/`]
+          )
+        ),
+      ]
+      const matchedAssets = await lockAndMatchAssets(tx, candidateUrls)
+      lookupMap = new Map(
+        matchedAssets.map((asset) => [
+          canonicalizeAssetUrl(asset.publicUrl),
+          asset.id,
+        ])
+      )
+
+      const unmatched = [...refsByUrl.keys()].filter(
+        (url) => !lookupMap.has(url)
+      )
+      if (unmatched.length > 0 && typeof tx.$executeRaw === "function") {
+        for (const url of [...new Set(unmatched)].sort()) {
+          await tx.$executeRaw(
+            Prisma.sql`SELECT pg_advisory_xact_lock(hashtext('media-url:' || ${url}))`
+          )
+        }
+        const recheckCandidates = [
+          ...new Set(
+            unmatched.flatMap((url) =>
+              url.endsWith("://") ? [url] : [url, `${url}/`]
+            )
+          ),
+        ]
+        const lateMatched = await lockAndMatchAssets(tx, recheckCandidates)
+        for (const asset of lateMatched) {
+          lookupMap.set(canonicalizeAssetUrl(asset.publicUrl), asset.id)
+        }
+      }
+    }
+
+    const rows = []
+    const unresolvedRows = []
+
+    for (const [normalizedUrl, counts] of refsByUrl.entries()) {
+      const mediaAssetId = lookupMap?.get(normalizedUrl)
+      if (mediaAssetId) {
+        rows.push({
+          articleId: currentArticle.id,
+          mediaAssetId,
+          contentReferenceCount: counts.contentReferenceCount,
+          coverReference: counts.coverReference,
+        })
+      } else {
+        unresolvedRows.push({
+          articleId: currentArticle.id,
+          publicUrl: normalizedUrl,
+          contentReferenceCount: counts.contentReferenceCount,
+          coverReference: counts.coverReference,
+        })
+      }
+    }
+
     if (refsByUrl.parseFailed) {
       if (tx.article?.update) {
         await tx.article.update({
-          where: { id: article.id },
+          where: { id: currentArticle.id },
           data: { mediaReferencesIncomplete: true },
         })
       }
@@ -275,12 +350,19 @@ export async function syncArticleMediaReferences(client, article, assetIdByNorma
       return
     }
 
+    if (tx.article?.update) {
+      await tx.article.update({
+        where: { id: currentArticle.id },
+        data: { mediaReferencesIncomplete: false },
+      })
+    }
+
     await tx.articleMediaReference.deleteMany({
-      where: { articleId: article.id },
+      where: { articleId: currentArticle.id },
     })
     if (tx.unresolvedMediaReference?.deleteMany) {
       await tx.unresolvedMediaReference.deleteMany({
-        where: { articleId: article.id },
+        where: { articleId: currentArticle.id },
       })
     }
 

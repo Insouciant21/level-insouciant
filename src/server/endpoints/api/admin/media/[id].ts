@@ -84,7 +84,7 @@ export async function DELETE(request: Request, { params }: RouteProps) {
 
   try {
     const result = isRetry
-      ? await retryMediaAssetDeletion(id)
+      ? await retryMediaAssetDeletion(id, admin.id)
       : isPurge
         ? await deleteMediaAsset(id, admin.id, { purge: true })
         : await deleteMediaAsset(id, admin.id)

@@ -89,7 +89,7 @@ const MediaAssetCard = memo(function MediaAssetCard({
       mode === "purge" &&
       !window.confirm(
         asset.linkedArticleCount > 0
-          ? `确认彻底删除「${asset.displayName}」？该操作不可逆：将先从 ${asset.linkedArticleCount} 篇关联文章的正文和封面中移除引用，随后永久删除 R2 原图（若已配置 Zone 凭据，将尝试清除 CDN 缓存）。`
+          ? `确认彻底删除「${asset.displayName}」？该操作不可逆：将永久删除 R2 原图，确认删除后再清理 ${asset.linkedArticleCount} 篇关联文章的正文和封面引用（若已配置 Zone 凭据，将尝试清除 CDN 缓存）。`
           : `确认彻底删除「${asset.displayName}」？该操作不可逆，将永久删除 R2 原图（若已配置 Zone 凭据，将尝试清除 CDN 缓存）。`
       )
     ) {
@@ -209,6 +209,10 @@ const MediaAssetCard = memo(function MediaAssetCard({
                 <span className="admin-status-pill admin-status-muted">
                   删除待重试
                 </span>
+              ) : asset.status === "DELETED" && asset.linkedArticleCount > 0 ? (
+                <span className="admin-status-pill admin-status-muted">
+                  待清理引用
+                </span>
               ) : null}
               <span className="admin-status-pill admin-status-live">
                 {asset.provider.toUpperCase()}
@@ -225,7 +229,13 @@ const MediaAssetCard = memo(function MediaAssetCard({
 
         {asset.status === "DELETE_FAILED" && backend === "remote" ? (
           <p className="mt-2 text-xs text-[var(--admin-warning)]">
-            远端彻底删除未完成，关联文章引用已锁定清理；如已修复权限或网络问题，请点击下方重试彻底删除。
+            远端彻底删除未完成，关联文章引用暂未改动；如已修复权限或网络问题，请点击下方重试彻底删除。
+          </p>
+        ) : asset.status === "DELETED" &&
+          asset.linkedArticleCount > 0 &&
+          backend === "remote" ? (
+          <p className="mt-2 text-xs text-[var(--admin-warning)]">
+            远端原图已删除，但仍有 {asset.linkedArticleCount} 篇关联文章引用待清理；修复文章或冲突后请点击下方重试清理。
           </p>
         ) : null}
 
@@ -234,7 +244,11 @@ const MediaAssetCard = memo(function MediaAssetCard({
         ) : null}
 
         <div className="mt-4 flex flex-wrap gap-2">
-          {!(asset.status === "DELETE_FAILED" && backend === "remote") ? (
+          {!(
+            backend === "remote" &&
+            (asset.status === "DELETE_FAILED" ||
+              (asset.status === "DELETED" && asset.linkedArticleCount > 0))
+          ) ? (
             <>
               <Button
                 type="button"
@@ -298,7 +312,8 @@ const MediaAssetCard = memo(function MediaAssetCard({
                 </Button>
               ) : null}
             </>
-          ) : asset.status === "DELETE_FAILED" ? (
+          ) : asset.status === "DELETE_FAILED" ||
+            (asset.status === "DELETED" && asset.linkedArticleCount > 0) ? (
             <Button
               type="button"
               variant="outline"
@@ -309,7 +324,11 @@ const MediaAssetCard = memo(function MediaAssetCard({
               {isBusy ? (
                 <LoaderCircle className="size-3.5 animate-spin" />
               ) : null}
-              {backend === "remote" ? "重试彻底删除" : "重试删除"}
+              {asset.status === "DELETED"
+                ? "重试清理引用"
+                : backend === "remote"
+                  ? "重试彻底删除"
+                  : "重试删除"}
             </Button>
           ) : (
             <Button

@@ -39,14 +39,28 @@ const RAW_HTTP_URL_RE = /\bhttps?:\/\/[^\s"'<>()`]+/gi
 
 const commonMarkFallbackParser = unified().use(remarkParse).use(remarkGfm)
 
+function isFencedCodeNode(source: string, node: MdxNode): boolean {
+  const start = node.position?.start.offset
+  const end = node.position?.end.offset
+  if (start === undefined || end === undefined || start >= end) {
+    return false
+  }
+  const firstLineEnd = source.indexOf("\n", start)
+  const firstLine = source.slice(
+    start,
+    firstLineEnd === -1 || firstLineEnd > end ? end : firstLineEnd
+  )
+  return /^(?:[ \t]*>[ \t]?)* {0,3}(?:`{3,}|~{3,})/.test(firstLine)
+}
+
 /**
  * Fallback scanner used ONLY when full MDX parsing fails (e.g., non-self-closing
  * HTML `<img src="...">` tags or unclosed HTML blocks like `<div>\n![draft](url)`).
- * Uses CommonMark + GFM (`remark-parse`, without `remark-mdx`) so fenced/blockquote/
- * indented code blocks and inline code spans stay ignored, while raw HTML blocks are
- * scanned for all HTTP(S) URLs (including angle-bracket destinations with spaces) so
- * any managed image URL inside an unclosed HTML block still acquires `FOR SHARE` and
- * stays symmetric with the delete-side incomplete-draft guard.
+ * Uses CommonMark + GFM (`remark-parse`, without `remark-mdx`) so fenced/blockquote
+ * code blocks and inline code spans stay ignored, while raw HTML blocks and
+ * 4-space-indented blocks (which are NOT code blocks in MDX) are scanned for all
+ * HTTP(S) URLs so managed image URLs still acquire `FOR SHARE` and stay symmetric
+ * with the delete-side incomplete-draft guard.
  */
 export function extractFallbackImageReferences(source: string): MediaReference[] {
   const tree = commonMarkFallbackParser.parse(source) as MdxNode
@@ -74,13 +88,30 @@ export function extractFallbackImageReferences(source: string): MediaReference[]
       recordedInThisNode.add(url.trim())
     }
 
-    // CommonMark treats `<div>\n...` as a raw HTML block where Markdown images,
-    // quoted titles with apostrophes, nested brackets, or block-internal link
-    // definitions are kept as raw HTML text. Extract all HTTP(S) URLs inside the
-    // HTML node without double-counting URLs already captured by `<img src=...>`.
-    if (node.type === "html" && typeof node.value === "string") {
+    // CommonMark treats `<div>\n...` as a raw HTML block and 4-space-indented
+    // lines after a blank line as an indented code block, whereas MDX disables
+    // indented code blocks completely. Scan raw HTML nodes and non-fenced
+    // indented code nodes for `<img src=...>`, angle-bracket URLs, and raw
+    // HTTP(S) URLs without double-counting URLs already captured above.
+    const isIndentedCodeNode =
+      node.type === "code" && !isFencedCodeNode(source, node)
+    if (
+      (node.type === "html" || isIndentedCodeNode) &&
+      typeof node.value === "string"
+    ) {
       if (node.value.includes("![")) {
         hasHtmlImageMarker = true
+      }
+      if (isIndentedCodeNode) {
+        HTML_IMG_SRC_RE.lastIndex = 0
+        let imgMatch: RegExpExecArray | null
+        while ((imgMatch = HTML_IMG_SRC_RE.exec(node.value)) !== null) {
+          const src = (imgMatch[1] ?? imgMatch[2] ?? imgMatch[3] ?? "").trim()
+          if (src && !recordedInThisNode.has(src)) {
+            recordUrl(src)
+            recordedInThisNode.add(src)
+          }
+        }
       }
       ANGLE_BRACKET_URL_RE.lastIndex = 0
       let match: RegExpExecArray | null

@@ -90,6 +90,7 @@ const tx = {
     updateMany: vi.fn(),
   },
   articleMediaReference: {
+    findMany: vi.fn(),
     deleteMany: vi.fn(),
     createMany: vi.fn(),
     upsert: vi.fn(),
@@ -125,6 +126,7 @@ function resetMocks() {
   tx.mediaAsset.update.mockResolvedValue({ ...asset, status: "DELETING" })
   tx.mediaAsset.updateMany.mockResolvedValue({ count: 1 })
   tx.mediaAsset.findMany.mockResolvedValue([])
+  tx.articleMediaReference.findMany.mockResolvedValue([])
   tx.articleMediaReference.deleteMany.mockResolvedValue({ count: 0 })
   tx.articleMediaReference.createMany.mockResolvedValue({ count: 0 })
   tx.articleMediaReference.count.mockResolvedValue(0)
@@ -747,6 +749,91 @@ describe("media asset service", () => {
         deleteMediaAsset(asset.id, "admin-1", { purge: true })
       ).rejects.toThrow("MEDIA_ASSET_VERSION_CONFLICT")
       expect(tx.article.update).not.toHaveBeenCalled()
+
+      // 9. Claim transaction re-checks Article.version: if a linked article turned
+      //    into unparseable MDX between preflight and claim, abort BEFORE calling /purge!
+      tx.article.update.mockClear()
+      tx.mediaAsset.findUnique
+        .mockResolvedValueOnce({ ...asset, remoteVersion: 3, status: "TRASHED" })
+        .mockResolvedValueOnce({ ...asset, remoteVersion: 3, status: "TRASHED" })
+      vi.mocked(prisma.article.findMany).mockResolvedValueOnce([
+        {
+          ...article,
+          version: "77777777-7777-4777-8777-777777777777",
+          content: "Normal body",
+          cover: asset.publicUrl,
+        },
+      ] as never)
+      tx.articleMediaReference.findMany.mockResolvedValueOnce([
+        { articleId: article.id },
+      ])
+      tx.article.findMany.mockResolvedValueOnce([
+        {
+          ...article,
+          version: "88888888-8888-4888-8888-888888888888",
+          content: "<div>\nWork in progress",
+          cover: asset.publicUrl,
+        },
+      ])
+      const fetchSpy = vi.fn().mockResolvedValueOnce(
+        new Response(JSON.stringify({ data: trashedRemoteDto }), {
+          status: 200,
+        })
+      )
+      globalThis.fetch = fetchSpy
+
+      await expect(
+        deleteMediaAsset(asset.id, "admin-1", { purge: true })
+      ).rejects.toThrow("MEDIA_REFERENCE_REWRITE_FAILED")
+      expect(fetchSpy).toHaveBeenCalledTimes(1) // Only GET; /purge NEVER called!
+
+      // 10. Retry on already-DELETED tombstone with pending ArticleMediaReference
+      //     (e.g. delayed PURGED event) cleans up article and attributes acting admin!
+      tx.article.update.mockClear()
+      vi.mocked(prisma.mediaAsset.findUnique).mockResolvedValueOnce({
+        ...asset,
+        status: "DELETED",
+        remoteVersion: 4,
+        uploadedByUserId: "uploader-99",
+      } as never)
+      vi.mocked(prisma.articleMediaReference.count).mockResolvedValueOnce(1)
+      vi.mocked(prisma.article.findMany).mockResolvedValueOnce([
+        {
+          ...article,
+          version: "99999999-9999-4999-8999-999999999999",
+          content: `Body ![Hero](${asset.publicUrl})`,
+          cover: asset.publicUrl,
+        },
+      ] as never)
+      tx.article.update.mockResolvedValueOnce({
+        ...article,
+        content: "Body",
+        cover: null,
+        lastEditedByUserId: "admin-actor",
+      })
+      const retryDeletedRes = await retryMediaAssetDeletion(
+        asset.id,
+        "admin-actor"
+      )
+      expect(retryDeletedRes).toEqual({
+        assetId: asset.id,
+        status: "DELETED",
+        affectedArticleCount: 1,
+      })
+      expect(tx.article.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            lastEditedByUserId: "admin-actor",
+          }),
+        })
+      )
+      expect(tx.articleRevision.create).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            createdByUserId: "admin-actor",
+          }),
+        })
+      )
     } finally {
       process.env = originalEnv
       globalThis.fetch = originalFetch
