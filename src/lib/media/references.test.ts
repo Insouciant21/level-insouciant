@@ -272,5 +272,119 @@ describe("MDX image references", () => {
       "https://img.test/post/quote-md.png",
       "https://img.test/post/quoted-gt.png",
     ])
+
+    // Round 8 P1: list fences, escaped backticks, cross-list-item backticks,
+    // and Round 8 P2: data-src vs src, deeply nested brackets, escaped def id
+    const listFenceWithRealImage = [
+      "<div>",
+      "",
+      "- ~~~js",
+      "  foo",
+      "  ~~~",
+      "",
+      "![real](https://img.test/post/after-list-fence.png)",
+    ].join("\n")
+    expect(extractFallbackImageReferences(listFenceWithRealImage)).toEqual([
+      { url: "https://img.test/post/after-list-fence.png", count: 1 },
+    ])
+
+    const listFenceDemoOnly = [
+      "<div>",
+      "",
+      "- ~~~md",
+      "  ![demo](https:&#47;&#47;img.test/post/list-demo.png)",
+      "  ~~~",
+    ].join("\n")
+    expect(extractFallbackImageReferences(listFenceDemoOnly)).toEqual([])
+
+    const escapedAndCrossItemBackticks = [
+      "<div>",
+      "",
+      "\\` ![real1](https://img.test/post/escaped-tick.png) \\`",
+      "",
+      "- `unclosed",
+      "- ![real2](https://img.test/post/between-items.png)",
+      "- `unclosed",
+      "",
+      '<img data-a="`" src="https://img.test/post/attr-tick.png" data-b="`" />',
+    ].join("\n")
+    expect(
+      extractFallbackImageReferences(escapedAndCrossItemBackticks)
+        .map((r) => r.url)
+        .sort()
+    ).toEqual([
+      "https://img.test/post/attr-tick.png",
+      "https://img.test/post/between-items.png",
+      "https://img.test/post/escaped-tick.png",
+    ])
+
+    const round8CrossNode = [
+      "<div>",
+      "",
+      '    <img data-src="https://ext.test/b"',
+      '  src="https:&#47;&#47;img.test/post/real-src.png"',
+      "    />",
+      "",
+      "    ![a [b [c]]](",
+      "  https:&#47;&#47;img.test/post/deep-nested.png",
+      "    )",
+      "",
+      "![ref][foo\\]bar]",
+      "",
+      "    [foo\\]bar]:",
+      "  https:&#47;&#47;img.test/post/escaped-def-id.png",
+    ].join("\n")
+    const round8Urls = extractFallbackImageReferences(round8CrossNode).map(
+      (r) => r.url
+    )
+    expect(round8Urls).toContain("https://img.test/post/real-src.png")
+    expect(round8Urls).toContain("https://img.test/post/deep-nested.png")
+    expect(round8Urls).toContain("https://img.test/post/escaped-def-id.png")
+  })
+
+  it("removes images inside blockquotes/lists without breaking subsequent MDX blocks and supports JSX expression src", () => {
+    const blockquoteThenDiv = [
+      `> ![photo](${firstImageUrl})`,
+      "",
+      "<div>",
+      "",
+      "Paragraph",
+      "",
+      "</div>",
+    ].join("\n")
+    const removedQuote = removeImageReferences(blockquoteThenDiv, firstImageUrl)
+    expect(removedQuote.removed).toBe(1)
+    expect(removedQuote.source).toContain("\n\n<div>")
+    expect(() => extractImageReferences(removedQuote.source)).not.toThrow()
+
+    const listThenFence = [
+      `- ![photo](${firstImageUrl})`,
+      "",
+      "```ts",
+      "const x = 1",
+      "```",
+      "",
+      "After paragraph",
+    ].join("\n")
+    const removedList = removeImageReferences(listThenFence, firstImageUrl)
+    expect(removedList.removed).toBe(1)
+    expect(removedList.source).toContain("\n\n```ts")
+    expect(() => extractImageReferences(removedList.source)).not.toThrow()
+
+    const jsxExpressions = [
+      `<img src={"${firstImageUrl}"} alt="literal expr" />`,
+      "",
+      `<img src={\`${secondImageUrl}\`} alt="template expr" />`,
+      "",
+      `<img {...{ src: "${firstImageUrl}" }} alt="spread expr" />`,
+    ].join("\n")
+    expect(extractImageReferences(jsxExpressions)).toEqual([
+      { url: firstImageUrl, count: 2 },
+      { url: secondImageUrl, count: 1 },
+    ])
+    const removedJsx = removeImageReferences(jsxExpressions, firstImageUrl)
+    expect(removedJsx.removed).toBe(2)
+    expect(countImageReference(removedJsx.source, firstImageUrl)).toBe(0)
+    expect(countImageReference(removedJsx.source, secondImageUrl)).toBe(1)
   })
 })

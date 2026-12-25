@@ -14,10 +14,35 @@ type MdxPosition = {
   end: { offset?: number }
 }
 
+type EstreeNode = {
+  type?: string
+  value?: unknown
+  operator?: string
+  left?: EstreeNode
+  right?: EstreeNode
+  expression?: EstreeNode
+  expressions?: EstreeNode[]
+  argument?: EstreeNode
+  quasis?: Array<{ value?: { cooked?: string | null; raw?: string } }>
+  properties?: EstreeNode[]
+  key?: EstreeNode
+  name?: string
+  computed?: boolean
+  body?: EstreeNode[]
+}
+
 type MdxJsxAttribute = {
   type: string
   name?: string
-  value?: unknown
+  value?:
+    | string
+    | {
+        type?: string
+        value?: string
+        data?: { estree?: EstreeNode }
+      }
+    | null
+  data?: { estree?: EstreeNode }
 }
 
 type MdxNode = {
@@ -32,14 +57,16 @@ type MdxNode = {
   position?: MdxPosition
 }
 
+// Match real `src=` attribute ONLY when preceded by whitespace or end of a
+// quoted attribute value — NEVER after `-` (e.g. `data-src=...`) or identifier chars!
+// Supports quoted HTML attributes, unquoted attributes, and static JSX string/template
+// literal expressions (`src={"..."}`, `src={'...'}`, `src={`...`}`).
 const HTML_IMG_SRC_RE =
-  /<img\b(?:[^>"']|"[^"]*"|'[^']*')*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi
+  /<img\b(?:[^>"']|"[^"]*"|'[^']*')*?(?:[\s"'])src\s*=\s*(?:\{\s*(?:"([^"]+)"|'([^']+)'|`([^`$]+)`)\s*\}|"([^"]+)"|'([^']+)'|([^\s"'=<>`{}]+))/gi
 const ANGLE_BRACKET_URL_RE = /<(https?:\/\/[^<>\r\n]+)>/gi
 const RAW_HTTP_URL_RE = /\bhttps?:\/\/[^\s"'<>()`]+/gi
-const MULTILINE_MD_IMAGE_RE =
-  /!\[(?:\\[\s\S]|\[(?:\\[\s\S]|[^\[\]])*\]|[^\[\]\\])*\]\(\s*(?:<(https?:\/\/[^<>\r\n]+)>|(https?:\/\/[^\s"'<>()`]+))/gi
 const MULTILINE_MD_DEF_RE =
-  /^[ \t]*\[[^\]]+\]:[ \t]*\r?\n?[ \t]*(?:<(https?:\/\/[^<>\r\n]+)>|(https?:\/\/[^\s"'<>()`]+))/gm
+  /^[ \t]*\[(?:\\[\s\S]|[^\[\]\\])+\]:[ \t]*\r?\n?[ \t]*(?:<(https?:\/\/[^<>\r\n]+)>|(https?:\/\/[^\s"'<>()`]+))/gm
 const CHAR_REF_RE = /&(?:#([0-9]+)|#[xX]([0-9a-fA-F]+)|([a-zA-Z][a-zA-Z0-9]+));/g
 const URL_BACKSLASH_ESCAPE_RE = /\\([:/._~?#&=+%@-])/g
 
@@ -88,9 +115,8 @@ const NAMED_CHARACTER_REFERENCES: Record<string, string> = {
 
 /**
  * Decodes HTML/MDX character references (decimal `&#47;`, hex `&#x2f;`, and
- * common named entities such as `&colon;`, `&sol;`, `&amp;`) plus CommonMark
- * ASCII punctuation backslash escapes so fallback scanning and delete-side
- * incomplete-draft checks recognize the same URLs as the MDX parser.
+ * common named entities such as `&colon;`, `&sol;`, `&amp;`) plus URL-safe
+ * backslash escapes while preserving Markdown structural delimiters like `\]`.
  */
 export function decodeHtmlCharacterReferences(input: string): string {
   if (!input.includes("&") && !input.includes("\\")) {
@@ -140,9 +166,12 @@ export function decodeHtmlCharacterReferences(input: string): string {
 
 const commonMarkFallbackParser = unified().use(remarkParse).use(remarkGfm)
 
-function parseBlockquotePrefix(line: string): {
+function parseContainerPrefix(line: string): {
   quoteDepth: number
-  rest: string
+  afterQuotes: string
+  afterContainers: string
+  hasListMarker: boolean
+  listContentIndent: number
 } {
   let quoteDepth = 0
   let rest = line
@@ -152,7 +181,26 @@ function parseBlockquotePrefix(line: string): {
     quoteDepth += 1
     rest = rest.slice(match[0].length)
   }
-  return { quoteDepth, rest }
+  const afterQuotes = rest
+
+  let hasListMarker = false
+  let listContentIndent = 0
+  let inner = afterQuotes
+  while (true) {
+    const listMatch = /^([ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+)/.exec(inner)
+    if (!listMatch) break
+    hasListMarker = true
+    listContentIndent += listMatch[1]!.length
+    inner = inner.slice(listMatch[1]!.length)
+  }
+
+  return {
+    quoteDepth,
+    afterQuotes,
+    afterContainers: inner,
+    hasListMarker,
+    listContentIndent,
+  }
 }
 
 function stripQuoteLevels(line: string, count: number): string {
@@ -165,31 +213,122 @@ function stripQuoteLevels(line: string, count: number): string {
   return rest
 }
 
-function stripInlineCodeSpansFromParagraph(paragraph: string): string {
-  if (!paragraph.includes("`")) {
-    return paragraph
+function countLeadingSpaces(text: string): number {
+  let count = 0
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] === " ") {
+      count += 1
+    } else if (text[i] === "\t") {
+      count += 4
+    } else {
+      break
+    }
+  }
+  return count
+}
+
+function countPrecedingBackslashes(text: string, index: number): number {
+  let count = 0
+  for (let i = index - 1; i >= 0 && text[i] === "\\"; i -= 1) {
+    count += 1
+  }
+  return count
+}
+
+function isBlockBoundaryLine(line: string): boolean {
+  const { afterQuotes } = parseContainerPrefix(line)
+  if (/^[ \t]*$/.test(afterQuotes)) return true
+  if (/^[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+/.test(afterQuotes)) return true
+  if (/^[ \t]*#{1,6}(?:[ \t]|$)/.test(afterQuotes)) return true
+  if (/^[ \t]*<\/?[A-Za-z]/.test(afterQuotes)) return true
+  return false
+}
+
+function findHtmlOrJsxTagEnd(text: string, start: number): number {
+  let i = start + 1
+  let quote: '"' | "'" | "`" | null = null
+  let braceDepth = 0
+  while (i < text.length) {
+    const ch = text[i]!
+    if (quote) {
+      if (ch === "\\" && quote !== "`") {
+        i += 2
+        continue
+      }
+      if (ch === quote) {
+        quote = null
+      }
+      i += 1
+      continue
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch
+      i += 1
+      continue
+    }
+    if (ch === "{") {
+      braceDepth += 1
+      i += 1
+      continue
+    }
+    if (ch === "}" && braceDepth > 0) {
+      braceDepth -= 1
+      i += 1
+      continue
+    }
+    if (ch === ">" && braceDepth === 0) {
+      return i + 1
+    }
+    i += 1
+  }
+  return -1
+}
+
+function stripInlineCodeSpansFromSegment(segment: string): string {
+  if (!segment.includes("`")) {
+    return segment
   }
   let out = ""
   let i = 0
-  while (i < paragraph.length) {
-    if (paragraph[i] !== "`") {
-      out += paragraph[i]
+  while (i < segment.length) {
+    // Preserve backticks inside HTML/JSX tag attributes & expressions (e.g.
+    // `<img data-a="`" src="..." data-b="`" />` or `<img src={`https://...`} />`).
+    if (
+      segment[i] === "<" &&
+      /^<\/?[A-Za-z]/.test(segment.slice(i, i + 3))
+    ) {
+      const tagEnd = findHtmlOrJsxTagEnd(segment, i)
+      if (tagEnd !== -1) {
+        out += segment.slice(i, tagEnd)
+        i = tagEnd
+        continue
+      }
+    }
+    if (segment[i] !== "`") {
+      out += segment[i]
+      i += 1
+      continue
+    }
+    // CommonMark §6.1: an odd number of backslashes before a backtick escapes
+    // the backtick as literal text — never treat it as an inline code opener.
+    if (countPrecedingBackslashes(segment, i) % 2 === 1) {
+      out += "`"
       i += 1
       continue
     }
     let ticks = 0
-    while (i + ticks < paragraph.length && paragraph[i + ticks] === "`") {
+    while (i + ticks < segment.length && segment[i + ticks] === "`") {
       ticks += 1
     }
     let j = i + ticks
     let found = -1
-    while (j < paragraph.length) {
-      if (paragraph[j] !== "`") {
+    while (j < segment.length) {
+      if (segment[j] !== "`") {
         j += 1
         continue
       }
       let closeTicks = 0
-      while (j + closeTicks < paragraph.length && paragraph[j + closeTicks] === "`") {
+      while (j + closeTicks < segment.length && segment[j + closeTicks] === "`") {
         closeTicks += 1
       }
       if (closeTicks === ticks) {
@@ -202,7 +341,7 @@ function stripInlineCodeSpansFromParagraph(paragraph: string): string {
       out += " "
       i = found
     } else {
-      out += paragraph.slice(i, i + ticks)
+      out += segment.slice(i, i + ticks)
       i += ticks
     }
   }
@@ -210,13 +349,12 @@ function stripInlineCodeSpansFromParagraph(paragraph: string): string {
 }
 
 /**
- * Line-oriented MDX fence + inline-code stripper.
- * Unlike CommonMark (where `<div>\n~~~js` swallows the opening fence into an
- * HTML block and misreads the closing `~~~` as an unclosed opening fence!),
- * MDX respects fenced code boundaries inside JSX blocks and disables 4-space
- * indented code blocks. Strips real fenced code blocks (including blockquoted
- * fences and longer closing fences) and inline code spans while preserving all
- * raw HTML, JSX, and 4-space-indented content.
+ * Container-aware MDX fence + inline-code stripper.
+ * Handles top-level fences, JSX-adjacent fences (`<div>\n~~~js`), list fences
+ * (`- ~~~js`, `1. ~~~js`, `> - ~~~js`), blockquoted fences (`> ~~~md`), longer
+ * closing fences, escaped backticks (`\``), and block-boundary inline-code
+ * segmentation so unmatched backticks in separate list items or JSX blocks can
+ * never pair across blocks and erase real images.
  */
 export function stripExcludedCodeRanges(source: string): string {
   const lines = source.split(/\r?\n/)
@@ -225,36 +363,60 @@ export function stripExcludedCodeRanges(source: string): string {
     char: "`" | "~"
     length: number
     quoteDepth: number
+    listFence: boolean
+    listMinIndent: number
   } | null = null
 
   for (const line of lines) {
-    const { quoteDepth, rest } = parseBlockquotePrefix(line)
+    const parsed = parseContainerPrefix(line)
 
     if (openFence) {
-      if (quoteDepth < openFence.quoteDepth) {
+      if (parsed.quoteDepth < openFence.quoteDepth) {
         openFence = null
       } else {
         const inner = stripQuoteLevels(line, openFence.quoteDepth)
-        const closeMatch = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(inner)
+        const isBlankInner = /^[ \t]*$/.test(inner)
+        const innerIndent = countLeadingSpaces(inner)
+
+        // A non-blank line indented LESS than the list item's content column
+        // exits the list item and closes any unclosed fence opened inside it.
         if (
-          closeMatch &&
-          closeMatch[1]![0] === openFence.char &&
-          closeMatch[1]!.length >= openFence.length
+          openFence.listFence &&
+          !isBlankInner &&
+          innerIndent < openFence.listMinIndent
         ) {
           openFence = null
+        } else {
+          const closeMatch = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(inner)
+          if (
+            closeMatch &&
+            closeMatch[1]![0] === openFence.char &&
+            closeMatch[1]!.length >= openFence.length
+          ) {
+            openFence = null
+          }
+          outLines.push("")
+          continue
         }
-        outLines.push("")
-        continue
       }
     }
 
-    const openMatch = /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(rest)
+    const fenceTarget = parsed.hasListMarker
+      ? parsed.afterContainers
+      : parsed.afterQuotes
+    const openMatch = /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(fenceTarget)
     if (openMatch) {
       const marker = openMatch[1]!
       const info = openMatch[2]!
       const char = marker[0] as "`" | "~"
       if (char === "~" || !info.includes("`")) {
-        openFence = { char, length: marker.length, quoteDepth }
+        openFence = {
+          char,
+          length: marker.length,
+          quoteDepth: parsed.quoteDepth,
+          listFence: parsed.hasListMarker,
+          listMinIndent: parsed.hasListMarker ? parsed.listContentIndent : 0,
+        }
         outLines.push("")
         continue
       }
@@ -263,21 +425,117 @@ export function stripExcludedCodeRanges(source: string): string {
     outLines.push(line)
   }
 
-  // Strip inline code spans per paragraph (never crossing blank lines).
-  return outLines
-    .join("\n")
-    .split(/\n{2,}/)
-    .map(stripInlineCodeSpansFromParagraph)
-    .join("\n\n")
+  // Group non-fence lines into safe inline segments that NEVER cross blank lines,
+  // list item boundaries, headings, blockquote depth changes, or standalone JSX tags.
+  const finalLines: string[] = []
+  let segment: string[] = []
+  let segmentQuoteDepth = -1
+
+  const flushSegment = () => {
+    if (segment.length === 0) return
+    const stripped = stripInlineCodeSpansFromSegment(segment.join("\n"))
+    finalLines.push(...stripped.split("\n"))
+    segment = []
+    segmentQuoteDepth = -1
+  }
+
+  for (const line of outLines) {
+    const { quoteDepth } = parseContainerPrefix(line)
+    if (isBlockBoundaryLine(line)) {
+      flushSegment()
+      finalLines.push(stripInlineCodeSpansFromSegment(line))
+      continue
+    }
+    if (segment.length > 0 && quoteDepth !== segmentQuoteDepth) {
+      flushSegment()
+    }
+    segment.push(line)
+    segmentQuoteDepth = quoteDepth
+  }
+  flushSegment()
+
+  return finalLines.join("\n")
+}
+
+/**
+ * Balanced-bracket scanner for Markdown inline images (`![alt](url)`), supporting
+ * arbitrary nested bracket depth (`![a [b [c]]](url)`), escaped `\]`, multi-line
+ * destinations, and angle-bracket destinations (`<https://...>`).
+ */
+function scanMarkdownImages(source: string): string[] {
+  const urls: string[] = []
+  let i = 0
+  while (i < source.length - 2) {
+    if (
+      source[i] !== "!" ||
+      source[i + 1] !== "[" ||
+      countPrecedingBackslashes(source, i) % 2 === 1
+    ) {
+      i += 1
+      continue
+    }
+
+    // Walk balanced `[...]` alt text
+    let depth = 1
+    let j = i + 2
+    while (j < source.length && depth > 0) {
+      if (source[j] === "\\") {
+        j += 2
+        continue
+      }
+      if (source[j] === "[") {
+        depth += 1
+      } else if (source[j] === "]") {
+        depth -= 1
+      }
+      j += 1
+    }
+
+    if (depth !== 0 || source[j] !== "(") {
+      i += 2
+      continue
+    }
+
+    // Skip whitespace/newlines after `(`
+    let k = j + 1
+    while (k < source.length && /\s/.test(source[k]!)) {
+      k += 1
+    }
+
+    if (source[k] === "<") {
+      const closeAngle = source.indexOf(">", k + 1)
+      if (closeAngle !== -1) {
+        const candidate = source.slice(k + 1, closeAngle).trim()
+        if (/^https?:\/\//i.test(candidate)) {
+          urls.push(candidate)
+        }
+        i = closeAngle + 1
+        continue
+      }
+    } else {
+      let urlEnd = k
+      while (
+        urlEnd < source.length &&
+        !/[\s"'<>()`]/.test(source[urlEnd]!)
+      ) {
+        urlEnd += 1
+      }
+      const candidate = source.slice(k, urlEnd).trim()
+      if (/^https?:\/\//i.test(candidate)) {
+        urls.push(candidate)
+      }
+      i = Math.max(j + 1, urlEnd)
+      continue
+    }
+
+    i = j + 1
+  }
+  return urls
 }
 
 /**
  * Fallback scanner used ONLY when full MDX parsing fails (e.g., non-self-closing
  * HTML `<img src="...">` tags or unclosed HTML blocks like `<div>\n![draft](url)`).
- * Strips real MDX fenced code blocks and inline code spans first so CommonMark
- * HTML-block rules can never confuse fence boundaries, then runs CommonMark + GFM
- * plus container-aware multi-line scanning (handling blockquote continuations,
- * escaped brackets, quoted `>` in `<img>`, and HTML/MDX character references).
  */
 export function extractFallbackImageReferences(source: string): MediaReference[] {
   const nonCodeSource = stripExcludedCodeRanges(source)
@@ -328,7 +586,13 @@ export function extractFallbackImageReferences(source: string): MediaReference[]
           let imgMatch: RegExpExecArray | null
           while ((imgMatch = HTML_IMG_SRC_RE.exec(text)) !== null) {
             const src = decodeHtmlCharacterReferences(
-              imgMatch[1] ?? imgMatch[2] ?? imgMatch[3] ?? ""
+              imgMatch[1] ??
+                imgMatch[2] ??
+                imgMatch[3] ??
+                imgMatch[4] ??
+                imgMatch[5] ??
+                imgMatch[6] ??
+                ""
             ).trim()
             if (src && !recordedInThisNode.has(src)) {
               recordUrl(src)
@@ -364,7 +628,6 @@ export function extractFallbackImageReferences(source: string): MediaReference[]
     }
   })
 
-  // Cross-node reference definitions: e.g. `<div>\n![photo][p]\n\n[p]: https://...`
   if (hasHtmlImageMarker && definitions.size > 0) {
     for (const defUrl of definitions.values()) {
       const trimmed = decodeHtmlCharacterReferences(defUrl).trim()
@@ -376,8 +639,7 @@ export function extractFallbackImageReferences(source: string): MediaReference[]
 
   // Container-aware cross-node multi-line fallback: strip leading blockquote `>`
   // prefixes so multi-line Markdown images, JSX `<img>` tags, and link definitions
-  // inside blockquotes (`> ![a](\n> https://...\n> )`) match cleanly without
-  // touching fenced code blocks or inline code spans.
+  // inside blockquotes match cleanly without touching fenced code or inline code.
   const unquotedNonCode = nonCodeSource.replace(/^[ \t]*(?:>[ \t]?)+/gm, "")
   const decodedUnquoted = decodeHtmlCharacterReferences(unquotedNonCode)
   const crossNodeSources =
@@ -390,18 +652,21 @@ export function extractFallbackImageReferences(source: string): MediaReference[]
     let match: RegExpExecArray | null
     while ((match = HTML_IMG_SRC_RE.exec(candidateSource)) !== null) {
       const src = decodeHtmlCharacterReferences(
-        match[1] ?? match[2] ?? match[3] ?? ""
+        match[1] ??
+          match[2] ??
+          match[3] ??
+          match[4] ??
+          match[5] ??
+          match[6] ??
+          ""
       ).trim()
       if (src && !references.has(src)) {
         recordUrl(src)
       }
     }
 
-    MULTILINE_MD_IMAGE_RE.lastIndex = 0
-    while ((match = MULTILINE_MD_IMAGE_RE.exec(candidateSource)) !== null) {
-      const url = decodeHtmlCharacterReferences(
-        match[1] ?? match[2] ?? ""
-      ).trim()
+    for (const rawUrl of scanMarkdownImages(candidateSource)) {
+      const url = decodeHtmlCharacterReferences(rawUrl).trim()
       if (url && !references.has(url)) {
         recordUrl(url)
       }
@@ -471,28 +736,148 @@ function collectDefinitions(tree: MdxNode): Map<string, string> {
   return definitions
 }
 
-function getJsxImgSrc(node: MdxNode): string | null {
+function evaluateStaticEstreeString(expr: EstreeNode | undefined): string | null {
+  if (!expr || typeof expr !== "object") return null
+  if (expr.type === "Literal" && typeof expr.value === "string") {
+    return expr.value
+  }
+  if (
+    expr.type === "TemplateLiteral" &&
+    Array.isArray(expr.expressions) &&
+    expr.expressions.length === 0 &&
+    Array.isArray(expr.quasis) &&
+    expr.quasis.length === 1
+  ) {
+    const cooked = expr.quasis[0]?.value?.cooked
+    return typeof cooked === "string" ? cooked : null
+  }
+  if (expr.type === "BinaryExpression" && expr.operator === "+") {
+    const left = evaluateStaticEstreeString(expr.left)
+    const right = evaluateStaticEstreeString(expr.right)
+    if (left !== null && right !== null) {
+      return left + right
+    }
+  }
+  return null
+}
+
+function unwrapEstreeExpression(estree: EstreeNode | undefined): EstreeNode | undefined {
+  if (!estree || !Array.isArray(estree.body) || estree.body.length === 0) {
+    return undefined
+  }
+  const stmt = estree.body[0]
+  if (stmt?.type === "ExpressionStatement") {
+    return stmt.expression
+  }
+  return undefined
+}
+
+function getPropertyKeyName(prop: EstreeNode): string | null {
+  if (prop.computed) return null
+  if (prop.key?.type === "Identifier" && typeof prop.key.name === "string") {
+    return prop.key.name
+  }
+  if (prop.key?.type === "Literal" && typeof prop.key.value === "string") {
+    return prop.key.value
+  }
+  return null
+}
+
+type JsxImgSrcResult =
+  | { kind: "none" }
+  | { kind: "static"; url: string }
+  | { kind: "dynamic" }
+
+function inspectObjectSpreadForSrc(
+  objExpr: EstreeNode,
+  current: JsxImgSrcResult
+): JsxImgSrcResult {
+  let resolved = current
+  for (const prop of objExpr.properties ?? []) {
+    if (prop.type === "SpreadElement") {
+      if (
+        prop.argument?.type === "ObjectExpression" &&
+        Array.isArray(prop.argument.properties)
+      ) {
+        resolved = inspectObjectSpreadForSrc(prop.argument, resolved)
+      } else {
+        resolved = { kind: "dynamic" }
+      }
+      continue
+    }
+    if (prop.type === "Property" && getPropertyKeyName(prop) === "src") {
+      const staticVal = evaluateStaticEstreeString(
+        prop.value as EstreeNode | undefined
+      )
+      if (staticVal !== null) {
+        const trimmed = staticVal.trim()
+        if (trimmed) {
+          resolved = { kind: "static", url: trimmed }
+        }
+      } else {
+        resolved = { kind: "dynamic" }
+      }
+    }
+  }
+  return resolved
+}
+
+function inspectJsxImgSrc(node: MdxNode): JsxImgSrcResult {
   if (
     (node.type !== "mdxJsxFlowElement" && node.type !== "mdxJsxTextElement") ||
     typeof node.name !== "string" ||
     node.name.toLowerCase() !== "img" ||
     !Array.isArray(node.attributes)
   ) {
-    return null
+    return { kind: "none" }
   }
 
+  let resolved: JsxImgSrcResult = { kind: "none" }
+
   for (const attr of node.attributes) {
-    if (
-      attr.type === "mdxJsxAttribute" &&
-      attr.name === "src" &&
-      typeof attr.value === "string" &&
-      attr.value.trim()
-    ) {
-      return attr.value.trim()
+    if (attr.type === "mdxJsxAttribute" && attr.name === "src") {
+      if (typeof attr.value === "string") {
+        const trimmed = attr.value.trim()
+        if (trimmed) {
+          resolved = { kind: "static", url: trimmed }
+        }
+        continue
+      }
+      if (
+        attr.value &&
+        typeof attr.value === "object" &&
+        attr.value.type === "mdxJsxAttributeValueExpression"
+      ) {
+        const expr = unwrapEstreeExpression(attr.value.data?.estree)
+        const staticVal = evaluateStaticEstreeString(expr)
+        if (staticVal !== null) {
+          const trimmed = staticVal.trim()
+          if (trimmed) {
+            resolved = { kind: "static", url: trimmed }
+          }
+        } else {
+          resolved = { kind: "dynamic" }
+        }
+      }
+      continue
+    }
+
+    if (attr.type === "mdxJsxExpressionAttribute") {
+      const expr = unwrapEstreeExpression(attr.data?.estree)
+      if (expr?.type === "ObjectExpression" && Array.isArray(expr.properties)) {
+        resolved = inspectObjectSpreadForSrc(expr, resolved)
+      } else {
+        resolved = { kind: "dynamic" }
+      }
     }
   }
 
-  return null
+  return resolved
+}
+
+function getJsxImgSrc(node: MdxNode): string | null {
+  const result = inspectJsxImgSrc(node)
+  return result.kind === "static" ? result.url : null
 }
 
 function getNodeImageUrls(
@@ -521,7 +906,15 @@ function getNodeImageUrls(
     HTML_IMG_SRC_RE.lastIndex = 0
     let match: RegExpExecArray | null
     while ((match = HTML_IMG_SRC_RE.exec(node.value)) !== null) {
-      const src = (match[1] ?? match[2] ?? match[3] ?? "").trim()
+      const src = (
+        match[1] ??
+        match[2] ??
+        match[3] ??
+        match[4] ??
+        match[5] ??
+        match[6] ??
+        ""
+      ).trim()
       if (src) {
         urls.push(src)
       }
@@ -534,15 +927,26 @@ function getNodeImageUrls(
 
 function visitAllNodes(
   tree: MdxNode,
-  visitor: (node: MdxNode, parent: MdxNode | undefined) => void
+  visitor: (
+    node: MdxNode,
+    parent: MdxNode | undefined,
+    ancestors: MdxNode[]
+  ) => void
 ) {
-  visit(tree as never, ((
-    node: unknown,
-    _index: number | undefined,
-    parent: unknown
+  const walk = (
+    node: MdxNode,
+    parent: MdxNode | undefined,
+    ancestors: MdxNode[]
   ) => {
-    visitor(node as MdxNode, parent as MdxNode | undefined)
-  }) as never)
+    visitor(node, parent, ancestors)
+    if (Array.isArray(node.children)) {
+      const nextAncestors = [...ancestors, node]
+      for (const child of node.children) {
+        walk(child, node, nextAncestors)
+      }
+    }
+  }
+  walk(tree, undefined, [])
 }
 
 function getOffsets(node: MdxNode): { start: number; end: number } {
@@ -574,12 +978,25 @@ function precedingLineBreakLength(source: string, offset: number): number {
 
 function getStandaloneParagraphRange(
   source: string,
-  paragraph: MdxNode
+  paragraph: MdxNode,
+  ancestors: MdxNode[]
 ): { start: number; end: number } {
   const { start: paragraphStart, end: paragraphEnd } = getOffsets(paragraph)
   const lineStart = source.lastIndexOf("\n", paragraphStart - 1) + 1
   const leadingText = source.slice(lineStart, paragraphStart)
-  let start = /^[\t ]*$/.test(leadingText) ? lineStart : paragraphStart
+  const insideContainer = ancestors.some(
+    (ancestor) =>
+      ancestor.type === "blockquote" || ancestor.type === "listItem"
+  )
+
+  // Inside a blockquote (`> `) or list item (`- ` / `1. `), NEVER strip trailing
+  // line breaks — otherwise the following block (e.g. `<div>` or a fence) gets
+  // pulled onto the empty `> ` or `- ` prefix and breaks MDX syntax!
+  if (insideContainer || !/^[\t ]*$/.test(leadingText)) {
+    return { start: paragraphStart, end: paragraphEnd }
+  }
+
+  let start = lineStart
   let end = paragraphEnd
   const firstBreakLength = lineBreakLength(source, end)
 
@@ -636,12 +1053,21 @@ function isRemovableTargetNode(
   return false
 }
 
-export function extractImageReferences(source: string): MediaReference[] {
+export function extractImageReferencesDetailed(source: string): {
+  references: MediaReference[]
+  hasDynamicImgSrc: boolean
+} {
   const tree = parseMdx(source)
   const definitions = collectDefinitions(tree)
   const references = new Map<string, MediaReference>()
+  let hasDynamicImgSrc = false
 
   visitAllNodes(tree, (node) => {
+    const jsxResult = inspectJsxImgSrc(node)
+    if (jsxResult.kind === "dynamic") {
+      hasDynamicImgSrc = true
+    }
+
     const urls = getNodeImageUrls(node, definitions)
     for (const url of urls) {
       const reference = references.get(url)
@@ -653,7 +1079,14 @@ export function extractImageReferences(source: string): MediaReference[] {
     }
   })
 
-  return [...references.values()]
+  return {
+    references: [...references.values()],
+    hasDynamicImgSrc,
+  }
+}
+
+export function extractImageReferences(source: string): MediaReference[] {
+  return extractImageReferencesDetailed(source).references
 }
 
 export function countImageReference(source: string, publicUrl: string): number {
@@ -706,7 +1139,7 @@ export function removeImageReferences(
   const ranges: Array<{ start: number; end: number }> = []
   let removed = 0
 
-  visitAllNodes(tree, (node, parentNode) => {
+  visitAllNodes(tree, (node, parentNode, ancestors) => {
     if (!isRemovableTargetNode(node, definitions, targetCanonical)) {
       return
     }
@@ -722,12 +1155,14 @@ export function removeImageReferences(
         isRemovableTargetNode(child, definitions, targetCanonical)
       )
     ) {
-      ranges.push(getStandaloneParagraphRange(source, parentNode))
+      ranges.push(
+        getStandaloneParagraphRange(source, parentNode, ancestors.slice(0, -1))
+      )
       return
     }
 
     if (node.type === "mdxJsxFlowElement") {
-      ranges.push(getStandaloneParagraphRange(source, node))
+      ranges.push(getStandaloneParagraphRange(source, node, ancestors))
       return
     }
 
@@ -745,6 +1180,26 @@ export function removeImageReferences(
   for (const range of uniqueRanges) {
     rewrittenSource =
       rewrittenSource.slice(0, range.start) + rewrittenSource.slice(range.end)
+  }
+
+  // Always verify the rewritten MDX still parses cleanly and has no remaining
+  // reference to the target URL before accepting the rewrite.
+  if (removed > 0) {
+    try {
+      const reparsed = parseMdx(rewrittenSource)
+      const remainingDefs = collectDefinitions(reparsed)
+      let remainingMatches = 0
+      visitAllNodes(reparsed, (node) => {
+        if (isRemovableTargetNode(node, remainingDefs, targetCanonical)) {
+          remainingMatches += 1
+        }
+      })
+      if (remainingMatches > 0) {
+        throw new Error("MEDIA_REFERENCE_REWRITE_FAILED")
+      }
+    } catch {
+      throw new Error("MEDIA_REFERENCE_REWRITE_FAILED")
+    }
   }
 
   return { source: rewrittenSource, removed }

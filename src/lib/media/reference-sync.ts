@@ -3,7 +3,7 @@ import { Prisma, type Article, type MediaAssetStatus } from "@prisma/client"
 import {
   canonicalizeReferenceUrl,
   extractFallbackImageReferences,
-  extractImageReferences,
+  extractImageReferencesDetailed,
   normalizeReferenceUrl,
 } from "@/lib/media/references"
 
@@ -44,7 +44,11 @@ export function collectArticleMediaUrlReferencesDetailed(
 
   if (mayContainImageSyntax(content)) {
     try {
-      for (const reference of extractImageReferences(content)) {
+      const detailed = extractImageReferencesDetailed(content)
+      if (detailed.hasDynamicImgSrc) {
+        parseFailed = true
+      }
+      for (const reference of detailed.references) {
         const canonicalUrl = canonicalizeAssetUrl(reference.url)
         if (!canonicalUrl) {
           continue
@@ -222,18 +226,21 @@ export async function syncArticleMediaReferences(
   }
 
   // When MDX parsing succeeded, replace all existing references cleanly.
-  // When parsing failed, PRESERVE existing body references while still upserting
-  // any newly discovered fallback/cover URLs so no referenced image can be orphaned.
+  // Delete UnresolvedMediaReference FIRST, then ArticleMediaReference SECOND so
+  // lock order matches set-based promotion (DELETE Unresolved -> INSERT Resolved):
+  // if a concurrent promotion holds a lock on UnresolvedMediaReference, we block
+  // until it commits and then cleanly see & delete its newly promoted row instead
+  // of hitting P2002 or leaving stale refs behind.
   if (!parseFailed) {
-    await tx.articleMediaReference.deleteMany({
-      where: { articleId: article.id },
-    })
-
     if (txWithOptionalModels.unresolvedMediaReference?.deleteMany) {
       await txWithOptionalModels.unresolvedMediaReference.deleteMany({
         where: { articleId: article.id },
       })
     }
+
+    await tx.articleMediaReference.deleteMany({
+      where: { articleId: article.id },
+    })
   }
 
   if (refsByUrl.size === 0) {

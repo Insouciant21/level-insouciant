@@ -18,6 +18,7 @@ import { canonicalizeAssetUrl } from "@/lib/media/reference-sync"
 import {
   isRetryableTransactionConflict,
   reconcilePendingDeletedAssetCleanups,
+  resetCleanupSchedulerForTests,
 } from "@/lib/media/purge-cleanup"
 import { prisma } from "@/lib/prisma"
 
@@ -53,6 +54,7 @@ export type RemoteUploadSessionResponse = {
 export function resetRemoteSyncThrottleForTests(): void {
   inFlightSync = null
   lastAutoSyncCompletedAt = 0
+  resetCleanupSchedulerForTests()
 }
 
 export function mapRemoteStatusToLocal(
@@ -766,8 +768,17 @@ async function runIncrementalSync(maxPages: number): Promise<SyncRemoteMediaResu
     // Non-fatal housekeeping.
   }
 
+  // Step C: Bounded background cleanup so interactive listMediaAssets / sync calls
+  // stay fast (< ~1s extra budget) while steadily draining deleted-asset references.
+  await reconcilePendingDeletedAssetCleanups({
+    maxAssets: 5,
+    maxDurationMs: 1_000,
+    maxBatchesPerAsset: 2,
+  })
+
+  // Record completion timestamp AFTER cleanup finishes so the 5s auto-sync
+  // throttle actually protects consecutive media library loads.
   lastAutoSyncCompletedAt = Date.now()
-  await reconcilePendingDeletedAssetCleanups()
   return {
     skipped: false,
     syncedEvents,
