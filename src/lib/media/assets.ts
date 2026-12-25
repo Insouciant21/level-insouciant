@@ -502,6 +502,36 @@ function normalizePurgeWorkerError(error: unknown): Error {
   return normalizeMediaServiceError(error)
 }
 
+function incompleteDraftReferencesUrl(
+  incomplete: { content: string; cover: string | null },
+  canonicalUrl: string
+): boolean {
+  if (
+    incomplete.cover !== null &&
+    canonicalizeAssetUrl(decodeHtmlCharacterReferences(incomplete.cover)) ===
+      canonicalUrl
+  ) {
+    return true
+  }
+
+  // Cheap O(N) substring pre-filter before running fence/code-span stripping so
+  // hundreds of unrelated incomplete drafts never stall the MediaAsset write lock.
+  const mayMatchRaw = incomplete.content.includes(canonicalUrl)
+  const mayMatchDecoded =
+    !mayMatchRaw &&
+    (incomplete.content.includes("&") || incomplete.content.includes("\\")) &&
+    decodeHtmlCharacterReferences(incomplete.content).includes(canonicalUrl)
+  if (!mayMatchRaw && !mayMatchDecoded) {
+    return false
+  }
+
+  const nonCodeContent = stripExcludedCodeRanges(incomplete.content)
+  return (
+    nonCodeContent.includes(canonicalUrl) ||
+    decodeHtmlCharacterReferences(nonCodeContent).includes(canonicalUrl)
+  )
+}
+
 function isExplicitPreR2PurgeRejection(code: string): boolean {
   return (
     code === "MEDIA_PURGE_FORBIDDEN" ||
@@ -736,17 +766,7 @@ export async function deleteMediaAsset(
           select: { id: true, content: true, cover: true },
         })
         for (const incomplete of incompleteArticles) {
-          const nonCodeContent = stripExcludedCodeRanges(incomplete.content)
-          if (
-            nonCodeContent.includes(canonicalUrl) ||
-            decodeHtmlCharacterReferences(nonCodeContent).includes(
-              canonicalUrl
-            ) ||
-            (incomplete.cover !== null &&
-              canonicalizeAssetUrl(
-                decodeHtmlCharacterReferences(incomplete.cover)
-              ) === canonicalUrl)
-          ) {
+          if (incompleteDraftReferencesUrl(incomplete, canonicalUrl)) {
             throw new Error("MEDIA_REFERENCE_REWRITE_FAILED")
           }
         }
@@ -1159,17 +1179,7 @@ export async function retryMediaAssetDeletion(
           select: { id: true, content: true, cover: true },
         })
         for (const incomplete of incompleteArticles ?? []) {
-          const nonCodeContent = stripExcludedCodeRanges(incomplete.content)
-          if (
-            nonCodeContent.includes(canonicalUrl) ||
-            decodeHtmlCharacterReferences(nonCodeContent).includes(
-              canonicalUrl
-            ) ||
-            (incomplete.cover !== null &&
-              canonicalizeAssetUrl(
-                decodeHtmlCharacterReferences(incomplete.cover)
-              ) === canonicalUrl)
-          ) {
+          if (incompleteDraftReferencesUrl(incomplete, canonicalUrl)) {
             throw new Error("MEDIA_ASSET_IN_USE")
           }
         }

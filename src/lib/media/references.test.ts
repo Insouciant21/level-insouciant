@@ -208,5 +208,69 @@ describe("MDX image references", () => {
     expect(decodeHtmlCharacterReferences(stripped)).not.toContain(
       "https://img.test/post/a.png"
     )
+
+    // Round 7 P1: fence immediately after `<div>` with internal blank line must
+    // NOT misread closing `~~~` as an opening fence and swallow trailing real images!
+    const divFenceThenRealImage = [
+      "<div>",
+      "~~~js",
+      "function example() {",
+      "",
+      "  return true",
+      "}",
+      "~~~",
+      "",
+      "![real](https://img.test/post/real-after-fence.png)",
+    ].join("\n")
+    expect(extractFallbackImageReferences(divFenceThenRealImage)).toEqual([
+      { url: "https://img.test/post/real-after-fence.png", count: 1 },
+    ])
+
+    // Reverse case: `<div>` immediately followed by fenced single-line encoded demo
+    const divImmediateFenceDemo = [
+      "<div>",
+      "~~~md",
+      "![demo](https:&#47;&#47;img.test/post/demo-only.png)",
+      "~~~",
+    ].join("\n")
+    expect(extractFallbackImageReferences(divImmediateFenceDemo)).toEqual([])
+
+    // Round 7 P2: blockquoted multi-line images/JSX/defs, escaped `\]` in alt,
+    // and `<img alt="A > B"\n src=...>`
+    const containerEdgeCases = [
+      "<div>",
+      "",
+      ">     ![a](",
+      ">   https:&#47;&#47;img.test/post/quote-md.png",
+      ">     )",
+      "",
+      ">     <img",
+      '>   src="https:&#47;&#47;img.test/post/quote-jsx.png"',
+      ">     />",
+      "",
+      "> ![a][qpic]",
+      ">",
+      ">     [qpic]:",
+      ">   https:&#47;&#47;img.test/post/quote-def.png",
+      "",
+      "![alt \\] text](",
+      "  https:&#47;&#47;img.test/post/escaped-alt.png",
+      ")",
+      "",
+      '<img alt="A > B"',
+      '  src="https:&#47;&#47;img.test/post/quoted-gt.png"',
+      "/>",
+    ].join("\n")
+    expect(
+      extractFallbackImageReferences(containerEdgeCases)
+        .map((r) => r.url)
+        .sort()
+    ).toEqual([
+      "https://img.test/post/escaped-alt.png",
+      "https://img.test/post/quote-def.png",
+      "https://img.test/post/quote-jsx.png",
+      "https://img.test/post/quote-md.png",
+      "https://img.test/post/quoted-gt.png",
+    ])
   })
 })

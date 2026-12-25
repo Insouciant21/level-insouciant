@@ -33,15 +33,15 @@ type MdxNode = {
 }
 
 const HTML_IMG_SRC_RE =
-  /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi
+  /<img\b(?:[^>"']|"[^"]*"|'[^']*')*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi
 const ANGLE_BRACKET_URL_RE = /<(https?:\/\/[^<>\r\n]+)>/gi
 const RAW_HTTP_URL_RE = /\bhttps?:\/\/[^\s"'<>()`]+/gi
 const MULTILINE_MD_IMAGE_RE =
-  /!\[(?:\[[^\]]*\]|[^\[\]])*\]\(\s*(?:<(https?:\/\/[^<>\r\n]+)>|(https?:\/\/[^\s"'<>()`]+))/gi
+  /!\[(?:\\[\s\S]|\[(?:\\[\s\S]|[^\[\]])*\]|[^\[\]\\])*\]\(\s*(?:<(https?:\/\/[^<>\r\n]+)>|(https?:\/\/[^\s"'<>()`]+))/gi
 const MULTILINE_MD_DEF_RE =
   /^[ \t]*\[[^\]]+\]:[ \t]*\r?\n?[ \t]*(?:<(https?:\/\/[^<>\r\n]+)>|(https?:\/\/[^\s"'<>()`]+))/gm
 const CHAR_REF_RE = /&(?:#([0-9]+)|#[xX]([0-9a-fA-F]+)|([a-zA-Z][a-zA-Z0-9]+));/g
-const MARKDOWN_PUNCT_ESCAPE_RE = /\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g
+const URL_BACKSLASH_ESCAPE_RE = /\\([:/._~?#&=+%@-])/g
 
 const NAMED_CHARACTER_REFERENCES: Record<string, string> = {
   amp: "&",
@@ -135,82 +135,153 @@ export function decodeHtmlCharacterReferences(input: string): string {
       return full
     }
   )
-  return decodedRefs.replace(MARKDOWN_PUNCT_ESCAPE_RE, "$1")
+  return decodedRefs.replace(URL_BACKSLASH_ESCAPE_RE, "$1")
 }
 
 const commonMarkFallbackParser = unified().use(remarkParse).use(remarkGfm)
 
-function isFencedCodeNode(source: string, node: MdxNode): boolean {
-  const start = node.position?.start.offset
-  const end = node.position?.end.offset
-  if (start === undefined || end === undefined || start >= end) {
-    return false
+function parseBlockquotePrefix(line: string): {
+  quoteDepth: number
+  rest: string
+} {
+  let quoteDepth = 0
+  let rest = line
+  while (true) {
+    const match = /^[ \t]*>[ \t]?/.exec(rest)
+    if (!match) break
+    quoteDepth += 1
+    rest = rest.slice(match[0].length)
   }
-  const firstLineEnd = source.indexOf("\n", start)
-  const firstLine = source.slice(
-    start,
-    firstLineEnd === -1 || firstLineEnd > end ? end : firstLineEnd
-  )
-  return /^(?:[ \t]*>[ \t]?)* {0,3}(?:`{3,}|~{3,})/.test(firstLine)
+  return { quoteDepth, rest }
 }
 
-function stripExcludedCodeRangesFromTree(source: string, tree: MdxNode): string {
-  const ranges: Array<{ start: number; end: number }> = []
-  visitAllNodes(tree, (node) => {
-    const isExcluded =
-      node.type === "inlineCode" ||
-      (node.type === "code" && isFencedCodeNode(source, node))
-    if (!isExcluded) return
-    const start = node.position?.start.offset
-    const end = node.position?.end.offset
-    if (start !== undefined && end !== undefined && start < end) {
-      ranges.push({ start, end })
+function stripQuoteLevels(line: string, count: number): string {
+  let rest = line
+  for (let i = 0; i < count; i += 1) {
+    const match = /^[ \t]*>[ \t]?/.exec(rest)
+    if (!match) break
+    rest = rest.slice(match[0].length)
+  }
+  return rest
+}
+
+function stripInlineCodeSpansFromParagraph(paragraph: string): string {
+  if (!paragraph.includes("`")) {
+    return paragraph
+  }
+  let out = ""
+  let i = 0
+  while (i < paragraph.length) {
+    if (paragraph[i] !== "`") {
+      out += paragraph[i]
+      i += 1
+      continue
     }
-  })
-  if (ranges.length === 0) {
-    return source
-  }
-  ranges.sort((a, b) => a.start - b.start)
-  let result = ""
-  let cursor = 0
-  for (const range of ranges) {
-    if (range.end <= cursor) continue
-    const sliceStart = Math.max(range.start, cursor)
-    if (sliceStart > cursor) {
-      result += source.slice(cursor, sliceStart)
+    let ticks = 0
+    while (i + ticks < paragraph.length && paragraph[i + ticks] === "`") {
+      ticks += 1
     }
-    result += " "
-    cursor = range.end
+    let j = i + ticks
+    let found = -1
+    while (j < paragraph.length) {
+      if (paragraph[j] !== "`") {
+        j += 1
+        continue
+      }
+      let closeTicks = 0
+      while (j + closeTicks < paragraph.length && paragraph[j + closeTicks] === "`") {
+        closeTicks += 1
+      }
+      if (closeTicks === ticks) {
+        found = j + closeTicks
+        break
+      }
+      j += closeTicks
+    }
+    if (found !== -1) {
+      out += " "
+      i = found
+    } else {
+      out += paragraph.slice(i, i + ticks)
+      i += ticks
+    }
   }
-  if (cursor < source.length) {
-    result += source.slice(cursor)
-  }
-  return result
+  return out
 }
 
 /**
- * Removes real code regions (fenced code blocks including blockquoted fences and
- * inline code spans) while keeping raw HTML and 4-space-indented content (which
- * are NOT code blocks in MDX). Shared between fallback reference extraction and
- * delete-side incomplete-draft checks so fenced examples never block deletion.
+ * Line-oriented MDX fence + inline-code stripper.
+ * Unlike CommonMark (where `<div>\n~~~js` swallows the opening fence into an
+ * HTML block and misreads the closing `~~~` as an unclosed opening fence!),
+ * MDX respects fenced code boundaries inside JSX blocks and disables 4-space
+ * indented code blocks. Strips real fenced code blocks (including blockquoted
+ * fences and longer closing fences) and inline code spans while preserving all
+ * raw HTML, JSX, and 4-space-indented content.
  */
 export function stripExcludedCodeRanges(source: string): string {
-  const tree = commonMarkFallbackParser.parse(source) as MdxNode
-  return stripExcludedCodeRangesFromTree(source, tree)
+  const lines = source.split(/\r?\n/)
+  const outLines: string[] = []
+  let openFence: {
+    char: "`" | "~"
+    length: number
+    quoteDepth: number
+  } | null = null
+
+  for (const line of lines) {
+    const { quoteDepth, rest } = parseBlockquotePrefix(line)
+
+    if (openFence) {
+      if (quoteDepth < openFence.quoteDepth) {
+        openFence = null
+      } else {
+        const inner = stripQuoteLevels(line, openFence.quoteDepth)
+        const closeMatch = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(inner)
+        if (
+          closeMatch &&
+          closeMatch[1]![0] === openFence.char &&
+          closeMatch[1]!.length >= openFence.length
+        ) {
+          openFence = null
+        }
+        outLines.push("")
+        continue
+      }
+    }
+
+    const openMatch = /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(rest)
+    if (openMatch) {
+      const marker = openMatch[1]!
+      const info = openMatch[2]!
+      const char = marker[0] as "`" | "~"
+      if (char === "~" || !info.includes("`")) {
+        openFence = { char, length: marker.length, quoteDepth }
+        outLines.push("")
+        continue
+      }
+    }
+
+    outLines.push(line)
+  }
+
+  // Strip inline code spans per paragraph (never crossing blank lines).
+  return outLines
+    .join("\n")
+    .split(/\n{2,}/)
+    .map(stripInlineCodeSpansFromParagraph)
+    .join("\n\n")
 }
 
 /**
  * Fallback scanner used ONLY when full MDX parsing fails (e.g., non-self-closing
  * HTML `<img src="...">` tags or unclosed HTML blocks like `<div>\n![draft](url)`).
- * Uses CommonMark + GFM (`remark-parse`, without `remark-mdx`) so fenced/blockquote
- * code blocks and inline code spans stay ignored, while raw HTML blocks and
- * 4-space-indented blocks (which are NOT code blocks in MDX) are scanned for all
- * HTTP(S) URLs (including HTML/MDX character-reference-encoded URLs) so managed
- * image URLs still acquire `FOR SHARE` and stay symmetric with the delete-side
- * incomplete-draft guard.
+ * Strips real MDX fenced code blocks and inline code spans first so CommonMark
+ * HTML-block rules can never confuse fence boundaries, then runs CommonMark + GFM
+ * plus container-aware multi-line scanning (handling blockquote continuations,
+ * escaped brackets, quoted `>` in `<img>`, and HTML/MDX character references).
  */
 export function extractFallbackImageReferences(source: string): MediaReference[] {
-  const tree = commonMarkFallbackParser.parse(source) as MdxNode
+  const nonCodeSource = stripExcludedCodeRanges(source)
+  const tree = commonMarkFallbackParser.parse(nonCodeSource) as MdxNode
   const definitions = collectDefinitions(tree)
   const references = new Map<string, MediaReference>()
 
@@ -238,14 +309,10 @@ export function extractFallbackImageReferences(source: string): MediaReference[]
       }
     }
 
-    // CommonMark treats `<div>\n...` as a raw HTML block and 4-space-indented
-    // lines after a blank line as an indented code block, whereas MDX disables
-    // indented code blocks completely. Scan raw HTML nodes and non-fenced
-    // indented code nodes (both raw and character-reference-decoded) for
-    // `<img src=...>`, angle-bracket URLs, and raw HTTP(S) URLs without
-    // double-counting URLs already captured above.
-    const isIndentedCodeNode =
-      node.type === "code" && !isFencedCodeNode(source, node)
+    // All real fenced code blocks were already removed in `nonCodeSource`, so any
+    // remaining `code` node is an indented block (which MDX treats as normal
+    // content, not code).
+    const isIndentedCodeNode = node.type === "code"
     if (
       (node.type === "html" || isIndentedCodeNode) &&
       typeof node.value === "string"
@@ -298,9 +365,6 @@ export function extractFallbackImageReferences(source: string): MediaReference[]
   })
 
   // Cross-node reference definitions: e.g. `<div>\n![photo][p]\n\n[p]: https://...`
-  // leaves `![photo][p]` inside the `html` node while `[p]: URL` is parsed as a
-  // top-level `definition` node without an `imageReference`. Include any uncounted
-  // definition URLs when a raw HTML block contains a Markdown image marker (`![`).
   if (hasHtmlImageMarker && definitions.size > 0) {
     for (const defUrl of definitions.values()) {
       const trimmed = decodeHtmlCharacterReferences(defUrl).trim()
@@ -310,17 +374,16 @@ export function extractFallbackImageReferences(source: string): MediaReference[]
     }
   }
 
-  // Cross-node multi-line fallback on the code-stripped source: CommonMark can
-  // split a 4-space-indented `![a](\n` or `<img\n` from a 2-space-indented URL
-  // line across two separate AST nodes. Scan non-code source (raw + decoded) for
-  // multi-line `<img>`, multi-line Markdown images, and multi-line definitions
-  // without touching fenced code blocks or inline code spans.
-  const nonCodeSource = stripExcludedCodeRangesFromTree(source, tree)
-  const decodedNonCode = decodeHtmlCharacterReferences(nonCodeSource)
+  // Container-aware cross-node multi-line fallback: strip leading blockquote `>`
+  // prefixes so multi-line Markdown images, JSX `<img>` tags, and link definitions
+  // inside blockquotes (`> ![a](\n> https://...\n> )`) match cleanly without
+  // touching fenced code blocks or inline code spans.
+  const unquotedNonCode = nonCodeSource.replace(/^[ \t]*(?:>[ \t]?)+/gm, "")
+  const decodedUnquoted = decodeHtmlCharacterReferences(unquotedNonCode)
   const crossNodeSources =
-    decodedNonCode !== nonCodeSource
-      ? [nonCodeSource, decodedNonCode]
-      : [nonCodeSource]
+    decodedUnquoted !== unquotedNonCode
+      ? [unquotedNonCode, decodedUnquoted]
+      : [unquotedNonCode]
 
   for (const candidateSource of crossNodeSources) {
     HTML_IMG_SRC_RE.lastIndex = 0
