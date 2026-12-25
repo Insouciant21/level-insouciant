@@ -276,3 +276,65 @@ it("appends older threads and keeps nested replies", async () => {
   await within(second).findByText("new reply")
   expect(screen.getByText("first")).toBeTruthy()
 })
+
+it("replaces an outstanding first page after a comment is saved", async () => {
+  const first = Promise.withResolvers<void>()
+  const comment = {
+    id: "saved",
+    content: "Saved while loading",
+    authorName: "Test User",
+    createdAt: "2026-08-02T00:00:00.000Z",
+    parentId: null,
+    replyToAuthorName: null,
+    replies: [],
+  }
+  let reads = 0
+  const path = "http://localhost/api/articles/test-article/comments"
+  server.use(
+    http.get(path, async () => {
+      if (++reads === 1) {
+        await first.promise
+        return HttpResponse.json(initialComments)
+      }
+      return HttpResponse.json({ comments: [comment], nextCursor: null })
+    }),
+    http.post(path, () => HttpResponse.json({ comment }, { status: 201 }))
+  )
+  renderPanel()
+  await screen.findByLabelText("阅读次数：43")
+  fireEvent.change(screen.getByLabelText("评论内容"), {
+    target: { value: comment.content },
+  })
+  fireEvent.click(screen.getByRole("button", { name: "提交评论" }))
+  await screen.findByLabelText("评论数：1")
+  first.resolve()
+  await screen.findByText(comment.content)
+  expect(reads).toBe(2)
+})
+
+it("does not duplicate a comment already present in a racing GET", async () => {
+  const comment = {
+    id: "saved",
+    content: "Already visible",
+    authorName: "Test User",
+    createdAt: "2026-08-02T00:00:00.000Z",
+    parentId: null,
+    replyToAuthorName: null,
+    replies: [],
+  }
+  const path = "http://localhost/api/articles/test-article/comments"
+  server.use(
+    http.get(path, () =>
+      HttpResponse.json({ comments: [comment], nextCursor: null })
+    ),
+    http.post(path, () => HttpResponse.json({ comment }, { status: 201 }))
+  )
+  renderPanel()
+  await screen.findByText(comment.content)
+  fireEvent.change(await screen.findByLabelText("评论内容"), {
+    target: { value: comment.content },
+  })
+  fireEvent.click(screen.getByRole("button", { name: "提交评论" }))
+  await screen.findByLabelText("评论数：1")
+  expect(screen.getAllByText(comment.content)).toHaveLength(1)
+})

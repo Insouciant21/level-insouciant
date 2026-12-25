@@ -329,3 +329,19 @@ it("allows the full archive a larger share of the same byte budget", async () =>
     await next.arrayBuffer()
   }
 })
+
+it("does not let a timed-out stream overwrite its successor", async () => {
+  vi.useFakeTimers()
+  const cache = new PublicPageCache()
+  const old = await cache.respond(request(), async () => html("old"))
+  await vi.advanceTimersByTimeAsync(550)
+  expect(
+    await (await cache.respond(request(), async () => html("new"))).text()
+  ).toBe("new")
+  expect(await old.text()).toBe("old")
+  expect(
+    await (
+      await cache.respond(request(), async () => html("unexpected"))
+    ).text()
+  ).toBe("new")
+})

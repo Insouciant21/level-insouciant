@@ -150,19 +150,14 @@ export class PublicPageCache {
     const timer = setTimeout(release, 500)
     this.pending.set(key, { done, release })
     try {
-      return this.capture(key, generation, await render(), release)
+      return this.capture(key, await render(), release)
     } catch (error) {
       release()
       throw error
     }
   }
 
-  private capture(
-    key: string,
-    generation: number,
-    response: Response,
-    release: () => void
-  ) {
+  private capture(key: string, response: Response, release: () => void) {
     if (
       response.status !== 200 ||
       !response.body ||
@@ -197,8 +192,8 @@ export class PublicPageCache {
         controller.enqueue(chunk)
       },
       flush: () => {
-        // Do not restore old HTML after a content write or retain large pages.
-        if (generation !== this.generation || bytes > limit) return
+        // Timeout and clear() both revoke this stream's right to populate the key.
+        if (bytes > limit || this.pending.get(key)?.release !== release) return
         const complete = new Uint8Array(bytes)
         let offset = 0
         for (const chunk of chunks) {

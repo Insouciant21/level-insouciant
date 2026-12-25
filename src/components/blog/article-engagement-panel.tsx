@@ -69,6 +69,12 @@ function insertComment(
 ): InfiniteData<CommentPage> {
   const pages = [...data.pages]
   if (!incoming.parentId) {
+    if (
+      pages.some((page) =>
+        page.comments.some((item) => item.id === incoming.id)
+      )
+    )
+      return data
     pages[0] = { ...pages[0], comments: [incoming, ...pages[0].comments] }
   } else {
     for (const [index, page] of pages.entries()) {
@@ -96,6 +102,8 @@ function insertReply(
   const nextComments = comments.map((comment) => {
     if (comment.id === parentId) {
       inserted = true
+      if (comment.replies.some((reply) => reply.id === incoming.id))
+        return comment
       return {
         ...comment,
         replies: [...comment.replies, incoming],
@@ -446,10 +454,11 @@ function ArticleEngagementPanel({ slug }: ArticleEngagementPanelProps) {
 
   function addComment(comment: Comment) {
     const queryKey = commentsQueryKey(slug)
+    // Invalidation alone can reuse a first page read started before the write.
+    const cancelled = queryClient.cancelQueries({ queryKey })
     if (!queryClient.getQueryData(queryKey)) {
-      void queryClient.invalidateQueries({ queryKey })
+      void cancelled.then(() => queryClient.invalidateQueries({ queryKey }))
     } else {
-      void queryClient.cancelQueries({ queryKey })
       queryClient.setQueryData<InfiniteData<CommentPage>>(
         queryKey,
         (current) => current && insertComment(current, comment)
