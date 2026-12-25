@@ -1,3 +1,5 @@
+import { createMediaServiceClient } from "@level-insouciant/media-client"
+
 import type {
   CosStorageConfig,
   MediaProviderKey,
@@ -7,6 +9,14 @@ import type {
 } from "@/lib/media/types"
 
 const MEDIA_STORAGE_NOT_CONFIGURED = "MEDIA_STORAGE_NOT_CONFIGURED"
+const MEDIA_SERVICE_UNAVAILABLE = "MEDIA_SERVICE_UNAVAILABLE"
+
+export type MediaBackendMode = "local" | "remote"
+
+export type RemoteMediaServiceConfig = {
+  baseUrl: string
+  token: string
+}
 
 function configurationError(): Error {
   return new Error(MEDIA_STORAGE_NOT_CONFIGURED)
@@ -24,6 +34,39 @@ function requiredEnv(name: string): string {
 
 function normalizePublicBaseUrl(value: string): string {
   return value.trim().replace(/\/+$/, "")
+}
+
+export function getMediaBackendMode(): MediaBackendMode {
+  const raw = process.env.MEDIA_BACKEND?.trim().toLowerCase()
+
+  if (!raw || raw === "local") {
+    return "local"
+  }
+
+  if (raw === "remote") {
+    return "remote"
+  }
+
+  throw configurationError()
+}
+
+export function getRemoteMediaServiceConfig(): RemoteMediaServiceConfig {
+  const baseUrl = process.env.MEDIA_SERVICE_URL?.trim().replace(/\/+$/, "")
+  const token = process.env.MEDIA_SERVICE_TOKEN?.trim()
+
+  if (!baseUrl || !token) {
+    throw new Error(MEDIA_SERVICE_UNAVAILABLE)
+  }
+
+  return { baseUrl, token }
+}
+
+export function getRemoteMediaClient() {
+  const config = getRemoteMediaServiceConfig()
+  return createMediaServiceClient({
+    baseUrl: config.baseUrl,
+    token: config.token,
+  })
 }
 
 function readOssConfig(): OssStorageConfig {

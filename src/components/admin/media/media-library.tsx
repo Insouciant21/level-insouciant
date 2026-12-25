@@ -8,7 +8,10 @@ import {
   Search,
 } from "lucide-react"
 
-import { fetchMediaAssets } from "@/components/admin/media/media-api"
+import {
+  fetchMediaAssets,
+  syncRemoteMedia,
+} from "@/components/admin/media/media-api"
 import { MediaAssetCard } from "@/components/admin/media/media-asset-card"
 import { MediaAssetDetailsPanel } from "@/components/admin/media/media-asset-details"
 import { MediaUploadQueue } from "@/components/admin/media/media-upload-queue"
@@ -36,6 +39,8 @@ function MediaLibrary({ initialData }: MediaLibraryProps) {
   const [status, setStatus] = useState<MediaListStatus>("all")
   const [page, setPage] = useState(initialData.page)
   const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [isSyncing, setIsSyncing] = useState(false)
+  const [syncError, setSyncError] = useState<string | null>(null)
 
   useEffect(() => {
     const trimmed = searchInput.trim()
@@ -150,6 +155,19 @@ function MediaLibrary({ initialData }: MediaLibraryProps) {
       refetchType: "none",
     })
   }, [debouncedQuery, page, queryClient, status])
+
+  const handleManualSync = useCallback(async () => {
+    setIsSyncing(true)
+    setSyncError(null)
+    try {
+      await syncRemoteMedia()
+      await queryClient.invalidateQueries({ queryKey: ["admin-media-list"] })
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : "同步远端图床失败")
+    } finally {
+      setIsSyncing(false)
+    }
+  }, [queryClient])
 
   const handleOpenAsset = useCallback((asset: MediaAssetSummary) => {
     setSelectedId(asset.id)
@@ -269,18 +287,34 @@ function MediaLibrary({ initialData }: MediaLibraryProps) {
               <option value="unlinked">未关联</option>
             </select>
           </label>
-          <Button
-            type="button"
-            variant="outline"
-            onClick={() => void listQuery.refetch()}
-            disabled={isLoading}
-          >
-            <RefreshCw
-              className={isLoading ? "size-4 animate-spin" : "size-4"}
-              aria-hidden="true"
-            />
-            刷新
-          </Button>
+          <div className="flex gap-2">
+            {data.backend === "remote" ? (
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => void handleManualSync()}
+                disabled={isSyncing || isLoading}
+              >
+                <RefreshCw
+                  className={isSyncing ? "size-4 animate-spin" : "size-4"}
+                  aria-hidden="true"
+                />
+                同步远端
+              </Button>
+            ) : null}
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => void listQuery.refetch()}
+              disabled={isLoading}
+            >
+              <RefreshCw
+                className={isLoading ? "size-4 animate-spin" : "size-4"}
+                aria-hidden="true"
+              />
+              刷新
+            </Button>
+          </div>
         </div>
       </div>
 
@@ -288,6 +322,12 @@ function MediaLibrary({ initialData }: MediaLibraryProps) {
         onUploaded={handleUploaded}
         onQueueSettled={handleQueueSettled}
       />
+
+      {syncError || data.syncWarning ? (
+        <div className="border border-[var(--admin-warning)]/30 bg-[var(--admin-warning)]/10 px-4 py-3 text-sm text-[var(--admin-warning)]">
+          {syncError ?? "独立图床暂时不可达，当前显示本地缓存的媒体投影列表。"}
+        </div>
+      ) : null}
 
       {error ? (
         <div className="border border-[var(--admin-danger)]/30 bg-[var(--admin-danger)]/10 px-4 py-3 text-sm text-[var(--admin-danger)]">
@@ -307,6 +347,7 @@ function MediaLibrary({ initialData }: MediaLibraryProps) {
                 <MediaAssetCard
                   key={asset.id}
                   asset={asset}
+                  backend={data.backend}
                   priority={index < PRIORITY_THUMBNAIL_COUNT}
                   onOpen={handleOpenAsset}
                   onChanged={handleAssetChanged}
