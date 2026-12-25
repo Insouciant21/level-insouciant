@@ -1,3 +1,4 @@
+import { measure, observeRequest } from "./server/performance"
 import { defineMiddleware } from "astro:middleware"
 import { getActionContext } from "astro:actions"
 import { publicPageCache } from "./server/public-page-cache"
@@ -66,8 +67,11 @@ export const onRequest = defineMiddleware(async (context, next) => {
         })
       }
     )
-  return process.env.NODE_ENV === "production" &&
+  const timedRender = () => measure("render", render)
+  return observeRequest(context.routePattern, () =>
+    process.env.NODE_ENV === "production" &&
     process.env.PUBLIC_PAGE_CACHE !== "0"
-    ? publicPageCache.respond(request, render)
-    : render()
+      ? publicPageCache.respond(request, timedRender)
+      : timedRender()
+  )
 })

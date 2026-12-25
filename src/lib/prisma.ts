@@ -1,3 +1,4 @@
+import { recordQuery } from "@/server/performance"
 import { PrismaPg } from "@prisma/adapter-pg"
 import { Prisma, PrismaClient } from "@prisma/client"
 import { Pool } from "pg"
@@ -36,7 +37,13 @@ function getPool() {
 
 function createPrismaClient() {
   const adapter = new PrismaPg(getPool())
-  return new PrismaClient({ adapter })
+  if (process.env.PERF_LOG !== "1") return new PrismaClient({ adapter })
+  const client = new PrismaClient({
+    adapter,
+    log: [{ level: "query", emit: "event" }],
+  })
+  client.$on("query", ({ duration }) => recordQuery(duration))
+  return client
 }
 
 function getPrismaClient() {
