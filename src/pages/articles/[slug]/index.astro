@@ -3,7 +3,7 @@ import BaseLayout from "@/layouts/BaseLayout.astro"
 import { ArrowLeft } from "lucide-react"
 import { ArticleCard } from "@/components/blog/article-card"
 import { ArticlePaginationNav } from "@/components/blog/article-pagination-nav"
-import { ArticleReadingSurface } from "@/components/blog/article-reading-surface"
+import { ReadingProgressBar } from "@/components/blog/reading-progress-bar"
 import { ArticleTableOfContents } from "@/components/blog/article-table-of-contents"
 import ArticleEngagementIsland from "@/components/blog/article-engagement-island"
 import { MotionReveal } from "@/components/motion/page-transition"
@@ -49,9 +49,10 @@ if (!article) {
   notFound()
 }
 
-const [relatedArticles, pagination] = await Promise.all([
+const [relatedArticles, pagination, bodyHtml] = await Promise.all([
   getRelatedArticles(article),
   getArticlePagination(article.slug),
+  renderMdx(article.content),
 ])
 const tocItems = extractTableOfContents(article.content)
 const signal = getArchiveSignal(article)
@@ -65,7 +66,8 @@ const readingMinutes = estimateReadingMinutes(article.content)
       set:html={createArticleJsonLd(article, siteConfig)}
     />
     <div class="mx-auto grid w-full max-w-[1200px] gap-8 md:gap-10 xl:grid-cols-[minmax(0,1fr)_310px] xl:items-start">
-      <ArticleReadingSurface client:idle>
+      <article id="article-reading-root" class="min-w-0">
+        <ReadingProgressBar client:idle />
         <div
           class={`${articleDocumentPanelClass} mx-auto w-full max-w-4xl px-5 py-6 sm:px-8 sm:py-8 md:px-14 md:py-11`}
         >
@@ -132,10 +134,10 @@ const readingMinutes = estimateReadingMinutes(article.content)
           />
 
           <div class="mt-10">
-            <Fragment set:html={await renderMdx(article.content)} />
+            <Fragment set:html={bodyHtml} />
           </div>
         </div>
-      </ArticleReadingSurface>
+      </article>
 
       <ArticleTableOfContents
         client:media="(min-width: 1280px)"
