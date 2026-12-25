@@ -544,6 +544,62 @@ function serializeInlineWithoutTargets(
   return ""
 }
 
+function buildInlineSignature(
+  children: MdxNode[] | undefined,
+  definitions: Map<string, string>,
+  ancestors: MdxNode[],
+  targetCanonical: string | null
+): string {
+  if (!Array.isArray(children) || children.length === 0) return ""
+  const tokens: string[] = []
+  for (const child of children) {
+    if (
+      targetCanonical !== null &&
+      isRemovableTargetNode(child, definitions, ancestors, targetCanonical)
+    ) {
+      continue
+    }
+    let token: string
+    if (child.type === "text") {
+      if (tokens[tokens.length - 1] === "text") continue
+      token = "text"
+    } else if (child.type === "image" && typeof child.url === "string") {
+      token = `image:${canonicalizeReferenceUrl(child.url)}`
+    } else if (
+      child.type === "imageReference" &&
+      typeof child.identifier === "string"
+    ) {
+      const resolved = definitions.get(child.identifier.trim().toLowerCase())
+      token = `image:${resolved ? canonicalizeReferenceUrl(resolved) : ""}`
+    } else if (child.type === "link" && typeof child.url === "string") {
+      token = `link:${canonicalizeReferenceUrl(child.url)}[${buildInlineSignature(
+        child.children,
+        definitions,
+        [...ancestors, child],
+        targetCanonical
+      )}]`
+    } else if (child.type === "mdxJsxTextElement") {
+      token = `jsx:${child.name ?? ""}[${buildInlineSignature(
+        child.children,
+        definitions,
+        [...ancestors, child],
+        targetCanonical
+      )}]`
+    } else if (Array.isArray(child.children)) {
+      token = `${child.type}[${buildInlineSignature(
+        child.children,
+        definitions,
+        [...ancestors, child],
+        targetCanonical
+      )}]`
+    } else {
+      token = child.type
+    }
+    tokens.push(token)
+  }
+  return tokens.join(",")
+}
+
 function buildStructuralSignature(
   node: MdxNode,
   definitions: Map<string, string>,
@@ -558,8 +614,8 @@ function buildStructuralSignature(
   }
 
   if (node.type === "paragraph") {
+    const nextAncestors = [...ancestors, node]
     if (targetCanonical !== null && Array.isArray(node.children)) {
-      const nextAncestors = [...ancestors, node]
       const emptied = node.children.every(
         (child) =>
           isRemovableTargetNode(
@@ -574,7 +630,12 @@ function buildStructuralSignature(
       )
       if (emptied) return null
     }
-    return "paragraph"
+    return `paragraph[${buildInlineSignature(
+      node.children,
+      definitions,
+      nextAncestors,
+      targetCanonical
+    )}]`
   }
 
   if (node.type === "tableCell") {
@@ -586,7 +647,13 @@ function buildStructuralSignature(
     )
       .replace(/\s+/g, " ")
       .trim()
-    return `cell(${text})`
+    const inline = buildInlineSignature(
+      node.children,
+      definitions,
+      [...ancestors, node],
+      targetCanonical
+    )
+    return `cell(${text}|${inline})`
   }
 
   if (
@@ -619,7 +686,12 @@ function buildStructuralSignature(
   }
 
   if (node.type === "heading") {
-    return `heading:${(node as { depth?: number }).depth ?? 0}`
+    return `heading:${(node as { depth?: number }).depth ?? 0}[${buildInlineSignature(
+      node.children,
+      definitions,
+      [...ancestors, node],
+      targetCanonical
+    )}]`
   }
 
   return node.type

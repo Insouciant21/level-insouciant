@@ -229,6 +229,13 @@ describe("MDX image references", () => {
     expect(() => removeImageReferences(separatedLists, firstImageUrl)).toThrow(
       "MEDIA_REFERENCE_REWRITE_FAILED"
     )
+
+    // Removing an inline image between `!` and `[label](url)` would turn an
+    // ordinary link into a brand-new image node; reject rewrite instead!
+    const bangBeforeLink = `Done!<img src="${firstImageUrl}" />[查看原图](${secondImageUrl})`
+    expect(() => removeImageReferences(bangBeforeLink, firstImageUrl)).toThrow(
+      "MEDIA_REFERENCE_REWRITE_FAILED"
+    )
   })
 
   it("extractFallbackImageReferences parses non-self-closing HTML <img>, Markdown images, and reference definitions while skipping fenced code", () => {
