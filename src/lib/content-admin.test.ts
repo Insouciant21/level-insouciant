@@ -10,6 +10,7 @@ import {
   setArticleDraftState,
   updateManagedArticle,
 } from "@/lib/content-admin"
+import { runArticleTool } from "@/server/article-tools"
 import { publicPageCache } from "@/server/public-page-cache"
 
 vi.mock("@/lib/prisma", () => ({
@@ -34,6 +35,7 @@ vi.mock("@/lib/prisma", () => ({
 
 const article = {
   id: "article-1",
+  version: "3d8a223d-174f-4362-8344-307234b8ad51",
   slug: "first-article",
   title: "First article",
   desc: "Description",
@@ -112,6 +114,65 @@ async function readPublicPage(path: string) {
 }
 
 describe("managed article content helpers", () => {
+  it("keeps public pages warm for draft creates and guarded edits through both entry points", async () => {
+    const draft = { ...input, draft: true }
+    const agent = {
+      id: "token",
+      ownerId: "admin",
+      name: "editor",
+      access: "DRAFT" as const,
+    }
+    expect(await readPublicPage("/")).toBe("MISS")
+    await createManagedArticle(draft, "admin")
+    expect(await readPublicPage("/")).toBe("HIT")
+    await runArticleTool(agent, "create_draft", {
+      slug: input.slug,
+      title: input.title,
+      desc: input.desc,
+      content: input.content,
+      category: input.category,
+      tags: input.tags,
+    })
+    expect(await readPublicPage("/")).toBe("HIT")
+    vi.mocked(prisma.article.findUnique).mockResolvedValue(article as never)
+    await updateManagedArticle(article.slug, draft, "admin")
+    await runArticleTool(agent, "edit_article", {
+      slug: article.slug,
+      version: article.version,
+      title: "Edited",
+    })
+    for (const [query] of tx.article.update.mock.calls) {
+      expect(query.where).toMatchObject({
+        slug: article.slug,
+        version: article.version,
+        draft: true,
+      })
+    }
+    expect(tx.articleRevision.create).toHaveBeenCalledTimes(4)
+    expect(await readPublicPage("/")).toBe("HIT")
+  })
+
+  it("rejects stale draft saves after a concurrent publish", async () => {
+    vi.mocked(prisma.article.findUnique).mockResolvedValue(article as never)
+    tx.article.update.mockRejectedValueOnce(
+      Object.assign(new Error("stale"), { code: "P2025" })
+    )
+    await expect(
+      updateManagedArticle(article.slug, { ...input, draft: true }, "admin")
+    ).rejects.toThrow("VERSION_CONFLICT")
+    expect(tx.articleRevision.create).not.toHaveBeenCalled()
+  })
+
+  it("invalidates when saving a published article as a draft", async () => {
+    vi.mocked(prisma.article.findUnique).mockResolvedValue({
+      ...article,
+      draft: false,
+    } as never)
+    expect(await readPublicPage("/")).toBe("MISS")
+    await updateManagedArticle(article.slug, { ...input, draft: true }, "admin")
+    expect(await readPublicPage("/")).toBe("MISS")
+  })
+
   it.each([
     [
       "create",

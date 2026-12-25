@@ -5,22 +5,14 @@ type Sitemap = Array<{
   priority: number
 }>
 
-import {
-  getAllArticles,
-  getAllCategories,
-  getAllTags,
-  getArticlesByCategory,
-  getArticlesByTag,
-} from "@/lib/content"
+import { getArchiveOverview } from "@/lib/content"
 import { absoluteUrl } from "@/lib/seo"
 import { getSiteConfig } from "@/lib/site-config"
 
 export default async function sitemap(): Promise<Sitemap> {
-  const [siteConfig, articles, tags, categories] = await Promise.all([
+  const [siteConfig, { articles, tags, categories }] = await Promise.all([
     getSiteConfig(),
-    getAllArticles(),
-    getAllTags(),
-    getAllCategories(),
+    getArchiveOverview(),
   ])
 
   const staticRoutes: Sitemap = [
@@ -58,33 +50,19 @@ export default async function sitemap(): Promise<Sitemap> {
     priority: 0.8,
   }))
 
-  const tagRoutes: Sitemap = await Promise.all(
-    tags.map(async (tag) => {
-      const archive = await getArticlesByTag(tag.slug)
-      const latestDate = archive?.articles[0]?.date
+  function archiveRoutes(path: string, groups: typeof tags): Sitemap {
+    return groups.map(({ slug, latestDate }) => ({
+      url: absoluteUrl(`/${path}/${slug}`, siteConfig),
+      lastModified: new Date(latestDate),
+      changeFrequency: "weekly",
+      priority: 0.6,
+    }))
+  }
 
-      return {
-        url: absoluteUrl(`/tags/${tag.slug}`, siteConfig),
-        ...(latestDate ? { lastModified: new Date(latestDate) } : {}),
-        changeFrequency: "weekly" as const,
-        priority: 0.6,
-      }
-    })
-  )
-
-  const categoryRoutes: Sitemap = await Promise.all(
-    categories.map(async (category) => {
-      const archive = await getArticlesByCategory(category.slug)
-      const latestDate = archive?.articles[0]?.date
-
-      return {
-        url: absoluteUrl(`/categories/${category.slug}`, siteConfig),
-        ...(latestDate ? { lastModified: new Date(latestDate) } : {}),
-        changeFrequency: "weekly" as const,
-        priority: 0.6,
-      }
-    })
-  )
-
-  return [...staticRoutes, ...articleRoutes, ...tagRoutes, ...categoryRoutes]
+  return [
+    ...staticRoutes,
+    ...articleRoutes,
+    ...archiveRoutes("tags", tags),
+    ...archiveRoutes("categories", categories),
+  ]
 }

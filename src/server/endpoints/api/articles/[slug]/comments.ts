@@ -15,14 +15,34 @@ type RouteProps = {
   }>
 }
 
-export async function GET(_request: Request, { params }: RouteProps) {
+export async function GET(request: Request, { params }: RouteProps) {
   const { slug } = await params
   if (!(await isArticlePublished(slug))) {
     return Response.json({ error: "NOT_FOUND" }, { status: 404 })
   }
 
-  const comments = await listComments(slug)
-  return Response.json({ comments })
+  const query = new URL(request.url).searchParams
+  const paged = query.has("limit") || query.has("cursor")
+  const limit = Number(query.get("limit") ?? 10)
+  if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+    return Response.json({ error: "INVALID_LIMIT" }, { status: 400 })
+  }
+  let cursor = null
+  if (query.has("cursor")) {
+    const match = /^(\d{1,15})\.([a-zA-Z0-9_-]{1,128})$/.exec(
+      query.get("cursor") ?? ""
+    )
+    if (!match)
+      return Response.json({ error: "INVALID_CURSOR" }, { status: 400 })
+    cursor = { createdAt: new Date(Number(match[1])), id: match[2] }
+  }
+
+  try {
+    const page = await listComments(slug, paged ? limit : null, cursor)
+    return Response.json(paged ? page : { comments: page.comments })
+  } catch {
+    return Response.json({ error: "COMMENTS_UNAVAILABLE" }, { status: 503 })
+  }
 }
 
 export async function POST(request: Request, { params }: RouteProps) {

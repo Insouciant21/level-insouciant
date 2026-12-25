@@ -3,17 +3,18 @@ import { ArrowRight } from "lucide-react"
 
 import { getArchiveSignal } from "@/lib/archive-presentation"
 import { formatDisplayDate } from "@/lib/content-presentation"
-import type { ArticleSummary } from "@/types/blog"
+import type { HomeArticle } from "@/server/pages/index"
 
 type HomeTimelineProps = {
-  articles: ArticleSummary[]
+  articles: HomeArticle[]
+  total: number
 }
 
 const timelinePanelClass = "public-summary-panel px-6 py-6 sm:px-7"
 const timelineEntryClass =
   "public-summary-card-muted archive-card-interactive group block border-[#73766f]/48 bg-[#aaa891]/26 px-4 py-3.5 hover:border-foreground/28 hover:bg-[#d9d1ad]/52"
 
-function HomeTimeline({ articles }: HomeTimelineProps) {
+function HomeTimeline({ articles, total }: HomeTimelineProps) {
   return (
     <section className={timelinePanelClass}>
       <header className="site-section-header mb-5">
@@ -28,14 +29,14 @@ function HomeTimeline({ articles }: HomeTimelineProps) {
           href="/articles"
           className="chrome-pill hover:border-foreground/35 hover:bg-[#d9d1ad]/65"
         >
-          <span>全部 {articles.length} 份</span>
+          <span>全部 {total} 份</span>
           <ArrowRight className="size-3.5" aria-hidden="true" />
         </Link>
       </header>
 
       {articles.length > 0 ? (
         <ol className="grid gap-2.5">
-          {articles.slice(0, 6).map((article) => {
+          {articles.map((article) => {
             const signal = getArchiveSignal(article)
 
             return (

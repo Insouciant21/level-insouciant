@@ -51,15 +51,22 @@ function toArticle(record: ArticleDetailRecord): Article {
   }
 }
 
+const summaryColumns = Prisma.sql`
+  "archiveNumber", "slug", "title", "desc", "category", "tags", "cover", "draft", "publishedAt"
+`
+
+const articleOrder = [
+  { publishedAt: "desc" },
+  { archiveNumber: "desc" },
+] satisfies Prisma.ArticleOrderByWithRelationInput[]
+
 async function listArticleRecords(options?: { includeDrafts?: boolean }) {
   const includeDrafts = options?.includeDrafts ?? false
 
   return prisma.article.findMany({
     where: includeDrafts ? undefined : { draft: false },
     select: articleSummarySelect,
-    orderBy: {
-      publishedAt: "desc",
-    },
+    orderBy: articleOrder,
   })
 }
 
@@ -125,126 +132,170 @@ export async function isArticlePublished(slug: string) {
   return Boolean(record && !record.draft)
 }
 
-function countArchiveItems(items: string[]) {
-  const counts = new Map<string, number>()
-
-  for (const item of items) {
-    counts.set(item, (counts.get(item) ?? 0) + 1)
-  }
-
-  return [...counts.entries()]
-    .map(([name, count]) => ({
-      name,
-      slug: toArchiveSlug(name),
-      count,
-    }))
-    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
+type ArchiveGroup = {
+  name: string
+  slug: string
+  count: number
+  latestDate: string
+  articles: ArticleSummary[]
 }
 
-export async function getAllTags() {
-  const articles = await getAllArticles()
-  return countArchiveItems(articles.flatMap((article) => article.tags))
+function groupArchives(
+  articles: ArticleSummary[],
+  scope: "tags" | "categories" | "both",
+  includeArticles = false
+) {
+  const tags = new Map<string, ArchiveGroup>()
+  const categories = new Map<string, ArchiveGroup>()
+  const slugs = new Map<string, string>()
+  const seenTags = new Set<string>()
+
+  function add(
+    groups: Map<string, ArchiveGroup>,
+    name: string,
+    article: ArticleSummary
+  ) {
+    let slug = slugs.get(name)
+    if (slug === undefined) {
+      slug = toArchiveSlug(name)
+      slugs.set(name, slug)
+    }
+    // A post can have multiple labels that normalize to the same route.
+    if (groups === tags) {
+      if (seenTags.has(slug)) return
+      seenTags.add(slug)
+    }
+    let group = groups.get(slug)
+    if (!group) {
+      group = { name, slug, count: 0, latestDate: article.date, articles: [] }
+      groups.set(slug, group)
+    }
+    group.count++
+    if (includeArticles) group.articles.push(article)
+  }
+
+  // getAllArticles returns newest first, so the first match supplies lastmod.
+  for (const article of articles) {
+    if (scope !== "categories") {
+      seenTags.clear()
+      for (const tag of article.tags) add(tags, tag, article)
+    }
+    if (scope !== "tags") add(categories, article.category, article)
+  }
+
+  function sorted(groups: Map<string, ArchiveGroup>) {
+    return [...groups.values()].sort(
+      (a, b) => b.count - a.count || a.name.localeCompare(b.name)
+    )
+  }
+  return { tags: sorted(tags), categories: sorted(categories) }
+}
+
+function archiveItem({ name, slug, count }: ArchiveGroup) {
+  return { name, slug, count }
+}
+
+export async function getAllTags(articles?: ArticleSummary[]) {
+  const { tags } = groupArchives(articles ?? (await getAllArticles()), "tags")
+  return tags.map(archiveItem)
 }
 
 export async function getAllCategories() {
-  const articles = await getAllArticles()
-  return countArchiveItems(articles.map((article) => article.category))
+  return groupArchives(await getAllArticles(), "categories").categories.map(
+    archiveItem
+  )
 }
 
-async function filterArticlesByArchive(
-  archiveType: "tag" | "category",
-  slug: string
-): Promise<{ name: string; articles: ArticleSummary[] } | null> {
-  const normalizedSlug = toArchiveSlug(slug)
-  const articles = await getAllArticles()
-  const matched = articles.filter((article) => {
-    if (archiveType === "tag") {
-      return article.tags.some((tag) => toArchiveSlug(tag) === normalizedSlug)
+const filterArticlesByArchive = cache(
+  async (archiveType: "tag" | "category", normalizedSlug: string) => {
+    const articles: ArticleSummary[] = []
+    let name: string | undefined
+    for (const article of await getAllArticles()) {
+      const match =
+        archiveType === "tag"
+          ? article.tags.find((tag) => toArchiveSlug(tag) === normalizedSlug)
+          : toArchiveSlug(article.category) === normalizedSlug
+            ? article.category
+            : undefined
+      if (match !== undefined) {
+        name ??= match
+        articles.push(article)
+      }
     }
-
-    return toArchiveSlug(article.category) === normalizedSlug
-  })
-
-  if (matched.length === 0) {
-    return null
+    return name ? { name, articles } : null
   }
+)
 
-  const name =
-    archiveType === "tag"
-      ? matched
-          .flatMap((article) => article.tags)
-          .find((tag) => toArchiveSlug(tag) === normalizedSlug)
-      : matched[0]?.category
-
-  if (!name) {
-    return null
-  }
-
-  return {
-    name,
-    articles: matched,
-  }
+export function getArticlesByTag(slug: string) {
+  return filterArticlesByArchive("tag", toArchiveSlug(slug))
 }
 
-export async function getArticlesByTag(slug: string) {
-  return filterArticlesByArchive("tag", slug)
-}
-
-export async function getArticlesByCategory(slug: string) {
-  return filterArticlesByArchive("category", slug)
+export function getArticlesByCategory(slug: string) {
+  return filterArticlesByArchive("category", toArchiveSlug(slug))
 }
 
 export async function getArchiveOverview() {
-  const [tags, categories] = await Promise.all([
-    getAllTags(),
-    getAllCategories(),
-  ])
-
-  return {
-    tags,
-    categories,
-  }
+  const articles = await getAllArticles()
+  const { tags, categories } = groupArchives(articles, "both")
+  return { articles, tags, categories }
 }
 
 export async function getArticlePagination(slug: string) {
-  const articles = await getAllArticles()
-  const index = articles.findIndex((article) => article.slug === slug)
+  type Neighbor =
+    | (ArticleSummaryRecord & { direction: "previous" | "next" })
+    | { direction: null }
 
-  if (index === -1) {
-    return null
-  }
+  // LEFT JOIN preserves a public article with no neighbors. Reverse the list
+  // order on the newer side to pick the nearest previous article.
+  const rows = await prisma.$queryRaw<Neighbor[]>(Prisma.sql`
+    SELECT neighbor.*
+    FROM "Article" AS anchor
+    LEFT JOIN LATERAL (
+      (SELECT 'previous' AS direction, ${summaryColumns}
+       FROM "Article"
+       WHERE "draft" = false
+         AND ("publishedAt", "archiveNumber") > (anchor."publishedAt", anchor."archiveNumber")
+       ORDER BY "publishedAt" ASC, "archiveNumber" ASC LIMIT 1)
+      UNION ALL
+      (SELECT 'next' AS direction, ${summaryColumns}
+       FROM "Article"
+       WHERE "draft" = false
+         AND ("publishedAt", "archiveNumber") < (anchor."publishedAt", anchor."archiveNumber")
+       ORDER BY "publishedAt" DESC, "archiveNumber" DESC LIMIT 1)
+    ) AS neighbor ON true
+    WHERE anchor."slug" = ${slug} AND anchor."draft" = false
+  `)
 
-  return {
-    previous: index > 0 ? articles[index - 1] : null,
-    next: index < articles.length - 1 ? articles[index + 1] : null,
+  if (!rows.length) return null
+
+  const pagination: Record<"previous" | "next", ArticleSummary | null> = {
+    previous: null,
+    next: null,
   }
+  for (const row of rows) {
+    if (row.direction) pagination[row.direction] = toArticleSummary(row)
+  }
+  return pagination
 }
 
 export async function getRelatedArticles(article: ArticleSummary, limit = 2) {
-  const articles = await getAllArticles()
-  return articles
-    .filter((entry) => entry.slug !== article.slug)
-    .filter(
-      (entry) =>
-        entry.category === article.category ||
-        entry.tags.some((tag) => article.tags.includes(tag))
-    )
-    .slice(0, limit)
+  if (limit <= 0) return []
+
+  const records = await prisma.article.findMany({
+    where: {
+      draft: false,
+      slug: { not: article.slug },
+      OR: [{ category: article.category }, { tags: { hasSome: article.tags } }],
+    },
+    select: articleSummarySelect,
+    orderBy: articleOrder,
+    take: limit,
+  })
+  return records.map(toArticleSummary)
 }
 
 export async function getTagAggregates() {
-  const tags = await getAllTags()
-
-  return Promise.all(
-    tags.map(async (tag) => {
-      const archive = await getArticlesByTag(tag.slug)
-
-      return {
-        ...tag,
-        articles: archive?.articles ?? [],
-      }
-    })
-  )
+  return groupArchives(await getAllArticles(), "tags", true).tags
 }
 
 export async function searchArticles(query: string) {
@@ -254,47 +305,41 @@ export async function searchArticles(query: string) {
     return []
   }
 
-  const rows = await prisma.$queryRaw<
-    Array<{
-      id: string
-      archiveNumber: bigint
-      slug: string
-      title: string
-      desc: string
-      category: string
-      tags: string[]
-      cover: string | null
-      draft: boolean
-      publishedAt: Date
-      rank: number
-      similarity: number
-    }>
-  >(Prisma.sql`
+  // A one- or two-character substring has no interior trigram. Keep the
+  // direct checks for short searches, including matches inside Chinese words.
+  const useTrigrams = Array.from(normalizedQuery).length >= 3
+  const fuzzyMatch = useTrigrams
+    ? Prisma.sql`"searchDocument" % ${normalizedQuery}
+        AND similarity("searchDocument", ${normalizedQuery}) > 0.05`
+    : Prisma.sql`similarity("searchDocument", ${normalizedQuery}) > 0.05`
+
+  const search = prisma.$queryRaw<ArticleSummaryRecord[]>(Prisma.sql`
     SELECT
-      "id",
-      "archiveNumber",
-      "slug",
-      "title",
-      "desc",
-      "category",
-      "tags",
-      "cover",
-      "draft",
-      "publishedAt",
+      ${summaryColumns},
       ts_rank_cd(to_tsvector('simple', "searchDocument"), plainto_tsquery('simple', ${normalizedQuery})) AS "rank",
       similarity("searchDocument", ${normalizedQuery}) AS "similarity"
     FROM "Article"
     WHERE "draft" = false
       AND (
-        to_tsvector('simple', "searchDocument") @@ plainto_tsquery('simple', ${normalizedQuery})
-        OR "searchDocument" ILIKE '%' || ${normalizedQuery} || '%'
-        OR similarity("searchDocument", ${normalizedQuery}) > 0.05
+        "searchDocument" ILIKE '%' || ${normalizedQuery} || '%'
+        OR (${fuzzyMatch})
+        OR to_tsvector('simple', "searchDocument") @@ plainto_tsquery('simple', ${normalizedQuery})
       )
-    ORDER BY "rank" DESC, "similarity" DESC, "publishedAt" DESC
+    ORDER BY "rank" DESC, "similarity" DESC, "publishedAt" DESC, "archiveNumber" DESC
     LIMIT 50
   `)
 
-  return rows.map((row) => toArticleSummary(row))
+  if (!useTrigrams) return (await search).map(toArticleSummary)
+
+  // % uses an inclusive session threshold. Scope it to this transaction and
+  // retain the strict similarity check so the candidate filter loses no hits.
+  const [, rows] = await prisma.$transaction([
+    prisma.$executeRaw(
+      Prisma.sql`SET LOCAL pg_trgm.similarity_threshold = 0.05`
+    ),
+    search,
+  ])
+  return rows.map(toArticleSummary)
 }
 
 export {

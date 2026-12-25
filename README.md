@@ -175,6 +175,14 @@ Node adapter 以 SSR 模式运行，入口为 `dist/server/entry.mjs`。文章�
 
 公开页面使用 Astro ClientRouter；后台使用完整页面导航。文章、用户、修订记录与 API URL 保持不变。登录使用 Auth.js Core 和新的会话 Cookie，升级后需要重新登录一次。数据库读缓存仅在单次请求内有效；可信作者的 MDX 编译结果采用有容量限制的内存缓存。
 
-生产环境为未登录访客缓存公开页面 HTML，保留首次请求的流式输出。进程缓存有效期为 60 秒，最多保存 64 页、总计 16 MiB，单页超过 2 MiB 时跳过。文章、标签、站点设置及媒体引用保存后立即清空缓存，无需重新构建。登录访问、其他 Cookie（访客统计 Cookie 除外）、查询参数、后台和 API 跳过缓存。动态 HTML 与 API 默认 `private, no-store`；RSS、sitemap、robots 和 OG 图片由路由声明公共缓存。响应头 `X-Page-Cache: HIT/MISS` 可用于检查命中，设置 `PUBLIC_PAGE_CACHE=0` 可关闭缓存。直接 SQL 或导入脚本修改的数据最多等待 60 秒生效；进程重启会清空缓存，多实例部署需要共享失效机制。
+生产环境为未登录访客缓存公开页面 HTML，保留首次请求的流式输出。进程缓存有效期为 60 秒，最多保存 64 页、总计 16 MiB，文章总览页最多 4 MiB，其余单页最多 2 MiB。同一地址的并发访问最多等待 500 毫秒，只有完整且可共享的响应才会被复用。创建和保存纯草稿保留已有缓存。公开文章、标签、站点设置及媒体引用变更会清空缓存。登录访问、其他 Cookie（访客统计 Cookie 除外）、查询参数、后台和 API 跳过缓存。动态 HTML 与 API 默认 `private, no-store`；RSS、sitemap、robots 和 OG 图片由路由声明公共缓存。响应头 `X-Page-Cache: HIT/MISS` 可用于检查命中，设置 `PUBLIC_PAGE_CACHE=0` 可关闭缓存。直接 SQL 或导入脚本修改的数据最多等待 60 秒生效；进程重启会清空缓存，多实例部署需要共享失效机制。
 
 反向代理需传递真实 Host 和 HTTPS 协议。`astro.config.mjs` 的 `security.allowedDomains` 应包含部署域名，以允许可信代理的转发头。写请求要求匹配的 `Origin`，图片上传上限仍为 50 MB。健康检查为 `/api/health`。
+
+## 性能验证
+
+在本地生产模式服务上设置 `PERF_LOG=1` 可启用逐请求 JSON 日志。默认关闭。日志中的 `route` 为路由模板，不记录用户标识、查询参数、SQL 或正文。可按 `cache` 汇总命中、合并等待、超限及绕过原因。
+
+- `ms` 覆盖中间件处理至响应流结束，包含下游读取等待。`stages.render` 统计取得响应前的处理时间，`stages.mdx` 只统计实际执行的正文渲染。
+- `stages.db` 汇总 Prisma 查询事件的次数及耗时。并行查询耗时之和可能超过请求时间。内存字段 `rss`、`heapUsed` 和 `external` 是进程级字节数。
+- 使用 `node scripts/validation/web-vitals.mjs http://127.0.0.1:4322/` 测量本地页面。脚本通过 Playwright 的 Chromium 注入开发依赖 `web-vitals`，在两种视口执行键盘操作，输出 LCP、INP、CLS、TTFB、HTML 字节数和 DOM 节点数。时间单位为毫秒，缺失指标为 `null`。使用隔离数据库，因为进入文章互动区可能记录浏览。实验室样本不能代表线上用户分位数。

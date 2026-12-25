@@ -289,7 +289,7 @@ export async function createManagedArticle(
     await syncArticleMediaReferences(tx, article)
     return article
   })
-  invalidatePublicPages()
+  if (!normalized.draft) invalidatePublicPages()
   return result
 }
 
@@ -300,32 +300,51 @@ export async function updateManagedArticle(
   guard?: { version: string; draft: boolean; reason: string }
 ) {
   const normalized = normalizeArticleInput(input)
-  const existing = await prisma.article.findUnique({
-    where: { slug },
-  })
+  const existing =
+    guard ??
+    (await prisma.article.findUnique({
+      where: { slug },
+      select: { draft: true, version: true },
+    }))
 
   if (!existing) {
     throw new Error("ARTICLE_NOT_FOUND")
   }
 
+  // Only skip invalidation if the write itself verifies the previous draft state.
+  const draftOnly = existing.draft && normalized.draft
   const result = await prisma.$transaction(async (tx) => {
-    const article = await tx.article.update({
-      where: guard
-        ? { slug, version: guard.version, draft: guard.draft }
-        : { slug },
-      data: {
-        title: normalized.title,
-        desc: normalized.desc,
-        content: normalized.content,
-        category: normalized.category,
-        tags: normalized.tags,
-        cover: normalized.cover,
-        searchDocument: normalized.searchDocument,
-        draft: normalized.draft,
-        publishedAt: normalized.publishedAt,
-        lastEditedByUserId: editorUserId,
-      },
-    })
+    const article = await tx.article
+      .update({
+        where:
+          guard || draftOnly
+            ? { slug, version: existing.version, draft: existing.draft }
+            : { slug },
+        data: {
+          title: normalized.title,
+          desc: normalized.desc,
+          content: normalized.content,
+          category: normalized.category,
+          tags: normalized.tags,
+          cover: normalized.cover,
+          searchDocument: normalized.searchDocument,
+          draft: normalized.draft,
+          publishedAt: normalized.publishedAt,
+          lastEditedByUserId: editorUserId,
+        },
+      })
+      .catch((error: unknown) => {
+        if (
+          !guard &&
+          draftOnly &&
+          error instanceof Error &&
+          "code" in error &&
+          error.code === "P2025"
+        ) {
+          throw new Error("VERSION_CONFLICT", { cause: error })
+        }
+        throw error
+      })
 
     await createArticleRevisionSnapshot(
       tx,
@@ -336,7 +355,7 @@ export async function updateManagedArticle(
     await syncArticleMediaReferences(tx, article)
     return article
   })
-  invalidatePublicPages()
+  if (!draftOnly) invalidatePublicPages()
   return result
 }
 

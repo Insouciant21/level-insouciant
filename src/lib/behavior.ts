@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client"
 import { prisma } from "@/lib/prisma"
 
 export const BEHAVIOR_VISITOR_COOKIE = "level_insouciant_behavior_id"
@@ -27,10 +28,7 @@ type PublicCommentRecord = {
   content: string
   createdAt: Date
   parentId: string | null
-  parent: {
-    id: string
-    authorName: string
-  } | null
+  hasMore: boolean
 }
 
 type CreatedCommentRecord = {
@@ -56,44 +54,53 @@ export async function getEngagementSnapshot(
     return emptySnapshot()
   }
 
-  try {
-    const [views, likes, commentsCount, existingLike] = await Promise.all([
-      prisma.pageView.count({
-        where: { articleSlug },
-      }),
-      prisma.articleLike.count({
-        where: { articleSlug },
-      }),
-      prisma.comment.count({
-        where: {
-          articleSlug,
-          status: APPROVED_COMMENT_STATUS,
-        },
-      }),
-      viewerId
-        ? prisma.articleLike.findUnique({
-            where: {
-              articleSlug_viewerId: {
-                articleSlug,
-                viewerId,
-              },
+  const [views, likes, commentsCount, existingLike] = await Promise.all([
+    prisma.pageView.count({
+      where: { articleSlug },
+    }),
+    prisma.articleLike.count({
+      where: { articleSlug },
+    }),
+    prisma.comment.count({
+      where: {
+        articleSlug,
+        status: APPROVED_COMMENT_STATUS,
+      },
+    }),
+    viewerId
+      ? prisma.articleLike.findUnique({
+          where: {
+            articleSlug_viewerId: {
+              articleSlug,
+              viewerId,
             },
-            select: {
-              id: true,
-            },
-          })
-        : Promise.resolve(null),
-    ])
+          },
+          select: {
+            id: true,
+          },
+        })
+      : Promise.resolve(null),
+  ])
 
-    return {
-      views,
-      likes,
-      commentsCount,
-      likedByViewer: Boolean(existingLike),
-    } satisfies EngagementSnapshot
-  } catch {
-    return emptySnapshot()
-  }
+  return {
+    views,
+    likes,
+    commentsCount,
+    likedByViewer: Boolean(existingLike),
+  } satisfies EngagementSnapshot
+}
+
+// The response (including a new viewer cookie) can be lost after commit.
+// Use the existing primary key to make retries atomic across server instances.
+export async function recordViewOnce(
+  articleSlug: string,
+  viewerId: string,
+  token: string
+) {
+  await prisma.pageView.createMany({
+    data: { id: `view:${articleSlug}:${token}`, articleSlug, viewerId },
+    skipDuplicates: true,
+  })
 }
 
 export async function recordPageView(
@@ -181,37 +188,49 @@ export async function toggleLike(
 }
 
 export async function listComments(
-  articleSlug: string
-): Promise<PublicComment[]> {
-  if (!isBehaviorStorageEnabled()) {
-    return [] as PublicComment[]
-  }
+  articleSlug: string,
+  limit: number | null,
+  cursor: { createdAt: Date; id: string } | null
+) {
+  if (!isBehaviorStorageEnabled()) return { comments: [], nextCursor: null }
 
-  try {
-    const comments: PublicCommentRecord[] = await prisma.comment.findMany({
-      where: {
-        articleSlug,
-        status: APPROVED_COMMENT_STATUS,
-      },
-      orderBy: { createdAt: "asc" },
-      select: {
-        id: true,
-        authorName: true,
-        content: true,
-        createdAt: true,
-        parentId: true,
-        parent: {
-          select: {
-            id: true,
-            authorName: true,
-          },
-        },
-      },
-    })
+  const before = cursor
+    ? Prisma.sql`AND (c."createdAt", c.id) < (${cursor.createdAt}::timestamp, ${cursor.id})`
+    : Prisma.empty
 
-    return buildCommentTree(comments)
-  } catch {
-    return [] as PublicComment[]
+  // Fetch one extra root for hasMore, but never expand its replies. Approved
+  // children of hidden parents remain visible as independent threads.
+  const rows = await prisma.$queryRaw<PublicCommentRecord[]>(Prisma.sql`
+    WITH RECURSIVE roots AS (
+      SELECT c.id, c."createdAt"
+      FROM "Comment" c
+      WHERE c."articleSlug" = ${articleSlug} AND c.status = 'APPROVED'
+        AND (c."parentId" IS NULL OR NOT EXISTS (
+          SELECT 1 FROM "Comment" p WHERE p.id = c."parentId"
+            AND p."articleSlug" = c."articleSlug" AND p.status = 'APPROVED'
+        ))
+        ${before}
+      ORDER BY c."createdAt" DESC, c.id DESC
+      LIMIT ${limit === null ? null : limit + 1}
+    ), thread AS (
+      (SELECT id FROM roots ORDER BY "createdAt" DESC, id DESC LIMIT ${limit})
+      UNION ALL
+      SELECT c.id FROM "Comment" c JOIN thread t ON c."parentId" = t.id
+      WHERE c."articleSlug" = ${articleSlug} AND c.status = 'APPROVED'
+    )
+    SELECT c.id, c."parentId", c."authorName", c.content, c."createdAt",
+      EXISTS(SELECT 1 FROM roots OFFSET ${limit}) AS "hasMore"
+    FROM thread t JOIN "Comment" c ON c.id = t.id
+    ORDER BY c."createdAt" ASC, c.id ASC
+  `)
+  const comments = buildCommentTree(rows)
+  const last = comments.at(-1)
+  return {
+    comments,
+    nextCursor:
+      limit && rows[0]?.hasMore && last
+        ? `${Date.parse(last.createdAt)}.${last.id}`
+        : null,
   }
 }
 
@@ -301,6 +320,7 @@ function buildCommentTree(records: PublicCommentRecord[]): PublicComment[] {
       const parent = nodes.get(record.parentId)
 
       if (parent) {
+        node.replyToAuthorName = parent.authorName
         parent.replies.push(node)
         continue
       }
@@ -309,10 +329,7 @@ function buildCommentTree(records: PublicCommentRecord[]): PublicComment[] {
     roots.push(node)
   }
 
-  return roots.sort(
-    (left, right) =>
-      new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime()
-  )
+  return roots.reverse()
 }
 
 function toPublicComment(
@@ -324,7 +341,8 @@ function toPublicComment(
     content: record.content,
     createdAt: record.createdAt.toISOString(),
     parentId: record.parentId,
-    replyToAuthorName: record.parent?.authorName ?? null,
+    replyToAuthorName:
+      "parent" in record ? (record.parent?.authorName ?? null) : null,
     replies: [],
   }
 }

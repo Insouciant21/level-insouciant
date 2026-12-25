@@ -241,3 +241,107 @@ describe("public page cache", () => {
     }
   })
 })
+
+describe("concurrent public requests", () => {
+  it("only shares completed eligible HTML, not a response stream", async () => {
+    const cache = new PublicPageCache()
+    const render = vi.fn(async () => html())
+    const results = await Promise.all(
+      Array.from({ length: 8 }, async () =>
+        (await cache.respond(request(), render)).text()
+      )
+    )
+    expect(results).toEqual(Array(8).fill("public article"))
+    expect(render).toHaveBeenCalledTimes(1)
+  })
+
+  it("releases waiters on invalidation and ignores stale completions", async () => {
+    const cache = new PublicPageCache()
+    const old = await cache.respond(request(), async () => html("old"))
+    const waiting = cache.respond(request(), async () => html("new"))
+    cache.clear()
+    expect(await (await waiting).text()).toBe("new")
+    await old.text()
+    expect(
+      await (await cache.respond(request(), async () => html("wrong"))).text()
+    ).toBe("new")
+  })
+
+  it("does not share cookie-setting or oversized renders", async () => {
+    for (const first of [
+      html("x", { "set-cookie": "private=1" }),
+      html("oversized"),
+    ]) {
+      const cache = new PublicPageCache({ maxEntryBytes: 4 })
+      const leader = cache.respond(request(), async () => first)
+      const waiting = cache.respond(request(), async () => html("mine"))
+      await (await leader).text()
+      expect(await (await waiting).text()).toBe("mine")
+    }
+  })
+
+  it("bounds the wait for stalled readers", async () => {
+    vi.useFakeTimers()
+    const cache = new PublicPageCache()
+    const leader = await cache.respond(request(), async () => html("stalled"))
+    const render = vi.fn(async () => html("independent"))
+    const waiter = cache.respond(request(), render)
+    expect(render).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(await (await waiter).text()).toBe("independent")
+    await leader.body?.cancel()
+  })
+})
+
+it("releases a failed leader without caching partial output", async () => {
+  const cache = new PublicPageCache()
+  const leader = cache.respond(request(), async () => {
+    throw new Error("failed render")
+  })
+  const waiter = cache.respond(request(), async () => html("fresh"))
+  await expect(leader).rejects.toThrow("failed render")
+  expect(await (await waiter).text()).toBe("fresh")
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.error(new Error("broken stream"))
+    },
+  })
+  const failed = await cache.respond(
+    request(),
+    async () =>
+      new Response(stream, { headers: { "content-type": "text/html" } })
+  )
+  await expect(failed.text()).rejects.toThrow("broken stream")
+  expect(
+    await (await cache.respond(request(), async () => html("retry"))).text()
+  ).toBe("retry")
+})
+
+it("allows the full archive a larger share of the same byte budget", async () => {
+  const cache = new PublicPageCache()
+  const render = async () => html("a".repeat(3 * 1024 * 1024))
+  for (const path of ["/articles", "/articles/", "/articles/example"]) {
+    await (await cache.respond(request(path), render)).arrayBuffer()
+    const next = await cache.respond(request(path), render)
+    expect(next.headers.get("x-page-cache")).toBe(
+      path.endsWith("example") ? "MISS" : "HIT"
+    )
+    await next.arrayBuffer()
+  }
+})
+
+it("does not let a timed-out stream overwrite its successor", async () => {
+  vi.useFakeTimers()
+  const cache = new PublicPageCache()
+  const old = await cache.respond(request(), async () => html("old"))
+  await vi.advanceTimersByTimeAsync(550)
+  expect(
+    await (await cache.respond(request(), async () => html("new"))).text()
+  ).toBe("new")
+  expect(await old.text()).toBe("old")
+  expect(
+    await (
+      await cache.respond(request(), async () => html("unexpected"))
+    ).text()
+  ).toBe("new")
+})

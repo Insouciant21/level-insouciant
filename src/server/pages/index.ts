@@ -1,27 +1,36 @@
 import type { Metadata } from "@/types/seo"
-import { getAllArticles, getArchiveOverview } from "@/lib/content"
+import { getAllArticles, getAllTags } from "@/lib/content"
 import { getHitokotoQuotes } from "@/lib/hitokoto"
 import { createPageMetadata } from "@/lib/seo"
 import { getSiteConfig } from "@/lib/site-config"
 
 export async function load() {
-  const [siteConfig, archiveOverview, allArticles, hitokotoQuotes] =
-    await Promise.all([
-      getSiteConfig(),
-      getArchiveOverview(),
-      getAllArticles(),
-      getHitokotoQuotes(),
-    ])
-  const doorArticles = allArticles.slice(0, 6)
-
+  const [{ hero, profile, email }, allArticles, hitokotoQuotes] =
+    await Promise.all([getSiteConfig(), getAllArticles(), getHitokotoQuotes()])
+  const tags = await getAllTags(allArticles)
   return {
-    siteConfig,
-    archiveOverview,
-    allArticles,
+    heroTitle: hero.title,
+    profile,
+    email,
     hitokotoQuotes,
-    doorArticles,
+    articleCount: allArticles.length,
+    articles: allArticles
+      .slice(0, 6)
+      .map(({ archiveCode, slug, title, desc, date, category }) => ({
+        archiveCode,
+        slug,
+        title,
+        desc,
+        date,
+        category,
+      })),
+    tags: tags.slice(0, 14),
+    tagCount: tags.length,
   }
 }
+
+export type HomeArticle = Awaited<ReturnType<typeof load>>["articles"][number]
+
 export async function generateMetadata(): Promise<Metadata> {
   const siteConfig = await getSiteConfig()
 

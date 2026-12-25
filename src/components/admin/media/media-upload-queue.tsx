@@ -9,6 +9,7 @@ import {
 import { Check, ImagePlus, LoaderCircle, RotateCcw, X } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
+import { canStartUpload } from "./media-upload-limit"
 import { uploadMediaFile } from "@/components/admin/media/media-api"
 import type { MediaAssetSummary } from "@/lib/media/assets"
 
@@ -26,8 +27,6 @@ type MediaUploadQueueProps = {
   onUploaded: (asset: MediaAssetSummary) => void
   onQueueSettled?: (uploadedCount: number) => void
 }
-
-const MAX_CONCURRENT_UPLOADS = 3
 
 const acceptedTypes = new Set([
   "image/jpeg",
@@ -66,23 +65,32 @@ function MediaUploadQueue({
   onQueueSettled,
 }: MediaUploadQueueProps) {
   const inputRef = useRef<HTMLInputElement>(null)
-  const activeWorkersRef = useRef(0)
+  const activeRef = useRef(new Map<string, number>())
   const uploadedInBatchRef = useRef(0)
   const pendingRef = useRef<QueueItem[]>([])
   const [isDragging, setIsDragging] = useState(false)
   const [queue, setQueue] = useState<QueueItem[]>([])
 
-  const runWorker = useCallback(async () => {
-    activeWorkersRef.current += 1
+  const processQueue = useCallback(
+    function pump() {
+      const active = activeRef.current
+      const pending = pendingRef.current
+      while (
+        pending.length &&
+        canStartUpload([...active.values()], pending[0].file.size)
+      ) {
+        const nextItem = pending.shift()!
+        active.set(nextItem.id, nextItem.file.size)
+        void upload(nextItem)
+      }
 
-    try {
-      while (pendingRef.current.length > 0) {
-        const nextItem = pendingRef.current.shift()
+      if (!active.size && !pending.length && uploadedInBatchRef.current > 0) {
+        const uploadedCount = uploadedInBatchRef.current
+        uploadedInBatchRef.current = 0
+        onQueueSettled?.(uploadedCount)
+      }
 
-        if (!nextItem) {
-          continue
-        }
-
+      async function upload(nextItem: QueueItem) {
         setQueue((current) =>
           current.map((item) =>
             item.id === nextItem.id ? { ...item, status: "uploading" } : item
@@ -112,33 +120,14 @@ function MediaUploadQueue({
                 : item
             )
           )
+        } finally {
+          active.delete(nextItem.id)
+          pump()
         }
       }
-    } finally {
-      activeWorkersRef.current -= 1
-
-      if (activeWorkersRef.current === 0 && pendingRef.current.length === 0) {
-        const uploadedCount = uploadedInBatchRef.current
-        uploadedInBatchRef.current = 0
-
-        if (uploadedCount > 0) {
-          onQueueSettled?.(uploadedCount)
-        }
-      }
-    }
-  }, [onQueueSettled, onUploaded])
-
-  const processQueue = useCallback(() => {
-    const availableSlots = Math.max(
-      0,
-      MAX_CONCURRENT_UPLOADS - activeWorkersRef.current
-    )
-    const workersToStart = Math.min(availableSlots, pendingRef.current.length)
-
-    for (let index = 0; index < workersToStart; index += 1) {
-      void runWorker()
-    }
-  }, [runWorker])
+    },
+    [onQueueSettled, onUploaded]
+  )
 
   const enqueueFiles = useCallback(
     (files: File[]) => {
@@ -151,7 +140,7 @@ function MediaUploadQueue({
       const items = validFiles.map(createQueueItem)
       pendingRef.current.push(...items)
       setQueue((current) => [...current, ...items])
-      void processQueue()
+      processQueue()
     },
     [processQueue]
   )
@@ -181,12 +170,13 @@ function MediaUploadQueue({
     setQueue((current) =>
       current.map((item) => (item.id === pendingItem.id ? pendingItem : item))
     )
-    void processQueue()
+    processQueue()
   }
 
   function removeItem(id: string) {
     pendingRef.current = pendingRef.current.filter((item) => item.id !== id)
     setQueue((current) => current.filter((item) => item.id !== id))
+    processQueue()
   }
 
   return (

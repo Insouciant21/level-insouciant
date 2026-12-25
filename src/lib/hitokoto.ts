@@ -44,16 +44,22 @@ async function fetchHitokoto(slot: number) {
   }
 }
 
-async function fetchHitokotoQuotes(count: number) {
+async function fetchHitokotoQuotes(
+  count: number,
+  previous: readonly string[] = fallbackQuotes
+) {
+  let fetchedCount = 0
   const resolved: string[] = []
   const seen = new Set<string>()
 
   for (let slot = 0; slot < count; slot += 1) {
     const fetched = await fetchHitokoto(slot)
+    if (fetched) fetchedCount++
     const candidate =
       fetched && !seen.has(fetched)
         ? fetched
-        : (fallbackQuotes.find((quote) => !seen.has(quote)) ??
+        : (previous.find((quote) => !seen.has(quote)) ??
+          fallbackQuotes.find((quote) => !seen.has(quote)) ??
           fallbackQuotes[slot % fallbackQuotes.length])
 
     seen.add(candidate)
@@ -64,18 +70,26 @@ async function fetchHitokotoQuotes(count: number) {
     }
   }
 
-  return resolved
+  return { quotes: resolved, fetchedCount }
 }
 
-let cached: { expires: number; quotes: Promise<string[]> } | undefined
+let quotes: readonly string[] = fallbackQuotes
+let expires = 0
+let refreshing = false
+
+async function refreshQuotes() {
+  refreshing = true
+  try {
+    const result = await fetchHitokotoQuotes(3, quotes)
+    if (result.fetchedCount) quotes = result.quotes
+    expires = Date.now() + (result.fetchedCount === 3 ? 3_600_000 : 60_000)
+  } finally {
+    refreshing = false
+  }
+}
 
 export async function getHitokotoQuotes(count = 3) {
-  if (count !== 3) return fetchHitokotoQuotes(count)
-  if (!cached || cached.expires <= Date.now()) {
-    cached = {
-      expires: Date.now() + 3_600_000,
-      quotes: fetchHitokotoQuotes(count),
-    }
-  }
-  return cached.quotes
+  if (count !== 3) return (await fetchHitokotoQuotes(count)).quotes
+  if (!refreshing && expires <= Date.now()) void refreshQuotes()
+  return [...quotes]
 }

@@ -4,3 +4,7 @@ export const GET: APIRoute = (ctx) =>
   handlers.GET(ctx.request, {
     params: Promise.resolve(ctx.params as { slug: string }),
   })
+export const POST: APIRoute = (ctx) =>
+  handlers.POST(ctx.request, {
+    params: Promise.resolve(ctx.params as { slug: string }),
+  })

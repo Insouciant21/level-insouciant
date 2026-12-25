@@ -7,9 +7,11 @@ import rehypeKatex from "rehype-katex"
 import rehypePrettyCode from "rehype-pretty-code"
 import remarkGfm from "remark-gfm"
 import remarkMath from "remark-math"
+import { visit } from "unist-util-visit"
+import { measure } from "@/server/performance"
 
 import { CodeBlockFigure } from "@/components/blog/code-block-figure"
-import { normalizeMdxSource } from "@/lib/mdx"
+import { normalizeMdxSource, type parseMdxTree } from "@/lib/mdx"
 import { createHeadingIdFactory, extractTableOfContents } from "@/lib/toc"
 import { cn } from "@/lib/utils"
 
@@ -51,9 +53,26 @@ function createHeadingRenderer(
   }
 }
 
+// Literal JSX tags bypass MDX's Markdown component map. Route both through
+// the same renderer so spreads and expressions resolve before defaults apply.
+function remarkBodyImages() {
+  return (tree: ReturnType<typeof parseMdxTree>) => {
+    visit(tree, (node) => {
+      if (
+        (node.type === "mdxJsxFlowElement" ||
+          node.type === "mdxJsxTextElement") &&
+        node.name === "img"
+      ) {
+        node.name = "MdxBodyImage"
+      }
+    })
+  }
+}
+
 // Cache trusted author content only, never authenticated page HTML.
 const compiled = new Map<string, string>()
 let compiledBytes = 0
+const pending = new Map<string, Promise<string>>()
 const rendered = new Map<string, string>()
 let renderedBytes = 0
 const MAX_CACHE_BYTES = 16 * 1024 * 1024
@@ -71,7 +90,11 @@ async function compileSource(source: string) {
   const code = String(
     await compile(normalizeMdxSource(source), {
       outputFormat: "function-body",
-      remarkPlugins: [remarkGfm, [remarkMath, { singleDollarTextMath: true }]],
+      remarkPlugins: [
+        remarkBodyImages,
+        remarkGfm,
+        [remarkMath, { singleDollarTextMath: true }],
+      ],
       rehypePlugins: [
         rehypeKatex,
         [
@@ -106,6 +129,20 @@ export async function renderMdx(source: string) {
     return cachedHtml
   }
 
+  const existing = pending.get(key)
+  if (existing) return existing
+
+  const work = measure("mdx", () => renderSource(source, key))
+  if (pending.size >= 64) return work
+  pending.set(key, work)
+  try {
+    return await work
+  } finally {
+    pending.delete(key)
+  }
+}
+
+async function renderSource(source: string, key: string) {
   const { default: Content } = await run(await compileSource(source), {
     ...runtime,
     baseUrl: import.meta.url,
@@ -115,11 +152,30 @@ export async function renderMdx(source: string) {
   let headingIndex = 0
   const getId = (text: string) =>
     headings[headingIndex++]?.id ?? fallbackId(text)
+  let firstImage = true
+  function BodyImage({
+    loading,
+    fetchPriority,
+    ...props
+  }: ComponentPropsWithoutRef<"img">) {
+    const defer = !firstImage && fetchPriority !== "high"
+    firstImage = false
+    return (
+      <img
+        {...props}
+        fetchPriority={fetchPriority}
+        loading={loading ?? (defer ? "lazy" : undefined)}
+      />
+    )
+  }
+
   const html = renderToStaticMarkup(
     <div className="prose-block min-w-0">
       <Content
         components={{
           figure: CodeBlockFigure,
+          img: BodyImage,
+          MdxBodyImage: BodyImage,
           h2: createHeadingRenderer(getId, 2),
           h3: createHeadingRenderer(getId, 3),
         }}

@@ -15,7 +15,7 @@ const tagOverviewLinkClass =
 import type { load } from "@/server/pages/tags-index"
 import { IslandProvider } from "@/components/providers/island-provider"
 
-function View({ tags }: Awaited<ReturnType<typeof load>>) {
+function View({ tags, articlesBySlug }: Awaited<ReturnType<typeof load>>) {
   const [filterText, setFilterText] = React.useState("")
 
   const visibleTags = React.useMemo(() => {
@@ -98,7 +98,11 @@ function View({ tags }: Awaited<ReturnType<typeof load>>) {
             {visibleTags.length > 0 ? (
               <div className="grid gap-6">
                 {visibleTags.map((tag) => (
-                  <TagAggregateSection key={tag.slug} tag={tag} />
+                  <TagAggregateSection
+                    key={tag.slug}
+                    tag={tag}
+                    articlesBySlug={articlesBySlug}
+                  />
                 ))}
               </div>
             ) : (
