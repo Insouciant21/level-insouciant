@@ -1,5 +1,12 @@
 import * as React from "react"
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import {
+  type InfiniteData,
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query"
+import type { PublicComment as Comment } from "@/lib/behavior"
 import Link from "@/lib/navigation"
 import { Eye, Heart, MessageSquare, SendHorizonal } from "lucide-react"
 
@@ -21,15 +28,7 @@ type EngagementSnapshot = {
   currentUserName: string | null
 }
 
-type Comment = {
-  id: string
-  authorName: string
-  content: string
-  createdAt: string
-  parentId: string | null
-  replyToAuthorName: string | null
-  replies: Comment[]
-}
+type CommentPage = { comments: Comment[]; nextCursor: string | null }
 
 const outlineActionClass =
   "border-[#73766f]/55 bg-[#d9d1ad]/58 text-foreground shadow-[inset_0_1px_0_rgba(255,252,225,0.22),0_12px_22px_-20px_rgba(0,0,0,0.3)] hover:border-foreground/28 hover:bg-[#c6bd99]/72"
@@ -55,28 +54,36 @@ type CommentCardProps = {
   onReplySubmit: (commentId: string) => void
 }
 
-function formatCommentDate(value: string) {
-  return new Intl.DateTimeFormat("zh-CN", {
-    timeZone: "Asia/Shanghai",
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  }).format(new Date(value))
-}
+const commentDate = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai",
+  year: "numeric",
+  month: "short",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+})
 
-function insertComment(comments: Comment[], incoming: Comment): Comment[] {
+function insertComment(
+  data: InfiniteData<CommentPage>,
+  incoming: Comment
+): InfiniteData<CommentPage> {
+  const pages = [...data.pages]
   if (!incoming.parentId) {
-    return [incoming, ...comments]
+    pages[0] = { ...pages[0], comments: [incoming, ...pages[0].comments] }
+  } else {
+    for (const [index, page] of pages.entries()) {
+      const [comments, inserted] = insertReply(
+        page.comments,
+        incoming.parentId,
+        incoming
+      )
+      if (inserted) {
+        pages[index] = { ...page, comments }
+        break
+      }
+    }
   }
-
-  const [nextComments, inserted] = insertReply(
-    comments,
-    incoming.parentId,
-    incoming
-  )
-  return inserted ? nextComments : [incoming, ...comments]
+  return { ...data, pages }
 }
 
 function insertReply(
@@ -164,29 +171,62 @@ function commentsQueryKey(slug: string) {
   return ["article-comments", slug] as const
 }
 
-async function fetchEngagement(slug: string): Promise<EngagementSnapshot> {
-  const response = await fetch(`/api/articles/${slug}/engagement`, {
-    cache: "no-store",
-  })
+// Keep pending tokens across reloads, and across remounts when storage is blocked.
+const volatileViews = new Map<string, string>()
 
-  if (!response.ok) {
-    return EMPTY_ENGAGEMENT_SNAPSHOT
+function saveView(key: string, value: string) {
+  try {
+    window.sessionStorage.setItem(key, value)
+    volatileViews.delete(key)
+  } catch {
+    volatileViews.set(key, value)
   }
-
-  return (await response.json()) as EngagementSnapshot
 }
 
-async function fetchComments(slug: string): Promise<Comment[]> {
-  const response = await fetch(`/api/articles/${slug}/comments`, {
+function viewToken(key: string) {
+  let value = volatileViews.get(key)
+  if (!value) {
+    try {
+      value = window.sessionStorage.getItem(key) ?? undefined
+    } catch {
+      // Use the in-memory fallback.
+    }
+  }
+  if (value === "1") return null
+  if (value && /^pending:[0-9a-f]{32}$/.test(value)) return value.slice(8)
+  const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+    byte.toString(16).padStart(2, "0")
+  ).join("")
+  saveView(key, "pending:" + token)
+  return token
+}
+
+async function fetchEngagement(slug: string): Promise<EngagementSnapshot> {
+  const key = `level-insouciant:viewed:${slug}`
+  const token = viewToken(key)
+  const response = await fetch(`/api/articles/${slug}/engagement`, {
+    cache: "no-store",
+    ...(token ? { method: "POST", headers: { "Idempotency-Key": token } } : {}),
+  })
+  if (!response.ok) throw new Error("ENGAGEMENT_FAILED")
+  const snapshot = (await response.json()) as EngagementSnapshot & {
+    viewRecorded?: boolean
+  }
+  if (token && snapshot.viewRecorded === true) saveView(key, "1")
+  return snapshot
+}
+
+async function fetchComments(
+  slug: string,
+  cursor: string | null
+): Promise<CommentPage> {
+  const query = new URLSearchParams({ limit: "10" })
+  if (cursor) query.set("cursor", cursor)
+  const response = await fetch(`/api/articles/${slug}/comments?${query}`, {
     cache: "no-store",
   })
-
-  if (!response.ok) {
-    return []
-  }
-
-  const payload = (await response.json()) as { comments: Comment[] }
-  return payload.comments
+  if (!response.ok) throw new Error("COMMENTS_FAILED")
+  return response.json()
 }
 
 async function toggleLike(slug: string): Promise<LikePayload> {
@@ -273,7 +313,7 @@ function CommentCard({
             dateTime={comment.createdAt}
             className="font-mono text-xs text-muted-foreground"
           >
-            {formatCommentDate(comment.createdAt)}
+            {commentDate.format(new Date(comment.createdAt))}
           </time>
           {canReply ? (
             isReplying ? (
@@ -387,52 +427,40 @@ function ArticleEngagementPanel({ slug }: ArticleEngagementPanelProps) {
   const engagementQuery = useQuery({
     queryKey: engagementQueryKey(slug),
     queryFn: () => fetchEngagement(slug),
+    retry: 1,
+    retryDelay: 500,
   })
-  const commentsQuery = useQuery({
+  const commentsQuery = useInfiniteQuery({
     queryKey: commentsQueryKey(slug),
-    queryFn: () => fetchComments(slug),
+    initialPageParam: null as string | null,
+    queryFn: ({ pageParam }) => fetchComments(slug, pageParam),
+    getNextPageParam: (page) => page.nextCursor,
   })
 
   const snapshot = engagementQuery.data ?? EMPTY_ENGAGEMENT_SNAPSHOT
-  const comments = commentsQuery.data ?? []
-  const loading = engagementQuery.isPending || commentsQuery.isPending
+  const comments = React.useMemo(
+    () => commentsQuery.data?.pages.flatMap((page) => page.comments) ?? [],
+    [commentsQuery.data]
+  )
+  const loading = engagementQuery.isPending
 
-  React.useEffect(() => {
-    const sessionKey = `level-insouciant:viewed:${slug}`
-
-    if (
-      engagementQuery.isPending ||
-      window.sessionStorage.getItem(sessionKey)
-    ) {
-      return
+  function addComment(comment: Comment) {
+    const queryKey = commentsQueryKey(slug)
+    if (!queryClient.getQueryData(queryKey)) {
+      void queryClient.invalidateQueries({ queryKey })
+    } else {
+      void queryClient.cancelQueries({ queryKey })
+      queryClient.setQueryData<InfiniteData<CommentPage>>(
+        queryKey,
+        (current) => current && insertComment(current, comment)
+      )
     }
-
-    window.sessionStorage.setItem(sessionKey, "1")
-
-    void fetch(`/api/articles/${slug}/engagement/view`, {
-      method: "POST",
-    })
-      .then(async (response) => {
-        if (!response.ok) {
-          return null
-        }
-
-        return (await response.json()) as { views: number }
-      })
-      .then((payload) => {
-        if (!payload) {
-          return
-        }
-
-        queryClient.setQueryData<EngagementSnapshot>(
-          engagementQueryKey(slug),
-          (current) => ({
-            ...(current ?? EMPTY_ENGAGEMENT_SNAPSHOT),
-            views: payload.views,
-          })
-        )
-      })
-  }, [engagementQuery.isPending, queryClient, slug])
+    queryClient.setQueryData<EngagementSnapshot>(
+      engagementQueryKey(slug),
+      (current) =>
+        current && { ...current, commentsCount: current.commentsCount + 1 }
+    )
+  }
 
   const likeMutation = useMutation<LikePayload, Error>({
     mutationFn: () => toggleLike(slug),
@@ -479,16 +507,7 @@ function ArticleEngagementPanel({ slug }: ArticleEngagementPanelProps) {
   >({
     mutationFn: (input) => submitComment(slug, input),
     onSuccess: (payload) => {
-      queryClient.setQueryData<Comment[]>(commentsQueryKey(slug), (current) =>
-        insertComment(current ?? [], payload.comment)
-      )
-      queryClient.setQueryData<EngagementSnapshot>(
-        engagementQueryKey(slug),
-        (current) => ({
-          ...(current ?? EMPTY_ENGAGEMENT_SNAPSHOT),
-          commentsCount: (current?.commentsCount ?? 0) + 1,
-        })
-      )
+      addComment(payload.comment)
       setContent("")
       showMessage({
         title: "评论已提交",
@@ -514,16 +533,7 @@ function ArticleEngagementPanel({ slug }: ArticleEngagementPanelProps) {
   >({
     mutationFn: (input) => submitComment(slug, input),
     onSuccess: (payload) => {
-      queryClient.setQueryData<Comment[]>(commentsQueryKey(slug), (current) =>
-        insertComment(current ?? [], payload.comment)
-      )
-      queryClient.setQueryData<EngagementSnapshot>(
-        engagementQueryKey(slug),
-        (current) => ({
-          ...(current ?? EMPTY_ENGAGEMENT_SNAPSHOT),
-          commentsCount: (current?.commentsCount ?? 0) + 1,
-        })
-      )
+      addComment(payload.comment)
       setReplyContent("")
       setActiveReplyId(null)
       showMessage({
@@ -662,7 +672,15 @@ function ArticleEngagementPanel({ slug }: ArticleEngagementPanelProps) {
       </div>
 
       <div className="mt-6 grid gap-6">
-        {snapshot.isAuthenticated ? (
+        {engagementQuery.isLoadingError ? (
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => void engagementQuery.refetch()}
+          >
+            互动数据加载失败，点击重试
+          </Button>
+        ) : snapshot.isAuthenticated ? (
           <div className={`${engagementCardClass} px-5 py-5`}>
             <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-border/55 pb-3.5">
               <div>
@@ -768,11 +786,21 @@ function ArticleEngagementPanel({ slug }: ArticleEngagementPanelProps) {
               </h3>
             </div>
             <span className="font-mono text-xs text-muted-foreground">
-              {comments.length} 条主题留言
+              已加载 {comments.length} 条主题留言
             </span>
           </div>
 
-          {comments.length > 0 ? (
+          {commentsQuery.isPending ? (
+            <p role="status">评论加载中...</p>
+          ) : commentsQuery.isLoadingError ? (
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => void commentsQuery.refetch()}
+            >
+              评论加载失败，点击重试
+            </Button>
+          ) : comments.length > 0 ? (
             <div className="grid gap-3">
               {comments.map((comment) => (
                 <CommentCard
@@ -811,6 +839,21 @@ function ArticleEngagementPanel({ slug }: ArticleEngagementPanelProps) {
               还没有评论，欢迎留下第一条反馈。
             </div>
           )}
+          {commentsQuery.hasNextPage ? (
+            <Button
+              type="button"
+              variant="outline"
+              className={outlineActionClass}
+              disabled={commentsQuery.isFetching}
+              onClick={() => void commentsQuery.fetchNextPage()}
+            >
+              {commentsQuery.isFetchingNextPage
+                ? "加载中..."
+                : commentsQuery.isFetchNextPageError
+                  ? "加载失败，点击重试"
+                  : "加载更多评论"}
+            </Button>
+          ) : null}
         </div>
       </div>
     </section>

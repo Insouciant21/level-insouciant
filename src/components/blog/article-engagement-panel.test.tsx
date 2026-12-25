@@ -6,6 +6,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react"
 import {
   afterAll,
@@ -58,6 +59,7 @@ beforeAll(() => {
 })
 
 beforeEach(() => {
+  sessionStorage.clear()
   globalThis.fetch = (input, init) => {
     const url = new URL(String(input), "http://localhost")
     return interceptedFetch(url, init)
@@ -70,9 +72,8 @@ beforeEach(() => {
     http.get("http://localhost/api/articles/test-article/comments", () =>
       HttpResponse.json(initialComments)
     ),
-    http.post(
-      "http://localhost/api/articles/test-article/engagement/view",
-      () => HttpResponse.json({ views: 43 })
+    http.post("http://localhost/api/articles/test-article/engagement", () =>
+      HttpResponse.json({ ...initialSnapshot, views: 43, viewRecorded: true })
     )
   )
 })
@@ -91,12 +92,21 @@ afterAll(() => {
 describe("ArticleEngagementPanel", () => {
   it("caches engagement and comments while the query provider stays mounted", async () => {
     let engagementCalls = 0
+    let reads = 0
     let commentsCalls = 0
 
     server.use(
       http.get("http://localhost/api/articles/test-article/engagement", () => {
-        engagementCalls += 1
+        reads += 1
         return HttpResponse.json(initialSnapshot)
+      }),
+      http.post("http://localhost/api/articles/test-article/engagement", () => {
+        engagementCalls += 1
+        return HttpResponse.json({
+          ...initialSnapshot,
+          views: 43,
+          viewRecorded: true,
+        })
       }),
       http.get("http://localhost/api/articles/test-article/comments", () => {
         commentsCalls += 1
@@ -119,11 +129,13 @@ describe("ArticleEngagementPanel", () => {
     view.rerender(<Harness visible />)
     await screen.findByLabelText("阅读次数：43")
 
+    expect(reads).toBe(0)
     expect(engagementCalls).toBe(1)
     expect(commentsCalls).toBe(1)
   })
 
   it("renders comments before likes in the engagement summary", async () => {
+    sessionStorage.setItem("level-insouciant:viewed:test-article", "1")
     renderPanel()
 
     const views = await screen.findByLabelText("阅读次数：42")
@@ -195,4 +207,72 @@ describe("ArticleEngagementPanel", () => {
       expect(screen.getByText("请先登录，再进行点赞。")).toBeTruthy()
     })
   })
+})
+
+it("reuses the pending key on retry and marks only success", async () => {
+  const keys: (string | null)[] = []
+  const marker = "level-insouciant:viewed:test-article"
+  server.use(
+    http.post(
+      "http://localhost/api/articles/test-article/engagement",
+      ({ request }) => {
+        keys.push(request.headers.get("Idempotency-Key"))
+        expect(sessionStorage.getItem(marker)).not.toBe("1")
+        return keys.length === 1
+          ? new HttpResponse(null, { status: 503 })
+          : HttpResponse.json({ ...initialSnapshot, viewRecorded: true })
+      }
+    )
+  )
+  renderPanel()
+  await screen.findByLabelText("阅读次数：42", {}, { timeout: 3000 })
+  expect(keys[0]).toBeTruthy()
+  expect(keys).toEqual([keys[0], keys[0]])
+  expect(sessionStorage.getItem(marker)).toBe("1")
+})
+
+it("appends older threads and keeps nested replies", async () => {
+  const comment = (id: string) => ({
+    id,
+    content: id,
+    authorName: "reader",
+    createdAt: "2026-08-02T00:00:00Z",
+    replies: [],
+  })
+  server.use(
+    http.get(
+      "http://localhost/api/articles/test-article/comments",
+      ({ request }) =>
+        HttpResponse.json(
+          new URL(request.url).searchParams.get("cursor") === "older"
+            ? { comments: [comment("second")], nextCursor: null }
+            : {
+                comments: [
+                  { ...comment("first"), replies: [comment("child")] },
+                ],
+                nextCursor: "older",
+              }
+        )
+    )
+  )
+  renderPanel()
+  fireEvent.click(await screen.findByText("加载更多评论"))
+  await screen.findByText("second")
+  expect(screen.getByText("child")).toBeTruthy()
+  expect(screen.queryByText("加载更多评论")).toBeNull()
+  server.use(
+    http.post("http://localhost/api/articles/test-article/comments", () =>
+      HttpResponse.json({
+        comment: { ...comment("new reply"), parentId: "second" },
+      })
+    )
+  )
+  const second = screen.getByText("second").closest("article")!
+  fireEvent.click(within(second).getByText("回复"))
+  fireEvent.change(within(second).getByRole("textbox"), {
+    target: { value: "reply" },
+  })
+  fireEvent.click(within(second).getByText("发送回复"))
+  await within(second).findByText("new reply")
+  expect(screen.getByText("first")).toBeTruthy()
 })
