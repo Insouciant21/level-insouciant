@@ -463,5 +463,29 @@ describe("remote media backend config & projection sync", () => {
     vi.mocked(prisma.mediaAsset.count).mockResolvedValueOnce(0)
     const staleList = await listMediaAssets({ allowStaleCache: true })
     expect(staleList.syncWarning).toBe("MEDIA_SERVICE_UNAVAILABLE")
+
+    // 5. Same-version TRASHED projection does NOT overwrite local DELETING / DELETE_FAILED lock
+    const txDeleting = {
+      mediaAsset: {
+        findUnique: vi.fn().mockResolvedValueOnce({
+          id: sampleDto.id,
+          status: "DELETING",
+          remoteVersion: 2,
+          publicUrl: sampleDto.publicUrl,
+        }),
+        updateMany: vi.fn(),
+        update: vi.fn(),
+      },
+      articleMediaReference: { upsert: vi.fn() },
+      unresolvedMediaReference: { findMany: vi.fn(), deleteMany: vi.fn() },
+    }
+    const preserved = await upsertProjectedMediaAsset(txDeleting as never, {
+      ...sampleDto,
+      status: "TRASHED",
+      version: 2,
+    })
+    expect(preserved?.status).toBe("DELETING")
+    expect(txDeleting.mediaAsset.updateMany).not.toHaveBeenCalled()
+    expect(txDeleting.mediaAsset.update).not.toHaveBeenCalled()
   })
 })

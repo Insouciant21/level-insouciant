@@ -295,7 +295,14 @@ export async function upsertProjectedMediaAsset(
           "deletedAt" = EXCLUDED."deletedAt",
           "uploadedByUserId" = COALESCE("MediaAsset"."uploadedByUserId", EXCLUDED."uploadedByUserId"),
           "updatedAt" = EXCLUDED."updatedAt"
-        WHERE "MediaAsset"."remoteVersion" <= EXCLUDED."remoteVersion"
+        WHERE "MediaAsset"."remoteVersion" < EXCLUDED."remoteVersion"
+          OR (
+            "MediaAsset"."remoteVersion" = EXCLUDED."remoteVersion"
+            AND (
+              "MediaAsset"."status" NOT IN ('DELETING', 'DELETE_FAILED')
+              OR EXCLUDED."status" = 'DELETED'
+            )
+          )
       `
     )
 
@@ -310,6 +317,15 @@ export async function upsertProjectedMediaAsset(
     })
 
     if (existing && existing.remoteVersion > dto.version) {
+      return existing
+    }
+
+    if (
+      existing &&
+      existing.remoteVersion === dto.version &&
+      (existing.status === "DELETING" || existing.status === "DELETE_FAILED") &&
+      mappedStatus !== "DELETED"
+    ) {
       return existing
     }
 

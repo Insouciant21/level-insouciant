@@ -80,11 +80,14 @@ export async function DELETE(request: Request, { params }: RouteProps) {
   const { id } = await params
   const url = new URL(request.url)
   const isRetry = url.searchParams.get("retry") === "1"
+  const isPurge = url.searchParams.get("purge") === "1"
 
   try {
     const result = isRetry
       ? await retryMediaAssetDeletion(id)
-      : await deleteMediaAsset(id, admin.id)
+      : isPurge
+        ? await deleteMediaAsset(id, admin.id, { purge: true })
+        : await deleteMediaAsset(id, admin.id)
 
     return Response.json(result)
   } catch (error) {

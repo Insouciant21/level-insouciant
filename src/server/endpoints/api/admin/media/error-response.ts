@@ -12,6 +12,10 @@ export function getMediaServiceErrorResponse(error: unknown): Response {
     return Response.json({ error: code }, { status: 400 })
   }
 
+  if (code === "MEDIA_PURGE_FORBIDDEN") {
+    return Response.json({ error: code }, { status: 403 })
+  }
+
   if (code === "MEDIA_ASSET_NOT_FOUND" || code === "MEDIA_UPLOAD_NOT_FOUND") {
     return Response.json({ error: code }, { status: 404 })
   }
@@ -23,6 +27,7 @@ export function getMediaServiceErrorResponse(error: unknown): Response {
   if (
     code === "MEDIA_ASSET_NOT_AVAILABLE" ||
     code === "MEDIA_ASSET_NOT_RETRYABLE" ||
+    code === "MEDIA_ASSET_NOT_TRASHED" ||
     code === "MEDIA_ASSET_IN_USE" ||
     code === "MEDIA_ASSET_DELETING" ||
     code === "MEDIA_REFERENCE_REWRITE_FAILED" ||

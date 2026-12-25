@@ -3,6 +3,7 @@ import { Copy, FilePenLine, LoaderCircle, RotateCcw, Trash2 } from "lucide-react
 
 import {
   deleteMediaAsset,
+  purgeMediaAsset,
   renameMediaAsset,
   restoreMediaAsset,
   retryMediaAssetDeletion,
@@ -67,10 +68,10 @@ const MediaAssetCard = memo(function MediaAssetCard({
     }
   }
 
-  async function handleDelete(retry = false) {
+  async function handleDelete(mode: "default" | "retry" | "purge" = "default") {
     const isRemote = backend === "remote"
     if (
-      !retry &&
+      mode === "default" &&
       !window.confirm(
         isRemote
           ? "确定将该图片移入图床回收站吗？原图链接和文章引用仍会保留，可随时恢复。"
@@ -82,16 +83,30 @@ const MediaAssetCard = memo(function MediaAssetCard({
       return
     }
 
+    if (
+      mode === "purge" &&
+      !window.confirm(
+        asset.linkedArticleCount > 0
+          ? `确认彻底删除「${asset.displayName}」？该操作不可逆：将先从 ${asset.linkedArticleCount} 篇关联文章的正文和封面中移除引用，随后永久删除 R2 原图并清除 CDN 缓存。`
+          : `确认彻底删除「${asset.displayName}」？该操作不可逆，将永久删除 R2 原图并清除 CDN 缓存。`
+      )
+    ) {
+      return
+    }
+
     setIsBusy(true)
     setError(null)
 
     try {
-      const result = retry
-        ? await retryMediaAssetDeletion(asset.id)
-        : await deleteMediaAsset(asset.id)
+      const result =
+        mode === "retry"
+          ? await retryMediaAssetDeletion(asset.id)
+          : mode === "purge"
+            ? await purgeMediaAsset(asset.id)
+            : await deleteMediaAsset(asset.id)
 
       if (result.status === "DELETE_FAILED") {
-        setError("对象存储删除失败，可稍后重试。")
+        setError("对象存储或远端图床删除失败，可稍后点击重试。")
         onChanged()
       } else if (result.status === "TRASHED") {
         onChanged()
@@ -196,7 +211,7 @@ const MediaAssetCard = memo(function MediaAssetCard({
 
         {asset.status === "DELETE_FAILED" && backend === "remote" ? (
           <p className="mt-2 text-xs text-[var(--admin-warning)]">
-            远端彻底删除未完成，将由独立图床定时对账自动重试。
+            远端彻底删除未完成，文章引用已锁定清理，可点击下方重试或等待定时对账完成。
           </p>
         ) : null}
 
@@ -237,41 +252,57 @@ const MediaAssetCard = memo(function MediaAssetCard({
             </>
           ) : null}
           {asset.status === "TRASHED" ? (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => void handleRestore()}
-              disabled={isBusy}
-            >
-              {isBusy ? (
-                <LoaderCircle className="size-3.5 animate-spin" />
-              ) : (
-                <RotateCcw className="size-3.5" aria-hidden="true" />
-              )}
-              恢复
-            </Button>
-          ) : asset.status === "DELETE_FAILED" ? (
-            backend === "local" ? (
+            <>
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
-                onClick={() => void handleDelete(true)}
+                onClick={() => void handleRestore()}
                 disabled={isBusy}
               >
                 {isBusy ? (
                   <LoaderCircle className="size-3.5 animate-spin" />
-                ) : null}
-                重试删除
+                ) : (
+                  <RotateCcw className="size-3.5" aria-hidden="true" />
+                )}
+                恢复
               </Button>
-            ) : null
+              {backend === "remote" ? (
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="sm"
+                  onClick={() => void handleDelete("purge")}
+                  disabled={isBusy}
+                >
+                  {isBusy ? (
+                    <LoaderCircle className="size-3.5 animate-spin" />
+                  ) : (
+                    <Trash2 className="size-3.5" aria-hidden="true" />
+                  )}
+                  彻底删除
+                </Button>
+              ) : null}
+            </>
+          ) : asset.status === "DELETE_FAILED" ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => void handleDelete("retry")}
+              disabled={isBusy}
+            >
+              {isBusy ? (
+                <LoaderCircle className="size-3.5 animate-spin" />
+              ) : null}
+              {backend === "remote" ? "重试彻底删除" : "重试删除"}
+            </Button>
           ) : (
             <Button
               type="button"
               variant="destructive"
               size="sm"
-              onClick={() => void handleDelete()}
+              onClick={() => void handleDelete("default")}
               disabled={isBusy || asset.status === "DELETING"}
             >
               {isBusy ? (
