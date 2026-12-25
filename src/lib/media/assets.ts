@@ -1,9 +1,9 @@
-import type {
-  Article,
-  MediaAsset as MediaAssetRecord,
-  MediaAssetStatus,
-  MediaProvider,
+import {
   Prisma,
+  type Article,
+  type MediaAsset as MediaAssetRecord,
+  type MediaAssetStatus,
+  type MediaProvider,
 } from "@prisma/client"
 import {
   MediaServiceError,
@@ -24,8 +24,11 @@ import { invalidatePublicPages } from "@/server/public-page-cache"
 import { canonicalizeAssetUrl } from "@/lib/media/reference-sync"
 import {
   decodeHtmlCharacterReferences,
-  extractFallbackImageReferences,
+  extractFallbackImageReferencesDetailed,
+  extractImageReferencesDetailed,
+  mayContainImageSyntax,
   stripExcludedCodeRanges,
+  uncertainPatternMatchesCanonicalUrl,
 } from "@/lib/media/references"
 import {
   articleForMediaSelect,
@@ -181,7 +184,7 @@ export async function listMediaAssets(
 
   if (backend === "remote") {
     try {
-      const syncResult = await syncRemoteMediaChanges()
+      const syncResult = await syncRemoteMediaChanges({ lockTimeoutMs: 150 })
       lastSyncedAt = syncResult.lastSyncedAt
     } catch (error) {
       const normalized = normalizeMediaServiceError(error)
@@ -536,7 +539,31 @@ function incompleteDraftReferencesUrl(
     return true
   }
 
-  // Cheap O(N) substring pre-filter before running fence/code-span stripping so
+  if (mayContainImageSyntax(incomplete.content)) {
+    // First try full MDX parsing: `mediaReferencesIncomplete` is also set on
+    // syntactically valid MDX containing truncated or dynamic image expressions
+    // (e.g. `<img src={...} />`, `<MdxBodyImage />`, `{< img ... />}`).
+    try {
+      const detailed = extractImageReferencesDetailed(incomplete.content)
+      for (const ref of detailed.references) {
+        if (canonicalizeAssetUrl(ref.url) === canonicalUrl) {
+          return true
+        }
+      }
+      if (
+        detailed.uncertainPatterns.some((pattern) =>
+          uncertainPatternMatchesCanonicalUrl(pattern, canonicalUrl)
+        )
+      ) {
+        return true
+      }
+      return false
+    } catch {
+      // Fall through to broken-draft fallback checks below.
+    }
+  }
+
+  // Cheap O(N) substring pre-filter before running code-range stripping so
   // hundreds of unrelated incomplete drafts never stall the MediaAsset write lock.
   const mayMatchRaw = incomplete.content.includes(canonicalUrl)
   const mayMatchDecoded =
@@ -554,18 +581,22 @@ function incompleteDraftReferencesUrl(
     }
   }
 
-  // If the incomplete draft contains a JSX `<img ... {...}` expression (such as
-  // static string concatenation `src={"https://..." + "a.png"}` or template
-  // interpolation where the full URL is not contiguous in raw text), evaluate
-  // its standalone `<img>` expressions via the unified fallback extractor.
-  if (
-    incomplete.content.includes("{") &&
-    incomplete.content.toLowerCase().includes("<img")
-  ) {
-    for (const ref of extractFallbackImageReferences(incomplete.content)) {
+  // Evaluate broken-draft image tags / expressions (including `<MdxBodyImage>`,
+  // `< img`, `srcSet`, static concatenation, template interpolation, and
+  // unparseable image tags) via the unified fallback analyzer.
+  if (mayContainImageSyntax(incomplete.content)) {
+    const fallback = extractFallbackImageReferencesDetailed(incomplete.content)
+    for (const ref of fallback.references) {
       if (canonicalizeAssetUrl(ref.url) === canonicalUrl) {
         return true
       }
+    }
+    if (
+      fallback.uncertainPatterns.some((pattern) =>
+        uncertainPatternMatchesCanonicalUrl(pattern, canonicalUrl)
+      )
+    ) {
+      return true
     }
   }
 
@@ -728,6 +759,14 @@ export async function deleteMediaAsset(
     )
 
     await prisma.$transaction(async (tx) => {
+      const txRaw = tx as Prisma.TransactionClient & {
+        $executeRaw?: Prisma.TransactionClient["$executeRaw"]
+      }
+      if (typeof txRaw.$executeRaw === "function") {
+        await txRaw.$executeRaw(
+          Prisma.sql`SELECT pg_advisory_xact_lock(hashtext('media-incomplete-draft-guard'))`
+        )
+      }
       const txMedia = tx.mediaAsset as typeof tx.mediaAsset & {
         updateMany?: typeof tx.mediaAsset.updateMany
       }
@@ -1149,6 +1188,14 @@ export async function retryMediaAssetDeletion(
     // remoteVersion) -> DELETING first, THEN verify no unexpected references /
     // unresolved / incomplete drafts appeared while holding the exclusive row lock!
     await prisma.$transaction(async (tx) => {
+      const txRaw = tx as Prisma.TransactionClient & {
+        $executeRaw?: Prisma.TransactionClient["$executeRaw"]
+      }
+      if (typeof txRaw.$executeRaw === "function") {
+        await txRaw.$executeRaw(
+          Prisma.sql`SELECT pg_advisory_xact_lock(hashtext('media-incomplete-draft-guard'))`
+        )
+      }
       const txMedia = tx.mediaAsset as typeof tx.mediaAsset & {
         updateMany?: typeof tx.mediaAsset.updateMany
       }

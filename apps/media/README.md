@@ -25,24 +25,28 @@
 
 ## 生产切流与旧 R2 写凭据收缩清单
 
-1. **前置数据库迁移与 D1 回填**：
+1. **前置数据库迁移（不停机预备）**：
    - 应用生产 D1 迁移 `0001_init.sql`、`0002_leases.sql`。
-   - **先**在博客 PostgreSQL 应用 Prisma 迁移 `20261225_remote_media_projection`（确保 `MediaAssetStatus.TRASHED` 枚举与 `Article.mediaReferencesIncomplete` 列已就绪）。
-   - 使用 `apps/media/scripts/migrate-from-pg.mjs` 生成幂等回填 SQL 并导入生产 D1。
-   - 使用 `apps/media/scripts/reconcile-pg-d1.mjs --check-http` 验证 PG、D1 与 `https://pic.moeblue.top` 逐项一致。
-2. **在禁用永久删除状态下切换博客写入端（或暂停旧版写入）**：
+   - 在博客 PostgreSQL 应用 Prisma 迁移 `20261225_remote_media_projection`（确保 `MediaAssetStatus.TRASHED` 枚举与 `Article.mediaReferencesIncomplete` 列已就绪）。
    - 保持生产 Worker **暂不配置 `PROTECTED_PURGE_TOKEN_IDS`**（受保护永久删除处于禁用状态）。
-   - 将博客升级至本版本镜像，并在博客 `.env` 中设置 `MEDIA_BACKEND="remote"`、`MEDIA_SERVICE_URL="https://media.moeblue.top"`、`MEDIA_SERVICE_TOKEN="<blog-server-prod token>"` 重建 `web` 容器，确认全部旧版写入端已退出且无新的旧版引用写入。
-3. **执行最后一次新版存量文章引用重建并核对（开放永久删除前必须执行）**：
-   - 旧版扫描器不会为 JSX 表达式图片（如 `<img src={"..."} />`、嵌套表达式、模板插值等）建立 `ArticleMediaReference`。在旧版写入全部退出后，必须使用本版本脚本对存量文章执行一次全量引用重建。
+   - （可选预热）可先运行一次 `apps/media/scripts/migrate-from-pg.mjs` 导入历史存量资产，以缩短维护切换窗口。
+2. **暂停并排空旧版媒体写入端（切换窗口开始）**：
+   - 停止旧版博客写入实例（或切入只读维护模式），确认全部旧版媒体上传、改名、删除与文章保存请求均已退出，避免最终资产快照之后仍有旧端写入造成漏迁。
+3. **最终 PG → D1 资产快照、差异对齐与全量对账**：
+   - 在旧写入端完全静止后，以 PostgreSQL 当前数据为准重新导出最终资产快照并同步至生产 D1（`apps/media/scripts/migrate-from-pg.mjs` 仅使用 `INSERT OR IGNORE` 补齐新增；若步骤 1 预热后发生过旧端改名或删除，需先在 D1 对齐变更/删除差异后再验收）。
+   - 执行 `apps/media/scripts/reconcile-pg-d1.mjs --check-http`，确认 PG、D1 与 `https://pic.moeblue.top` **0 差异**（`missingInRemote = 0`、`missingInPg = 0`、元数据完全一致）。
+4. **启动新版博客远程模式（永久删除仍保持禁用）**：
+   - 将博客升级至本版本镜像，并在博客 `.env` 中设置 `MEDIA_BACKEND="remote"`、`MEDIA_SERVICE_URL="https://media.moeblue.top"`、`MEDIA_SERVICE_TOKEN="<blog-server-prod token>"` 启动 `web` 容器。
+5. **执行新版存量文章引用重建并核对（开放永久删除前必须执行）**：
+   - 旧版扫描器不会为 JSX 表达式图片（如 `<img src={"..."} />`、`<MdxBodyImage />`、`srcSet`、嵌套表达式、模板插值等）建立 `ArticleMediaReference`。在旧版写入全部退出并完成步骤 4 切换后，必须使用本版本脚本对存量文章执行一次全量引用重建。
    - 注意：生产精简镜像（`Dockerfile` 的 `runner` 阶段）**不包含 `scripts/` 目录**。请在具备完整仓库依赖并已执行 `pnpm prisma generate` 的环境（如宿主机仓库检出目录，或构建阶段临时容器）注入生产 `DATABASE_URL` 后执行：
      ```bash
      pnpm prisma generate && DATABASE_URL="<prod_database_url>" node scripts/sync-media-references.mjs
      ```
    - 核对脚本以退出码 `0` 完成，并抽查 PostgreSQL 中 `ArticleMediaReference`、`UnresolvedMediaReference` 与 `Article."mediaReferencesIncomplete"` 计数符合预期；**若重建失败，继续保持永久删除禁用（不配置 `PROTECTED_PURGE_TOKEN_IDS`），排查修复并重建成功后再进入下一步。**
-4. **开放受保护永久删除**：
-   - 确认步骤 3 重建核对通过后，再在生产 Worker 配置 `PROTECTED_PURGE_TOKEN_IDS`（及可选 `CF_ZONE_ID`、`CF_CACHE_PURGE_TOKEN`）开放永久删除。
-5. **验证与收缩旧 R2 写凭据（观察稳定后执行）**：
+6. **开放受保护永久删除**：
+   - 确认步骤 3 资产对账 0 差异且步骤 5 引用重建核对通过后，再在生产 Worker 配置 `PROTECTED_PURGE_TOKEN_IDS`（及可选 `CF_ZONE_ID`、`CF_CACHE_PURGE_TOKEN`）开放永久删除。
+7. **验证与收缩旧 R2 写凭据（观察稳定后执行）**：
    - 确认博客后台上传、改名、回收站、恢复、受保护彻底删除及文章引用同步全部正常，确认 `https://pic.moeblue.top` 原有链接 200 可访问。
    - 从博客生产 `.env` 移除 `R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY`（保留备份 `.env.bak` 至回滚窗口结束）。
    - 在 Cloudflare Dashboard → R2 → Manage R2 API Tokens 中吊销旧的博客直连 R2 写 Token。

@@ -2,9 +2,12 @@ import { Prisma, type Article, type MediaAssetStatus } from "@prisma/client"
 
 import {
   canonicalizeReferenceUrl,
-  extractFallbackImageReferences,
+  extractFallbackImageReferencesDetailed,
   extractImageReferencesDetailed,
+  mayContainImageSyntax,
   normalizeReferenceUrl,
+  uncertainPatternMatchesCanonicalUrl,
+  type UncertainUrlPattern,
 } from "@/lib/media/references"
 
 export type ArticleUrlReferenceCount = {
@@ -15,6 +18,7 @@ export type ArticleUrlReferenceCount = {
 export type CollectedArticleReferences = {
   refsByUrl: Map<string, ArticleUrlReferenceCount>
   parseFailed: boolean
+  uncertainPatterns: UncertainUrlPattern[]
 }
 
 const BLOCKED_REFERENCE_STATUSES = new Set<MediaAssetStatus>([
@@ -31,22 +35,20 @@ export function canonicalizeAssetUrl(url: string): string {
   return canonicalizeReferenceUrl(url)
 }
 
-function mayContainImageSyntax(content: string): boolean {
-  return content.includes("![") || content.toLowerCase().includes("<img")
-}
-
 export function collectArticleMediaUrlReferencesDetailed(
   content: string,
   cover: string | null
 ): CollectedArticleReferences {
   const refsByUrl = new Map<string, ArticleUrlReferenceCount>()
   let parseFailed = false
+  let uncertainPatterns: UncertainUrlPattern[] = []
 
   if (mayContainImageSyntax(content)) {
     try {
       const detailed = extractImageReferencesDetailed(content)
       if (detailed.hasDynamicImgSrc) {
         parseFailed = true
+        uncertainPatterns = detailed.uncertainPatterns
       }
       for (const reference of detailed.references) {
         const canonicalUrl = canonicalizeAssetUrl(reference.url)
@@ -67,9 +69,12 @@ export function collectArticleMediaUrlReferencesDetailed(
     } catch {
       // Allow draft/in-progress MDX or raw non-self-closing HTML `<img src="...">`
       // to save without failing, while flagging parseFailed AND extracting fallback
-      // image URLs so newly added images are still tracked and protected from deletion.
+      // image URLs + conservative uncertain patterns so newly added images are
+      // still tracked and protected from deletion.
       parseFailed = true
-      for (const reference of extractFallbackImageReferences(content)) {
+      const fallback = extractFallbackImageReferencesDetailed(content)
+      uncertainPatterns = fallback.uncertainPatterns
+      for (const reference of fallback.references) {
         const canonicalUrl = canonicalizeAssetUrl(reference.url)
         if (!canonicalUrl) {
           continue
@@ -102,7 +107,7 @@ export function collectArticleMediaUrlReferencesDetailed(
     }
   }
 
-  return { refsByUrl, parseFailed }
+  return { refsByUrl, parseFailed, uncertainPatterns }
 }
 
 export function collectArticleMediaUrlReferences(
@@ -194,14 +199,24 @@ export async function syncArticleMediaReferences(
     mediaReferencesIncomplete?: boolean
   }
 ): Promise<void> {
-  const { refsByUrl, parseFailed } = collectArticleMediaUrlReferencesDetailed(
-    article.content,
-    article.cover
-  )
+  const { refsByUrl, parseFailed, uncertainPatterns } =
+    collectArticleMediaUrlReferencesDetailed(article.content, article.cover)
 
   const txWithOptionalModels = tx as Prisma.TransactionClient & {
     unresolvedMediaReference?: Prisma.TransactionClient["unresolvedMediaReference"]
     article?: Prisma.TransactionClient["article"]
+    $executeRaw?: Prisma.TransactionClient["$executeRaw"]
+  }
+
+  // Serialize incomplete / uncertain-expression article saves against
+  // deleteMediaAsset / retryMediaAssetDeletion claim transactions (which take
+  // the exclusive 'media-incomplete-draft-guard' advisory lock) to prevent
+  // READ COMMITTED write-skew between marking mediaReferencesIncomplete and
+  // transitioning MediaAsset -> DELETING.
+  if (parseFailed && typeof txWithOptionalModels.$executeRaw === "function") {
+    await txWithOptionalModels.$executeRaw(
+      Prisma.sql`SELECT pg_advisory_xact_lock_shared(hashtext('media-incomplete-draft-guard'))`
+    )
   }
 
   // Update mediaReferencesIncomplete flag only if caller hasn't already persisted it.
@@ -257,6 +272,36 @@ export async function syncArticleMediaReferences(
   for (const asset of matchedAssets) {
     if (asset.status && BLOCKED_REFERENCE_STATUSES.has(asset.status)) {
       throw new Error("MEDIA_ASSET_DELETING")
+    }
+  }
+
+  // Conservative write-time protection: if this article contains an uncertain /
+  // truncated / dynamic image expression that could resolve to a currently
+  // DELETING / DELETE_FAILED / DELETED managed asset, reject saving it!
+  if (
+    uncertainPatterns.length > 0 &&
+    typeof tx.mediaAsset?.findMany === "function"
+  ) {
+    const blockedAssets = await tx.mediaAsset.findMany({
+      where: {
+        status: { in: ["DELETING", "DELETE_FAILED", "DELETED"] },
+      },
+      select: {
+        id: true,
+        publicUrl: true,
+        status: true,
+      },
+    })
+    for (const blocked of blockedAssets ?? []) {
+      const canonicalBlocked = canonicalizeAssetUrl(blocked.publicUrl)
+      if (
+        canonicalBlocked &&
+        uncertainPatterns.some((pattern) =>
+          uncertainPatternMatchesCanonicalUrl(pattern, canonicalBlocked)
+        )
+      ) {
+        throw new Error("MEDIA_ASSET_DELETING")
+      }
     }
   }
 

@@ -5,6 +5,7 @@ import {
   decodeHtmlCharacterReferences,
   extractFallbackImageReferences,
   extractImageReferences,
+  extractImageReferencesDetailed,
   hasMissingImageAlt,
   removeImageReferences,
   stripExcludedCodeRanges,
@@ -172,23 +173,28 @@ describe("MDX image references", () => {
       `    />`,
     ].join("\n")
 
-    expect(extractFallbackImageReferences(source)).toEqual([
-      { url: firstImageUrl, count: 1 },
-      { url: secondImageUrl, count: 1 },
-      { url: "https://cdn.example.com/images/hero.png", count: 2 },
-      { url: "https://cdn.example.com/images/a b.png", count: 1 },
-      { url: "https://cdn.example.com/images/in-div.png", count: 1 },
-      { url: "https://cdn.example.com/images/quoted.png", count: 1 },
-      { url: "https://cdn.example.com/images/nested.png", count: 1 },
-      { url: "https://cdn.example.com/images/inside-def.png", count: 1 },
-      { url: "https://cdn.example.com/images/indented-jsx.png", count: 1 },
-      { url: "https://cdn.example.com/images/indented-def.png", count: 1 },
-      { url: "https://cdn.example.com/images/indented-md.png", count: 1 },
-      { url: "https://cdn.example.com/images/pre node.png", count: 1 },
-      { url: "https://cdn.example.com/images/cross-node.png", count: 1 },
-      { url: "https://cdn.example.com/images/multiline-jsx.png", count: 1 },
-      { url: "https://cdn.example.com/images/multiline-md.png", count: 1 },
-    ])
+    const fallbackSorted = [...extractFallbackImageReferences(source)].sort(
+      (a, b) => a.url.localeCompare(b.url)
+    )
+    expect(fallbackSorted).toEqual(
+      [
+        { url: firstImageUrl, count: 1 },
+        { url: secondImageUrl, count: 1 },
+        { url: "https://cdn.example.com/images/hero.png", count: 2 },
+        { url: "https://cdn.example.com/images/a b.png", count: 1 },
+        { url: "https://cdn.example.com/images/in-div.png", count: 1 },
+        { url: "https://cdn.example.com/images/quoted.png", count: 1 },
+        { url: "https://cdn.example.com/images/nested.png", count: 1 },
+        { url: "https://cdn.example.com/images/inside-def.png", count: 1 },
+        { url: "https://cdn.example.com/images/indented-jsx.png", count: 1 },
+        { url: "https://cdn.example.com/images/indented-def.png", count: 1 },
+        { url: "https://cdn.example.com/images/indented-md.png", count: 1 },
+        { url: "https://cdn.example.com/images/pre node.png", count: 1 },
+        { url: "https://cdn.example.com/images/cross-node.png", count: 1 },
+        { url: "https://cdn.example.com/images/multiline-jsx.png", count: 1 },
+        { url: "https://cdn.example.com/images/multiline-md.png", count: 1 },
+      ].sort((a, b) => a.url.localeCompare(b.url))
+    )
 
     const fencedOnlyDraft = [
       "<div>",
@@ -487,7 +493,7 @@ describe("MDX image references", () => {
     ).toEqual([{ url: firstImageUrl, count: 1 }])
     expect(
       extractImageReferences(
-        `<img src={\`https://cdn.example.com/images/\${true ? "first" : "second"}.png\`} />`
+        `<img src={\`https://cdn.example.com/images/\${cond ? "first" : "second"}.png\`} />`
       )
         .map((r) => r.url)
         .sort()
@@ -567,5 +573,137 @@ describe("MDX image references", () => {
     expect(r10TagUrls).toContain(secondImageUrl)
     expect(r10TagUrls).toContain("https://img.test/post/tpl-esc.png")
     expect(r10TagUrls).toContain("https://img.test/post/comment.png")
+  })
+
+  it("handles JS numeric addition, boolean interpolation, truncation, module consts, srcSet, MdxBodyImage, JSX whitespace, and complex broken-draft edge cases (Round 11)", () => {
+    // 1. Numeric addition (1 + 2 = 3, NOT "12") and boolean interpolation (${false} = "false")
+    const numericExpr = `<img src={\`https://img.test/post/\${1 + 2}.png\`} />`
+    expect(extractImageReferences(numericExpr)).toEqual([
+      { url: "https://img.test/post/3.png", count: 1 },
+    ])
+    expect(
+      removeImageReferences(numericExpr, "https://img.test/post/12.png")
+    ).toEqual({ source: numericExpr, removed: 0 })
+    expect(
+      extractImageReferences(`<img src={\`https://img.test/post/\${false}.png\`} />`)
+    ).toEqual([{ url: "https://img.test/post/false.png", count: 1 }])
+
+    // 2. Static false conditional folding (6x -> aaaaaa.png) AND dynamic 64-branch truncation
+    const sixFalse =
+      '<img src={`https://img.test/post/${false ? "x" : "a"}${false ? "x" : "a"}${false ? "x" : "a"}${false ? "x" : "a"}${false ? "x" : "a"}${false ? "x" : "a"}.png`} />'
+    expect(extractImageReferences(sixFalse)).toEqual([
+      { url: "https://img.test/post/aaaaaa.png", count: 1 },
+    ])
+    const sixDynamic =
+      '<img src={`https://img.test/post/${c1 ? "x" : "a"}${c2 ? "x" : "a"}${c3 ? "x" : "a"}${c4 ? "x" : "a"}${c5 ? "x" : "a"}${c6 ? "x" : "a"}.png`} />'
+    const dynamicDetailed = extractImageReferencesDetailed(sixDynamic)
+    expect(dynamicDetailed.hasDynamicImgSrc).toBe(true)
+    expect(dynamicDetailed.uncertainPatterns).toEqual([
+      { kind: "prefix", prefix: "https://img.test/post/" },
+    ])
+    expect(() =>
+      removeImageReferences(sixDynamic, "https://img.test/post/aaaaaa.png")
+    ).toThrow("MEDIA_REFERENCE_REWRITE_FAILED")
+
+    // Module-level const binding
+    const moduleConst = [
+      'export const prefix = "https://img.test/post/"',
+      "",
+      '<img src={prefix + "a.png"} />',
+    ].join("\n")
+    expect(extractImageReferences(moduleConst)).toEqual([
+      { url: "https://img.test/post/a.png", count: 1 },
+    ])
+    expect(() =>
+      removeImageReferences(moduleConst, "https://img.test/post/a.png")
+    ).toThrow("MEDIA_REFERENCE_REWRITE_FAILED")
+
+    // 3. Responsive srcSet protection & refusal to delete multi-source <img>
+    const responsiveImg =
+      '<img src="https://img.test/post/b.png" srcSet="https://img.test/post/a.png 2x" />'
+    expect(
+      extractImageReferences(responsiveImg)
+        .map((r) => r.url)
+        .sort()
+    ).toEqual(["https://img.test/post/a.png", "https://img.test/post/b.png"])
+    expect(() =>
+      removeImageReferences(responsiveImg, "https://img.test/post/a.png")
+    ).toThrow("MEDIA_REFERENCE_REWRITE_FAILED")
+    expect(() =>
+      removeImageReferences(responsiveImg, "https://img.test/post/b.png")
+    ).toThrow("MEDIA_REFERENCE_REWRITE_FAILED")
+
+    // 4. Built-in MdxBodyImage & legal JSX whitespace `{< img ... />}`
+    expect(
+      extractImageReferences('<MdxBodyImage src="https://img.test/post/a.png" />')
+    ).toEqual([{ url: "https://img.test/post/a.png", count: 1 }])
+    expect(
+      extractImageReferences('{< img src="https://img.test/post/a.png" />}')
+    ).toEqual([{ url: "https://img.test/post/a.png", count: 1 }])
+    expect(() =>
+      removeImageReferences(
+        '{< img src="https://img.test/post/a.png" />}',
+        "https://img.test/post/a.png"
+      )
+    ).toThrow("MEDIA_REFERENCE_REWRITE_FAILED")
+
+    // 5. Same-line nested list `- - second`
+    const sameLineNestedList = [
+      "<div>",
+      "",
+      "- - second",
+      "",
+      "  ~~~js",
+      "  hi",
+      "",
+      "![real](https://img.test/post/a.png)",
+    ].join("\n")
+    expect(extractFallbackImageReferences(sameLineNestedList)).toEqual([
+      { url: "https://img.test/post/a.png", count: 1 },
+    ])
+
+    // 6. GFM table with missing-column short row `foo`
+    const shortRowTable = [
+      "<div>",
+      "",
+      "A | B",
+      "--- | ---",
+      "foo",
+      "`left | ![real](https://img.test/post/a.png) `right",
+    ].join("\n")
+    expect(extractFallbackImageReferences(shortRowTable)).toEqual([
+      { url: "https://img.test/post/a.png", count: 1 },
+    ])
+
+    // 7. Blockquote continuation prefix on multiline JSX tag with backticks
+    const quotedMultilineTag = [
+      "<div>",
+      "",
+      "> <img",
+      '> data-a="`" src="https://img.test/post/a.png" data-b="`"',
+      "> />",
+    ].join("\n")
+    expect(extractFallbackImageReferences(quotedMultilineTag)).toEqual([
+      { url: "https://img.test/post/a.png", count: 1 },
+    ])
+
+    // 8. JSX attr trailing backslash `C:\`, RegExp `/}/`, and template literal containing `~~~`
+    const jsxAttrBackslash =
+      '<div>\n\n<img alt="C:\\" src={"https://img.test/post/" + "a.png"} />'
+    expect(extractFallbackImageReferences(jsxAttrBackslash)).toEqual([
+      { url: "https://img.test/post/a.png", count: 1 },
+    ])
+
+    const jsxAttrRegex =
+      '<div>\n\n<img alt={/}/.test("x") && 1 > 0 ? "y" : "z"} src={"https://img.test/post/" + "a.png"} />'
+    expect(extractFallbackImageReferences(jsxAttrRegex)).toEqual([
+      { url: "https://img.test/post/a.png", count: 1 },
+    ])
+
+    const jsxAttrTemplateFence =
+      '<div>\n\n<img alt={`a\n~~~\nb`} src={"https://img.test/post/" + "a.png"} />'
+    expect(extractFallbackImageReferences(jsxAttrTemplateFence)).toEqual([
+      { url: "https://img.test/post/a.png", count: 1 },
+    ])
   })
 })

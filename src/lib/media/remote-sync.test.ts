@@ -428,6 +428,42 @@ describe("remote media backend config & projection sync", () => {
       })
     )
 
+    // 2b. Lock timeout (55P03) on non-empty sync chunk preserves uncommitted cursor and allows immediate retry
+    resetRemoteSyncThrottleForTests()
+    vi.mocked(prisma.mediaSyncState.findUnique).mockResolvedValue({
+      id: "default",
+      lastSeq: 12,
+      lastSyncedAt: null,
+      updatedAt: new Date(),
+    })
+    vi.mocked(prisma.$transaction).mockRejectedValueOnce({
+      code: "P2010",
+      meta: { driverAdapterError: { cause: { originalCode: "55P03" } } },
+    })
+    globalThis.fetch = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          events: [
+            {
+              seq: 13,
+              eventType: "RENAMED",
+              assetId: sampleDto.id,
+              assetVersion: 2,
+              payload: { ...sampleDto, version: 2 },
+              createdAt: "2026-12-25T00:05:00.000Z",
+            },
+          ],
+          nextSeq: 13,
+          hasMore: false,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    )
+    const timedOutRes = await syncRemoteMediaChanges({ lockTimeoutMs: 150 })
+    expect(timedOutRes.lastSeq).toBe(12)
+    expect(timedOutRes.hasMore).toBe(true)
+    expect(timedOutRes.syncedEvents).toBe(0)
+
     // 3. Reconcile sweep converts pending UnresolvedMediaReference into ArticleMediaReference
     const txSweep = {
       unresolvedMediaReference: {

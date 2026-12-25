@@ -10,12 +10,17 @@ import {
 } from "@/lib/content-search"
 import { prisma } from "@/lib/prisma"
 import { canonicalizeAssetUrl } from "@/lib/media/reference-sync"
-import { removeImageReferences } from "@/lib/media/references"
+import {
+  mayContainImageSyntax,
+  removeImageReferences,
+} from "@/lib/media/references"
 import { invalidatePublicPages } from "@/server/public-page-cache"
 
 const CLEANUP_BATCH_SIZE = 25
 const CLEANUP_BATCH_TX_TIMEOUT_MS = 15_000
 const DEFAULT_MAX_CLEANUP_BATCHES = 200
+const DEFAULT_AUTHORITATIVE_BUDGET_MS = 10_000
+const AUTHORITATIVE_BATCH_PARSE_BUDGET_MS = 2_500
 const FAILED_CLEANUP_BACKOFF_MS = 60_000
 const MAX_BACKOFF_ENTRIES = 500
 const INTERACTIVE_LOCK_TIMEOUT_MS = 150
@@ -134,10 +139,6 @@ export function isRetryableTransactionConflict(error: unknown): boolean {
     }
   }
   return false
-}
-
-function mayContainImageSyntax(content: string): boolean {
-  return content.includes("![") || content.toLowerCase().includes("<img")
 }
 
 export async function buildArticleRewrites(
@@ -656,22 +657,271 @@ export async function finalizeRemotePurgedAsset(input: {
     }
   }
 
-  // Authoritative blocking mode (explicit admin ?purge=1 / ?retry=1)
+  // Authoritative blocking mode (explicit admin ?purge=1 / ?retry=1):
+  // Parses MDX rewrites OUTSIDE the DB write transaction with a bounded CPU
+  // budget so heavy 150-260 KB articles NEVER hit Prisma P2028 transaction
+  // timeouts, commits short CAS write transactions per batch, and returns
+  // `pendingReferenceCleanup: true` when hitting the budget so the next retry
+  // continues from committed progress.
+  const authoritativeDeadlineMs =
+    deadlineMs ?? Date.now() + DEFAULT_AUTHORITATIVE_BUDGET_MS
+  const prismaWithOptional = prisma as typeof prisma & {
+    unresolvedMediaReference?: typeof prisma.unresolvedMediaReference
+  }
+  const versionConflictCounts = new Map<string, number>()
+
   try {
     for (let batchIndex = 0; batchIndex < maxBatches; batchIndex += 1) {
-      let batchRewrittenCount = 0
-      let batchDiscoveredCount = 0
-      let batchHadWork = false
+      if (batchIndex > 0 && Date.now() >= authoritativeDeadlineMs) {
+        stoppedEarlyByCapOrBudget = true
+        break
+      }
+
+      const excludeIds = [
+        ...new Set([...preExcludedArticleIds, ...unrewritableArticleIds]),
+      ]
+      const linkedArticles = await prisma.article.findMany({
+        where: {
+          ...(excludeIds.length > 0 ? { id: { notIn: excludeIds } } : {}),
+          mediaReferences: {
+            some: {
+              mediaAssetId: id,
+            },
+          },
+        },
+        orderBy: { id: "asc" },
+        take: batchSize,
+        select: articleForMediaSelect,
+      })
+
+      const articleById = new Map<string, ArticleForMedia>(
+        (linkedArticles ?? []).map((article) => [article.id, article])
+      )
+      const unresolvedArticleIds = new Set<string>()
+      const discoveredUnresolvedIdsByArticle = new Map<string, string[]>()
+      let discoveredUnresolvedTotal = 0
+
+      if (
+        urlCandidates.length > 0 &&
+        typeof prismaWithOptional.unresolvedMediaReference?.findMany ===
+          "function"
+      ) {
+        const unresolvedRefs =
+          await prismaWithOptional.unresolvedMediaReference.findMany({
+            where: {
+              publicUrl: { in: urlCandidates },
+              ...(excludeIds.length > 0
+                ? { articleId: { notIn: excludeIds } }
+                : {}),
+            },
+            orderBy: { id: "asc" },
+            take: batchSize,
+            select: { id: true, articleId: true },
+          })
+        const missingArticleIds: string[] = []
+        for (const ref of unresolvedRefs ?? []) {
+          const alreadyInBatch = articleById.has(ref.articleId)
+          if (
+            !alreadyInBatch &&
+            articleById.size + missingArticleIds.length >= batchSize
+          ) {
+            continue
+          }
+          unresolvedArticleIds.add(ref.articleId)
+          if (typeof ref.id === "string") {
+            const list =
+              discoveredUnresolvedIdsByArticle.get(ref.articleId) ?? []
+            list.push(ref.id)
+            discoveredUnresolvedIdsByArticle.set(ref.articleId, list)
+            discoveredUnresolvedTotal += 1
+          }
+          if (!alreadyInBatch && !missingArticleIds.includes(ref.articleId)) {
+            missingArticleIds.push(ref.articleId)
+          }
+        }
+        if (missingArticleIds.length > 0) {
+          const extraArticles = await prisma.article.findMany({
+            where: { id: { in: missingArticleIds } },
+            select: articleForMediaSelect,
+          })
+          for (const extra of extraArticles ?? []) {
+            articleById.set(extra.id, extra)
+          }
+        }
+      }
+
+      if (articleById.size === 0 && discoveredUnresolvedTotal === 0) {
+        if (batchIndex === 0 && requirePendingReferences) {
+          // Verify inside a locked snapshot before throwing NOT_RETRYABLE so
+          // a concurrent reference write/conversion cannot cause a false 409.
+          let foundInLockedSnapshot = false
+          await prisma.$transaction(async (tx) => {
+            const txWithOptional = tx as Prisma.TransactionClient & {
+              unresolvedMediaReference?: Prisma.TransactionClient["unresolvedMediaReference"]
+              $queryRaw?: Prisma.TransactionClient["$queryRaw"]
+              $executeRaw?: Prisma.TransactionClient["$executeRaw"]
+            }
+            if (
+              canonicalUrl &&
+              typeof txWithOptional.$executeRaw === "function"
+            ) {
+              await txWithOptional.$executeRaw(
+                Prisma.sql`SELECT pg_advisory_xact_lock(hashtext('media-url:' || ${canonicalUrl}))`
+              )
+            }
+            if (typeof txWithOptional.$queryRaw === "function") {
+              await txWithOptional.$queryRaw(
+                Prisma.sql`SELECT "id" FROM "MediaAsset" WHERE "id" = ${id} FOR UPDATE`
+              )
+            }
+            const lockedLinked = await tx.article.findMany({
+              where: {
+                ...(excludeIds.length > 0 ? { id: { notIn: excludeIds } } : {}),
+                mediaReferences: { some: { mediaAssetId: id } },
+              },
+              take: 1,
+              select: { id: true },
+            })
+            const lockedUnres =
+              urlCandidates.length > 0 &&
+              typeof txWithOptional.unresolvedMediaReference?.findMany ===
+                "function"
+                ? await txWithOptional.unresolvedMediaReference.findMany({
+                    where: {
+                      publicUrl: { in: urlCandidates },
+                      ...(excludeIds.length > 0
+                        ? { articleId: { notIn: excludeIds } }
+                        : {}),
+                    },
+                    take: 1,
+                    select: { id: true },
+                  })
+                : []
+            if (
+              (lockedLinked?.length ?? 0) > 0 ||
+              (lockedUnres?.length ?? 0) > 0
+            ) {
+              foundInLockedSnapshot = true
+            }
+          })
+          if (foundInLockedSnapshot) {
+            continue
+          }
+          throw new Error("MEDIA_ASSET_NOT_RETRYABLE")
+        }
+
+        if (!tombstoneWritten) {
+          await prisma.$transaction(async (tx) => {
+            const txWithOptional = tx as Prisma.TransactionClient & {
+              $queryRaw?: Prisma.TransactionClient["$queryRaw"]
+              $executeRaw?: Prisma.TransactionClient["$executeRaw"]
+            }
+            if (
+              canonicalUrl &&
+              typeof txWithOptional.$executeRaw === "function"
+            ) {
+              await txWithOptional.$executeRaw(
+                Prisma.sql`SELECT pg_advisory_xact_lock(hashtext('media-url:' || ${canonicalUrl}))`
+              )
+            }
+            if (typeof txWithOptional.$queryRaw === "function") {
+              await txWithOptional.$queryRaw(
+                Prisma.sql`SELECT "id" FROM "MediaAsset" WHERE "id" = ${id} FOR UPDATE`
+              )
+            }
+            const now = new Date()
+            const txMedia = tx.mediaAsset as typeof tx.mediaAsset & {
+              updateMany?: typeof tx.mediaAsset.updateMany
+            }
+            if (typeof txMedia.updateMany === "function") {
+              await txMedia.updateMany({
+                where: claimTime
+                  ? {
+                      id,
+                      status: "DELETING",
+                      remoteVersion: expectedVersion,
+                      updatedAt: claimTime,
+                    }
+                  : { id, status: { not: "DELETED" } },
+                data: {
+                  status: "DELETED",
+                  remoteVersion: Math.max(
+                    asset.remoteVersion,
+                    expectedVersion + 1
+                  ),
+                  deletedAt: now,
+                  syncedAt: now,
+                },
+              })
+            } else {
+              await tx.mediaAsset.update({
+                where: { id },
+                data: {
+                  status: "DELETED",
+                  remoteVersion: Math.max(
+                    asset.remoteVersion,
+                    expectedVersion + 1
+                  ),
+                  deletedAt: now,
+                  syncedAt: now,
+                },
+              })
+            }
+          })
+          tombstoneWritten = true
+        }
+        break
+      }
+
+      // Compute MDX rewrites & search documents OUTSIDE any DB transaction so
+      // heavy documents never time out the transaction. Always process at least
+      // 1 article per batch so even 260 KB articles steadily advance.
+      const batchParseDeadlineMs = Math.min(
+        authoritativeDeadlineMs,
+        Date.now() + AUTHORITATIVE_BATCH_PARSE_BUDGET_MS
+      )
+      const preparedRewrites: Array<ArticleRewrite & { searchDocument: string }> =
+        []
+      const cleanableArticleIds = new Set<string>()
       const batchUnrewritableVersions = new Map<string, string>()
+      let processedInBatch = 0
+
+      for (const candidate of articleById.values()) {
+        if (processedInBatch > 0 && Date.now() >= batchParseDeadlineMs) {
+          stoppedEarlyByCapOrBudget = true
+          break
+        }
+        processedInBatch += 1
+        try {
+          const [rewrite] = await buildArticleRewrites(asset, [candidate], {
+            skipMdxWhenNoImageSyntax: true,
+          })
+          if (rewrite) {
+            preparedRewrites.push({
+              ...rewrite,
+              searchDocument: buildSearchDocument({
+                title: rewrite.article.title,
+                desc: rewrite.article.desc,
+                category: rewrite.article.category,
+                tags: rewrite.article.tags,
+                content: rewrite.content,
+              }),
+            })
+          }
+          cleanableArticleIds.add(candidate.id)
+        } catch {
+          batchUnrewritableVersions.set(candidate.id, candidate.version ?? "")
+        }
+      }
+
+      let batchCommittedRewrites = 0
+      const conflictedArticleIds = new Set<string>()
 
       for (let attempt = 0; attempt < maxAttemptsPerBatch; attempt += 1) {
-        let shouldRetry = false
         let attemptRewrittenCount = 0
-        let attemptDiscoveredCount = 0
-        const attemptUnrewritableVersions = new Map<string, string>()
-
-        await prisma
-          .$transaction(
+        const attemptConflicted = new Set<string>()
+        try {
+          await prisma.$transaction(
             async (tx) => {
               const txWithOptional = tx as Prisma.TransactionClient & {
                 unresolvedMediaReference?: Prisma.TransactionClient["unresolvedMediaReference"]
@@ -679,7 +929,10 @@ export async function finalizeRemotePurgedAsset(input: {
                 $executeRaw?: Prisma.TransactionClient["$executeRaw"]
               }
 
-              if (canonicalUrl && typeof txWithOptional.$executeRaw === "function") {
+              if (
+                canonicalUrl &&
+                typeof txWithOptional.$executeRaw === "function"
+              ) {
                 await txWithOptional.$executeRaw(
                   Prisma.sql`SELECT pg_advisory_xact_lock(hashtext('media-url:' || ${canonicalUrl}))`
                 )
@@ -690,114 +943,11 @@ export async function finalizeRemotePurgedAsset(input: {
                 )
               }
 
-              const excludeIds = [
-                ...new Set([...preExcludedArticleIds, ...unrewritableArticleIds]),
-              ]
-              const linkedArticles = await tx.article.findMany({
-                where: {
-                  ...(excludeIds.length > 0 ? { id: { notIn: excludeIds } } : {}),
-                  mediaReferences: {
-                    some: {
-                      mediaAssetId: id,
-                    },
-                  },
-                },
-                orderBy: { id: "asc" },
-                take: batchSize,
-                select: articleForMediaSelect,
-              })
-
-              const articleById = new Map<string, ArticleForMedia>(
-                (linkedArticles ?? []).map((article) => [article.id, article])
-              )
-              const unresolvedArticleIds = new Set<string>()
-              const discoveredUnresolvedIds = new Set<string>()
-
-              const remainingSlots = Math.max(0, batchSize - articleById.size)
-              if (
-                urlCandidates.length > 0 &&
-                typeof txWithOptional.unresolvedMediaReference?.findMany ===
-                  "function"
-              ) {
-                const unresolvedRefs =
-                  await txWithOptional.unresolvedMediaReference.findMany({
-                    where: {
-                      publicUrl: { in: urlCandidates },
-                      ...(excludeIds.length > 0
-                        ? { articleId: { notIn: excludeIds } }
-                        : {}),
-                    },
-                    orderBy: { id: "asc" },
-                    take: Math.max(batchSize, remainingSlots),
-                    select: { id: true, articleId: true },
-                  })
-                const missingArticleIds: string[] = []
-                for (const ref of unresolvedRefs ?? []) {
-                  const alreadyInBatch = articleById.has(ref.articleId)
-                  if (
-                    !alreadyInBatch &&
-                    articleById.size + missingArticleIds.length >= batchSize
-                  ) {
-                    continue
-                  }
-                  if (typeof ref.id === "string") {
-                    discoveredUnresolvedIds.add(ref.id)
-                  }
-                  unresolvedArticleIds.add(ref.articleId)
-                  if (
-                    !alreadyInBatch &&
-                    !missingArticleIds.includes(ref.articleId)
-                  ) {
-                    missingArticleIds.push(ref.articleId)
-                  }
-                }
-                if (missingArticleIds.length > 0) {
-                  const extraArticles = await tx.article.findMany({
-                    where: { id: { in: missingArticleIds } },
-                    select: articleForMediaSelect,
-                  })
-                  for (const extra of extraArticles ?? []) {
-                    articleById.set(extra.id, extra)
-                  }
-                }
-              }
-
-              if (
-                batchIndex === 0 &&
-                requirePendingReferences &&
-                articleById.size === 0 &&
-                discoveredUnresolvedIds.size === 0
-              ) {
-                throw new Error("MEDIA_ASSET_NOT_RETRYABLE")
-              }
-
-              const rewritable: ArticleRewrite[] = []
-              const cleanableArticleIds = new Set<string>()
-
-              for (const candidate of articleById.values()) {
-                try {
-                  const [rewrite] = await buildArticleRewrites(
-                    asset,
-                    [candidate],
-                    { skipMdxWhenNoImageSyntax: true }
-                  )
-                  if (rewrite) {
-                    rewritable.push(rewrite)
-                  }
-                  cleanableArticleIds.add(candidate.id)
-                } catch {
-                  attemptUnrewritableVersions.set(
-                    candidate.id,
-                    candidate.version ?? ""
-                  )
-                }
-              }
-
-              for (const rewrite of rewritable) {
+              const committedCleanIds: string[] = []
+              for (const rewrite of preparedRewrites) {
                 const hasVersion = typeof rewrite.article.version === "string"
-                let updated: Article
                 try {
-                  updated = await tx.article.update({
+                  const updated = await tx.article.update({
                     where: hasVersion
                       ? {
                           id: rewrite.article.id,
@@ -807,44 +957,67 @@ export async function finalizeRemotePurgedAsset(input: {
                     data: {
                       content: rewrite.content,
                       cover: rewrite.cover,
-                      searchDocument: buildSearchDocument({
-                        title: rewrite.article.title,
-                        desc: rewrite.article.desc,
-                        category: rewrite.article.category,
-                        tags: rewrite.article.tags,
-                        content: rewrite.content,
-                      }),
+                      searchDocument: rewrite.searchDocument,
                       ...(editorUserId
                         ? { lastEditedByUserId: editorUserId }
                         : {}),
                     },
                   })
+                  await createArticleRevisionSnapshot(
+                    tx,
+                    updated,
+                    editorUserId ?? null,
+                    `Media asset permanently deleted: ${asset.displayName}`
+                  )
+                  committedCleanIds.push(rewrite.article.id)
+                  attemptRewrittenCount += 1
                 } catch (error) {
                   if (isPrismaRecordNotFound(error)) {
-                    shouldRetry = true
-                    throw new Error("RETRY_FINALIZE_ARTICLE_VERSION", {
-                      cause: error,
-                    })
+                    attemptConflicted.add(rewrite.article.id)
+                    continue
                   }
                   throw error
                 }
+              }
 
-                await createArticleRevisionSnapshot(
-                  tx,
-                  updated,
-                  editorUserId ?? null,
-                  `Media asset permanently deleted: ${asset.displayName}`
+              for (const cid of cleanableArticleIds) {
+                if (
+                  !preparedRewrites.some((r) => r.article.id === cid) &&
+                  !committedCleanIds.includes(cid)
+                ) {
+                  committedCleanIds.push(cid)
+                }
+              }
+
+              if (committedCleanIds.length > 0) {
+                await tx.articleMediaReference.deleteMany({
+                  where: {
+                    mediaAssetId: id,
+                    articleId: { in: committedCleanIds },
+                  },
+                })
+                const unresIdsToDelete = committedCleanIds.flatMap(
+                  (aid) => discoveredUnresolvedIdsByArticle.get(aid) ?? []
                 )
+                if (
+                  unresIdsToDelete.length > 0 &&
+                  typeof txWithOptional.unresolvedMediaReference?.deleteMany ===
+                    "function"
+                ) {
+                  await txWithOptional.unresolvedMediaReference.deleteMany({
+                    where: { id: { in: unresIdsToDelete } },
+                  })
+                }
               }
 
               const txRef = tx.articleMediaReference as typeof tx.articleMediaReference & {
                 upsert?: typeof tx.articleMediaReference.upsert
               }
               if (
-                attemptUnrewritableVersions.size > 0 &&
+                batchUnrewritableVersions.size > 0 &&
                 typeof txRef.upsert === "function"
               ) {
-                for (const articleId of attemptUnrewritableVersions.keys()) {
+                for (const articleId of batchUnrewritableVersions.keys()) {
                   if (unresolvedArticleIds.has(articleId)) {
                     await txRef.upsert({
                       where: {
@@ -863,25 +1036,20 @@ export async function finalizeRemotePurgedAsset(input: {
                     })
                   }
                 }
-              }
-
-              if (cleanableArticleIds.size > 0) {
-                await tx.articleMediaReference.deleteMany({
-                  where: {
-                    mediaAssetId: id,
-                    articleId: { in: [...cleanableArticleIds] },
-                  },
-                })
-              }
-
-              if (
-                discoveredUnresolvedIds.size > 0 &&
-                typeof txWithOptional.unresolvedMediaReference?.deleteMany ===
-                  "function"
-              ) {
-                await txWithOptional.unresolvedMediaReference.deleteMany({
-                  where: { id: { in: [...discoveredUnresolvedIds] } },
-                })
+                const failedUnresIds = [
+                  ...batchUnrewritableVersions.keys(),
+                ].flatMap(
+                  (aid) => discoveredUnresolvedIdsByArticle.get(aid) ?? []
+                )
+                if (
+                  failedUnresIds.length > 0 &&
+                  typeof txWithOptional.unresolvedMediaReference?.deleteMany ===
+                    "function"
+                ) {
+                  await txWithOptional.unresolvedMediaReference.deleteMany({
+                    where: { id: { in: failedUnresIds } },
+                  })
+                }
               }
 
               if (!tombstoneWritten) {
@@ -924,43 +1092,29 @@ export async function finalizeRemotePurgedAsset(input: {
                   })
                 }
               }
-
-              attemptRewrittenCount = rewritable.length
-              attemptDiscoveredCount =
-                articleById.size + discoveredUnresolvedIds.size
             },
             { timeout: CLEANUP_BATCH_TX_TIMEOUT_MS }
           )
-          .catch((error: unknown) => {
-            if (
-              (shouldRetry &&
-                error instanceof Error &&
-                error.message === "RETRY_FINALIZE_ARTICLE_VERSION") ||
-              isRetryableTransactionConflict(error)
-            ) {
-              shouldRetry = true
-              if (attempt < maxAttemptsPerBatch - 1) {
-                return
-              }
-              throw new Error("ARTICLE_VERSION_CONFLICT", { cause: error })
-            }
-            throw error
-          })
 
-        if (!shouldRetry) {
           tombstoneWritten = true
-          batchRewrittenCount = attemptRewrittenCount
-          batchDiscoveredCount = attemptDiscoveredCount
-          batchHadWork = attemptDiscoveredCount > 0
-          for (const [failedId, ver] of attemptUnrewritableVersions.entries()) {
-            batchUnrewritableVersions.set(failedId, ver)
+          batchCommittedRewrites = attemptRewrittenCount
+          for (const cid of attemptConflicted) {
+            conflictedArticleIds.add(cid)
           }
           break
+        } catch (error) {
+          if (
+            isRetryableTransactionConflict(error) &&
+            attempt < maxAttemptsPerBatch - 1
+          ) {
+            continue
+          }
+          throw error
         }
       }
 
-      totalRewrittenCount += batchRewrittenCount
-      if (batchRewrittenCount > 0) {
+      totalRewrittenCount += batchCommittedRewrites
+      if (batchCommittedRewrites > 0) {
         invalidatePublicPages()
       }
       for (const [failedId, ver] of batchUnrewritableVersions.entries()) {
@@ -968,7 +1122,23 @@ export async function finalizeRemotePurgedAsset(input: {
         newlyFailedVersions.set(failedId, ver)
       }
 
-      if (!batchHadWork || batchDiscoveredCount < batchSize) {
+      for (const conflictId of conflictedArticleIds) {
+        const count = (versionConflictCounts.get(conflictId) ?? 0) + 1
+        versionConflictCounts.set(conflictId, count)
+        if (count >= maxAttemptsPerBatch) {
+          throw new Error("ARTICLE_VERSION_CONFLICT")
+        }
+      }
+
+      if (Date.now() >= authoritativeDeadlineMs) {
+        stoppedEarlyByCapOrBudget = true
+        break
+      }
+
+      const moreInBatch = processedInBatch < articleById.size
+      const fullBatchFetched =
+        articleById.size >= batchSize || discoveredUnresolvedTotal >= batchSize
+      if (!moreInBatch && !fullBatchFetched && conflictedArticleIds.size === 0) {
         break
       }
 

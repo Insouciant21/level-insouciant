@@ -16,6 +16,7 @@ import {
 } from "@/lib/media/config"
 import { canonicalizeAssetUrl } from "@/lib/media/reference-sync"
 import {
+  isLockTimeoutError,
   isRetryableTransactionConflict,
   reconcilePendingDeletedAssetCleanups,
   resetCleanupSchedulerForTests,
@@ -589,7 +590,10 @@ async function advanceSyncCursorMonotonically(
   return monotonicSeq
 }
 
-async function runIncrementalSync(maxPages: number): Promise<SyncRemoteMediaResult> {
+async function runIncrementalSync(
+  maxPages: number,
+  lockTimeoutMs?: number
+): Promise<SyncRemoteMediaResult> {
   const client = getRemoteMediaClient()
   const state = await prisma.mediaSyncState.findUnique({
     where: { id: SYNC_STATE_ID },
@@ -598,6 +602,7 @@ async function runIncrementalSync(maxPages: number): Promise<SyncRemoteMediaResu
   let cursor = state?.lastSeq ?? 0
   let syncedEvents = 0
   let hasMore = false
+  let lockTimedOut = false
   let lastSyncedAt = state?.lastSyncedAt ?? null
 
   for (let page = 0; page < maxPages; page += 1) {
@@ -633,10 +638,23 @@ async function runIncrementalSync(maxPages: number): Promise<SyncRemoteMediaResu
     const maxChunkAttempts = 3
     for (const chunk of eventChunks) {
       let persistedSeq = cursor
+      let chunkCommitted = false
       for (let attempt = 0; attempt < maxChunkAttempts; attempt += 1) {
         try {
           persistedSeq = await prisma.$transaction(
             async (tx) => {
+              const txRaw = tx as Prisma.TransactionClient & {
+                $executeRaw?: Prisma.TransactionClient["$executeRaw"]
+              }
+              if (
+                lockTimeoutMs !== undefined &&
+                typeof txRaw.$executeRaw === "function"
+              ) {
+                await txRaw.$executeRaw(
+                  Prisma.sql`SELECT set_config('lock_timeout', ${`${lockTimeoutMs}ms`}, true)`
+                )
+              }
+
               // Pre-collect & sort ALL canonical URLs touched by this chunk
               // (both payload events and payloadless PURGED events) and acquire
               // URL advisory locks in canonical ascending order BEFORE projecting
@@ -762,8 +780,14 @@ async function runIncrementalSync(maxPages: number): Promise<SyncRemoteMediaResu
             },
             { timeout: SYNC_TX_TIMEOUT_MS }
           )
+          chunkCommitted = true
           break
         } catch (error) {
+          if (lockTimeoutMs !== undefined && isLockTimeoutError(error)) {
+            lockTimedOut = true
+            hasMore = true
+            break
+          }
           if (
             isRetryableTransactionConflict(error) &&
             attempt < maxChunkAttempts - 1
@@ -773,10 +797,17 @@ async function runIncrementalSync(maxPages: number): Promise<SyncRemoteMediaResu
           throw error
         }
       }
+      if (lockTimedOut || !chunkCommitted) {
+        break
+      }
       cursor = Math.max(cursor, persistedSeq)
+      syncedEvents += chunk.events.length
     }
 
-    syncedEvents += batch.events.length
+    if (lockTimedOut) {
+      break
+    }
+
     hasMore = batch.hasMore
     lastSyncedAt = now
 
@@ -807,22 +838,52 @@ async function runIncrementalSync(maxPages: number): Promise<SyncRemoteMediaResu
     // Non-fatal: per-event URL resolution and sync cursor already committed.
   }
 
-  // Step B: Independent best-effort expired DELETING lease recovery so lease
-  // recovery can never be blocked by unresolved-reference sweep latency.
+  // Step B: Independent best-effort expired DELETING lease recovery using a
+  // short lock_timeout + FOR UPDATE SKIP LOCKED so a row-locked MediaAsset
+  // never stalls interactive listMediaAssets calls while unlocked expired
+  // leases still recover immediately.
   try {
-    const prismaMedia = prisma.mediaAsset as typeof prisma.mediaAsset & {
-      updateMany?: typeof prisma.mediaAsset.updateMany
-    }
-    if (typeof prismaMedia.updateMany === "function") {
-      const staleCutoff = new Date(Date.now() - REMOTE_DELETING_LEASE_MS)
-      await prismaMedia.updateMany({
-        where: {
-          status: "DELETING",
-          updatedAt: { lte: staleCutoff },
-        },
-        data: { status: "DELETE_FAILED" },
-      })
-    }
+    const staleCutoff = new Date(Date.now() - REMOTE_DELETING_LEASE_MS)
+    await prisma.$transaction(
+      async (tx) => {
+        const txRaw = tx as Prisma.TransactionClient & {
+          $executeRaw?: Prisma.TransactionClient["$executeRaw"]
+        }
+        if (typeof txRaw.$executeRaw === "function") {
+          await txRaw.$executeRaw(
+            Prisma.sql`SELECT set_config('lock_timeout', '150ms', true)`
+          )
+          await txRaw.$executeRaw(
+            Prisma.sql`
+              UPDATE "MediaAsset"
+              SET "status" = CAST('DELETE_FAILED' AS "MediaAssetStatus"),
+                  "updatedAt" = NOW()
+              WHERE "id" IN (
+                SELECT "id"
+                FROM "MediaAsset"
+                WHERE "status" = CAST('DELETING' AS "MediaAssetStatus")
+                  AND "updatedAt" <= ${staleCutoff}
+                FOR UPDATE SKIP LOCKED
+              )
+            `
+          )
+          return
+        }
+        const txMedia = tx.mediaAsset as typeof tx.mediaAsset & {
+          updateMany?: typeof tx.mediaAsset.updateMany
+        }
+        if (typeof txMedia.updateMany === "function") {
+          await txMedia.updateMany({
+            where: {
+              status: "DELETING",
+              updatedAt: { lte: staleCutoff },
+            },
+            data: { status: "DELETE_FAILED" },
+          })
+        }
+      },
+      { timeout: 2_000 }
+    )
   } catch {
     // Non-fatal housekeeping.
   }
@@ -837,9 +898,12 @@ async function runIncrementalSync(maxPages: number): Promise<SyncRemoteMediaResu
     batchSize: 10,
   })
 
-  // Record completion timestamp AFTER cleanup finishes so the 5s auto-sync
-  // throttle actually protects consecutive media library loads.
-  lastAutoSyncCompletedAt = Date.now()
+  // Record completion timestamp AFTER cleanup finishes (only when no event
+  // chunk aborted on lock_timeout, so unlocked follow-up requests resume
+  // immediately without waiting for the 5s throttle).
+  if (!lockTimedOut) {
+    lastAutoSyncCompletedAt = Date.now()
+  }
   return {
     skipped: false,
     syncedEvents,
@@ -852,6 +916,7 @@ async function runIncrementalSync(maxPages: number): Promise<SyncRemoteMediaResu
 export async function syncRemoteMediaChanges(options?: {
   force?: boolean
   maxPages?: number
+  lockTimeoutMs?: number
 }): Promise<SyncRemoteMediaResult> {
   if (getMediaBackendMode() !== "remote") {
     return {
@@ -865,6 +930,7 @@ export async function syncRemoteMediaChanges(options?: {
 
   const force = options?.force === true
   const maxPages = Math.min(50, Math.max(1, options?.maxPages ?? 20))
+  const lockTimeoutMs = options?.lockTimeoutMs
 
   if (inFlightSync) {
     return inFlightSync
@@ -883,7 +949,7 @@ export async function syncRemoteMediaChanges(options?: {
     }
   }
 
-  const task = runIncrementalSync(maxPages).finally(() => {
+  const task = runIncrementalSync(maxPages, lockTimeoutMs).finally(() => {
     if (inFlightSync === task) {
       inFlightSync = null
     }

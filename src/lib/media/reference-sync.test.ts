@@ -215,4 +215,50 @@ describe("article media reference sync", () => {
     expect(tx.mediaAsset.findMany).not.toHaveBeenCalled()
     expect(tx.articleMediaReference.createMany).not.toHaveBeenCalled()
   })
+
+  it("blocks saving articles with uncertain/truncated dynamic expressions, MdxBodyImage, JSX whitespace, or srcSet referencing a DELETING asset", async () => {
+    const deletingAsset = {
+      id: "asset-del",
+      publicUrl: "https://img.test/post/aaaaaa.png",
+      status: "DELETING",
+    }
+
+    // 1. Dynamic 64-branch truncated template matching prefix -> blocked!
+    tx.mediaAsset.findMany.mockResolvedValue([deletingAsset])
+    await expect(
+      syncArticleMediaReferences(tx as never, {
+        id: "article-1",
+        content:
+          '<img src={`https://img.test/post/${c1 ? "x" : "a"}${c2 ? "x" : "a"}${c3 ? "x" : "a"}${c4 ? "x" : "a"}${c5 ? "x" : "a"}${c6 ? "x" : "a"}.png`} />',
+        cover: null,
+      })
+    ).rejects.toThrow("MEDIA_ASSET_DELETING")
+
+    // 2. Built-in MdxBodyImage & legal JSX whitespace `{< img ... />}`
+    await expect(
+      syncArticleMediaReferences(tx as never, {
+        id: "article-1",
+        content: '<MdxBodyImage src="https://img.test/post/aaaaaa.png" />',
+        cover: null,
+      })
+    ).rejects.toThrow("MEDIA_ASSET_DELETING")
+
+    await expect(
+      syncArticleMediaReferences(tx as never, {
+        id: "article-1",
+        content: '{< img src="https://img.test/post/aaaaaa.png" />}',
+        cover: null,
+      })
+    ).rejects.toThrow("MEDIA_ASSET_DELETING")
+
+    // 3. Responsive srcSet referencing DELETING asset
+    await expect(
+      syncArticleMediaReferences(tx as never, {
+        id: "article-1",
+        content:
+          '<img src="https://img.test/post/other.png" srcSet="https://img.test/post/aaaaaa.png 2x" />',
+        cover: null,
+      })
+    ).rejects.toThrow("MEDIA_ASSET_DELETING")
+  })
 })

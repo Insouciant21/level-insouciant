@@ -506,14 +506,14 @@ describe("media asset service", () => {
       tx.mediaAsset.findUnique
         .mockResolvedValueOnce({ ...asset, remoteVersion: 2, status: "ACTIVE" })
         .mockResolvedValueOnce({ ...asset, remoteVersion: 3, status: "TRASHED" })
-      vi.mocked(prisma.article.findMany).mockResolvedValueOnce([
-        { ...article, version: "22222222-2222-4222-8222-222222222222" },
-      ] as never)
-      tx.article.findMany
-        .mockResolvedValueOnce([]) // incompleteArticles check in claim tx
+      vi.mocked(prisma.article.findMany)
         .mockResolvedValueOnce([
           { ...article, version: "22222222-2222-4222-8222-222222222222" },
-        ]) // finalizeRemotePurgedAsset locked tx read
+        ] as never) // pre-purge validation
+        .mockResolvedValueOnce([
+          { ...article, version: "22222222-2222-4222-8222-222222222222" },
+        ] as never) // finalizeRemotePurgedAsset out-of-tx fetch
+      tx.article.findMany.mockResolvedValueOnce([]) // incompleteArticles check in claim tx
 
       const fetchMock = vi
         .fn()
@@ -573,10 +573,10 @@ describe("media asset service", () => {
         remoteVersion: 3,
         updatedAt: new Date(Date.now() - 5 * 60_000),
       } as never)
-      vi.mocked(prisma.article.findMany).mockResolvedValueOnce([] as never)
-      tx.article.findMany
-        .mockResolvedValueOnce([]) // incompleteArticles check in claim tx
-        .mockResolvedValueOnce([]) // finalizeRemotePurgedAsset locked tx read
+      vi.mocked(prisma.article.findMany)
+        .mockResolvedValueOnce([] as never) // pre-retry validation
+        .mockResolvedValueOnce([] as never) // finalizeRemotePurgedAsset out-of-tx fetch
+      tx.article.findMany.mockResolvedValueOnce([]) // incompleteArticles check in claim tx
 
       globalThis.fetch = vi
         .fn()
@@ -800,14 +800,14 @@ describe("media asset service", () => {
         uploadedByUserId: "uploader-99",
       } as never)
       vi.mocked(prisma.articleMediaReference.count).mockResolvedValueOnce(1)
-      tx.article.findMany.mockResolvedValueOnce([
+      vi.mocked(prisma.article.findMany).mockResolvedValueOnce([
         {
           ...article,
           version: "99999999-9999-4999-8999-999999999999",
           content: `Body ![Hero](${asset.publicUrl})`,
           cover: asset.publicUrl,
         },
-      ])
+      ] as never)
       tx.article.update.mockResolvedValueOnce({
         ...article,
         content: "Body",
@@ -843,17 +843,17 @@ describe("media asset service", () => {
       tx.mediaAsset.findUnique
         .mockResolvedValueOnce({ ...asset, remoteVersion: 3, status: "TRASHED" })
         .mockResolvedValueOnce({ ...asset, remoteVersion: 3, status: "TRASHED" })
-      vi.mocked(prisma.article.findMany).mockResolvedValueOnce([] as never)
+      vi.mocked(prisma.article.findMany)
+        .mockResolvedValueOnce([] as never) // pre-purge validation
+        .mockResolvedValueOnce([] as never) // finalizeRemotePurgedAsset out-of-tx fetch
       const encodedPublicUrl = asset.publicUrl.replace("://", ":&#47;&#47;")
-      tx.article.findMany
-        .mockResolvedValueOnce([
-          {
-            id: "draft-fenced",
-            content: `<div>\n\n~~~md\n![demo](${encodedPublicUrl})\n~~~\n\n> ~~~md\n> ![demo](${encodedPublicUrl})\n> ~~~`,
-            cover: null,
-          },
-        ])
-        .mockResolvedValueOnce([])
+      tx.article.findMany.mockResolvedValueOnce([
+        {
+          id: "draft-fenced",
+          content: `<div>\n\n~~~md\n![demo](${encodedPublicUrl})\n~~~\n\n> ~~~md\n> ![demo](${encodedPublicUrl})\n> ~~~`,
+          cover: null,
+        },
+      ])
       globalThis.fetch = vi
         .fn()
         .mockResolvedValueOnce(
