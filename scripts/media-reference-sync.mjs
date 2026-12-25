@@ -11,53 +11,10 @@ const mdxImageParser = unified()
   .use(remarkGfm)
   .use(remarkMath, { singleDollarTextMath: true })
 
+const commonMarkFallbackParser = unified().use(remarkParse).use(remarkGfm)
+
 const HTML_IMG_SRC_RE =
   /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi
-const INLINE_CODE_SPAN_RE = /(`+)[\s\S]*?\1/g
-const FALLBACK_MD_IMAGE_RE =
-  /!\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^"']*["'])?\s*\)/g
-const FALLBACK_DEF_RE =
-  /^[ ]{0,3}\[([^\]]+)\]:[ \t]*<?([^>\s]+)>?(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^)]*\)))?[ \t]*$/gm
-const FALLBACK_REF_IMAGE_RE = /!\[([^\]]*)\](?:\[([^\]]*)\])?(?!\()/g
-
-function stripFencedCodeBlocks(source) {
-  const lines = source.split(/\r?\n/)
-  const kept = []
-  let fenceChar = null
-  let fenceLen = 0
-
-  for (const line of lines) {
-    if (fenceChar === null) {
-      const openMatch = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/.exec(line)
-      if (openMatch) {
-        const marker = openMatch[1]
-        const info = openMatch[2] ?? ""
-        if (marker[0] === "~" || !info.includes("`")) {
-          fenceChar = marker[0]
-          fenceLen = marker.length
-          continue
-        }
-      }
-      kept.push(line)
-    } else {
-      const closeMatch = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(line)
-      if (
-        closeMatch &&
-        closeMatch[1][0] === fenceChar &&
-        closeMatch[1].length >= fenceLen
-      ) {
-        fenceChar = null
-        fenceLen = 0
-      }
-    }
-  }
-
-  return kept.join("\n")
-}
-
-function normalizeRefIdentifier(raw) {
-  return String(raw ?? "").trim().replace(/\s+/g, " ").toLowerCase()
-}
 
 export function normalizeAssetUrl(url) {
   const trimmed = String(url ?? "").trim()
@@ -104,108 +61,66 @@ export function collectArticleMediaUrlReferences(content, cover) {
   const refsByUrl = new Map()
   let parseFailed = false
 
+  const collectFromTree = (tree) => {
+    const definitions = new Map()
+    visit(tree, "definition", (node) => {
+      if (typeof node?.identifier === "string" && typeof node?.url === "string") {
+        const key = node.identifier.trim().toLowerCase()
+        if (key && !definitions.has(key)) {
+          definitions.set(key, node.url)
+        }
+      }
+    })
+
+    const addRef = (rawUrl) => {
+      const canonicalUrl = canonicalizeAssetUrl(rawUrl)
+      if (!canonicalUrl) return
+      const existing = refsByUrl.get(canonicalUrl)
+      if (existing) {
+        existing.contentReferenceCount += 1
+      } else {
+        refsByUrl.set(canonicalUrl, {
+          contentReferenceCount: 1,
+          coverReference: false,
+        })
+      }
+    }
+
+    visit(tree, (node) => {
+      if (node?.type === "image" && typeof node?.url === "string") {
+        addRef(node.url)
+        return
+      }
+      if (node?.type === "imageReference" && typeof node?.identifier === "string") {
+        const resolved = definitions.get(node.identifier.trim().toLowerCase())
+        if (resolved) addRef(resolved)
+        return
+      }
+      const jsxSrc = getJsxImgSrc(node)
+      if (jsxSrc) {
+        addRef(jsxSrc)
+        return
+      }
+      if (node?.type === "html" && typeof node?.value === "string") {
+        HTML_IMG_SRC_RE.lastIndex = 0
+        let match
+        while ((match = HTML_IMG_SRC_RE.exec(node.value)) !== null) {
+          const src = (match[1] ?? match[2] ?? match[3] ?? "").trim()
+          if (src) addRef(src)
+        }
+      }
+    })
+  }
+
   if (
     typeof content === "string" &&
     (content.includes("![") || content.toLowerCase().includes("<img"))
   ) {
     try {
-      const tree = mdxImageParser.parse(content)
-      const definitions = new Map()
-      visit(tree, "definition", (node) => {
-        if (typeof node?.identifier === "string" && typeof node?.url === "string") {
-          const key = node.identifier.trim().toLowerCase()
-          if (key && !definitions.has(key)) {
-            definitions.set(key, node.url)
-          }
-        }
-      })
-
-      const addRef = (rawUrl) => {
-        const canonicalUrl = canonicalizeAssetUrl(rawUrl)
-        if (!canonicalUrl) return
-        const existing = refsByUrl.get(canonicalUrl)
-        if (existing) {
-          existing.contentReferenceCount += 1
-        } else {
-          refsByUrl.set(canonicalUrl, {
-            contentReferenceCount: 1,
-            coverReference: false,
-          })
-        }
-      }
-
-      visit(tree, (node) => {
-        if (node?.type === "image" && typeof node?.url === "string") {
-          addRef(node.url)
-          return
-        }
-        if (node?.type === "imageReference" && typeof node?.identifier === "string") {
-          const resolved = definitions.get(node.identifier.trim().toLowerCase())
-          if (resolved) addRef(resolved)
-          return
-        }
-        const jsxSrc = getJsxImgSrc(node)
-        if (jsxSrc) {
-          addRef(jsxSrc)
-          return
-        }
-        if (node?.type === "html" && typeof node?.value === "string") {
-          HTML_IMG_SRC_RE.lastIndex = 0
-          let match
-          while ((match = HTML_IMG_SRC_RE.exec(node.value)) !== null) {
-            const src = (match[1] ?? match[2] ?? match[3] ?? "").trim()
-            if (src) addRef(src)
-          }
-        }
-      })
+      collectFromTree(mdxImageParser.parse(content))
     } catch {
       parseFailed = true
-      const withoutFences = stripFencedCodeBlocks(content)
-      const fallbackDefs = new Map()
-      FALLBACK_DEF_RE.lastIndex = 0
-      let defMatch
-      while ((defMatch = FALLBACK_DEF_RE.exec(withoutFences)) !== null) {
-        const id = normalizeRefIdentifier(defMatch[1])
-        const url = String(defMatch[2] ?? "").trim()
-        if (id && url && !fallbackDefs.has(id)) {
-          fallbackDefs.set(id, url)
-        }
-      }
-      const withoutCode = withoutFences.replace(INLINE_CODE_SPAN_RE, "")
-      const addFallbackRef = (rawUrl) => {
-        const canonicalUrl = canonicalizeAssetUrl(rawUrl)
-        if (!canonicalUrl) return
-        const existing = refsByUrl.get(canonicalUrl)
-        if (existing) {
-          existing.contentReferenceCount += 1
-        } else {
-          refsByUrl.set(canonicalUrl, {
-            contentReferenceCount: 1,
-            coverReference: false,
-          })
-        }
-      }
-      HTML_IMG_SRC_RE.lastIndex = 0
-      let match
-      while ((match = HTML_IMG_SRC_RE.exec(withoutCode)) !== null) {
-        addFallbackRef(match[1] ?? match[2] ?? match[3] ?? "")
-      }
-      FALLBACK_MD_IMAGE_RE.lastIndex = 0
-      while ((match = FALLBACK_MD_IMAGE_RE.exec(withoutCode)) !== null) {
-        addFallbackRef(match[1] ?? "")
-      }
-      if (fallbackDefs.size > 0) {
-        FALLBACK_REF_IMAGE_RE.lastIndex = 0
-        while ((match = FALLBACK_REF_IMAGE_RE.exec(withoutCode)) !== null) {
-          const alt = match[1] ?? ""
-          const label = match[2]
-          const refId = normalizeRefIdentifier(
-            label !== undefined && label.trim() !== "" ? label : alt
-          )
-          const resolved = refId ? fallbackDefs.get(refId) : undefined
-          if (resolved) addFallbackRef(resolved)
-        }
-      }
+      collectFromTree(commonMarkFallbackParser.parse(content))
     }
   }
 

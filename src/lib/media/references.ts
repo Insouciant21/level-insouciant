@@ -1,3 +1,6 @@
+import remarkGfm from "remark-gfm"
+import remarkParse from "remark-parse"
+import { unified } from "unified"
 import { parseMdxTree } from "@/lib/mdx"
 import { visit } from "unist-util-visit"
 
@@ -31,110 +34,32 @@ type MdxNode = {
 
 const HTML_IMG_SRC_RE =
   /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi
-const INLINE_CODE_SPAN_RE = /(`+)[\s\S]*?\1/g
-const FALLBACK_MD_IMAGE_RE =
-  /!\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^"']*["'])?\s*\)/g
-const FALLBACK_DEF_RE =
-  /^[ ]{0,3}\[([^\]]+)\]:[ \t]*<?([^>\s]+)>?(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^)]*\)))?[ \t]*$/gm
-const FALLBACK_REF_IMAGE_RE = /!\[([^\]]*)\](?:\[([^\]]*)\])?(?!\()/g
 
-function stripFencedCodeBlocks(source: string): string {
-  const lines = source.split(/\r?\n/)
-  const kept: string[] = []
-  let fenceChar: "`" | "~" | null = null
-  let fenceLen = 0
-
-  for (const line of lines) {
-    if (fenceChar === null) {
-      const openMatch = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/.exec(line)
-      if (openMatch) {
-        const marker = openMatch[1]!
-        const info = openMatch[2] ?? ""
-        if (marker[0] === "~" || !info.includes("`")) {
-          fenceChar = marker[0] as "`" | "~"
-          fenceLen = marker.length
-          continue
-        }
-      }
-      kept.push(line)
-    } else {
-      const closeMatch = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(line)
-      if (
-        closeMatch &&
-        closeMatch[1]![0] === fenceChar &&
-        closeMatch[1]!.length >= fenceLen
-      ) {
-        fenceChar = null
-        fenceLen = 0
-      }
-    }
-  }
-
-  return kept.join("\n")
-}
-
-function normalizeRefIdentifier(raw: string): string {
-  return raw.trim().replace(/\s+/g, " ").toLowerCase()
-}
+const commonMarkFallbackParser = unified().use(remarkParse).use(remarkGfm)
 
 /**
  * Fallback scanner used ONLY when full MDX parsing fails (e.g., non-self-closing
- * HTML `<img src="...">` tags or unfinished draft syntax). Strips CommonMark fenced
- * code blocks (handling closing fences >= opening length) and inline code spans
- * before extracting HTML `<img>`, inline Markdown images, and reference-style images.
+ * HTML `<img src="...">` tags or unfinished draft syntax). Uses CommonMark + GFM
+ * (`remark-parse`, without `remark-mdx`) so fenced/blockquote/indented code blocks,
+ * inline code spans, angle-bracket URLs with spaces, reference-style images, and
+ * raw HTML `<img>` nodes are all parsed per CommonMark spec without throwing.
  */
 export function extractFallbackImageReferences(source: string): MediaReference[] {
-  const withoutFences = stripFencedCodeBlocks(source)
-  const definitions = new Map<string, string>()
-
-  FALLBACK_DEF_RE.lastIndex = 0
-  let defMatch: RegExpExecArray | null
-  while ((defMatch = FALLBACK_DEF_RE.exec(withoutFences)) !== null) {
-    const id = normalizeRefIdentifier(defMatch[1] ?? "")
-    const url = (defMatch[2] ?? "").trim()
-    if (id && url && !definitions.has(id)) {
-      definitions.set(id, url)
-    }
-  }
-
-  const withoutCode = withoutFences.replace(INLINE_CODE_SPAN_RE, "")
+  const tree = commonMarkFallbackParser.parse(source) as MdxNode
+  const definitions = collectDefinitions(tree)
   const references = new Map<string, MediaReference>()
-  const recordUrl = (rawUrl: string) => {
-    const trimmed = rawUrl.trim()
-    if (!trimmed) return
-    const existing = references.get(trimmed)
-    if (existing) {
-      existing.count += 1
-    } else {
-      references.set(trimmed, { url: trimmed, count: 1 })
-    }
-  }
 
-  HTML_IMG_SRC_RE.lastIndex = 0
-  let match: RegExpExecArray | null
-  while ((match = HTML_IMG_SRC_RE.exec(withoutCode)) !== null) {
-    recordUrl(match[1] ?? match[2] ?? match[3] ?? "")
-  }
-
-  FALLBACK_MD_IMAGE_RE.lastIndex = 0
-  while ((match = FALLBACK_MD_IMAGE_RE.exec(withoutCode)) !== null) {
-    recordUrl(match[1] ?? "")
-  }
-
-  if (definitions.size > 0) {
-    FALLBACK_REF_IMAGE_RE.lastIndex = 0
-    while ((match = FALLBACK_REF_IMAGE_RE.exec(withoutCode)) !== null) {
-      const alt = match[1] ?? ""
-      const label = match[2]
-      const refId = normalizeRefIdentifier(
-        label !== undefined && label.trim() !== "" ? label : alt
-      )
-      const resolved = refId ? definitions.get(refId) : undefined
-      if (resolved) {
-        recordUrl(resolved)
+  visitAllNodes(tree, (node) => {
+    const urls = getNodeImageUrls(node, definitions)
+    for (const url of urls) {
+      const reference = references.get(url)
+      if (reference) {
+        reference.count += 1
+      } else {
+        references.set(url, { url, count: 1 })
       }
     }
-  }
+  })
 
   return [...references.values()]
 }

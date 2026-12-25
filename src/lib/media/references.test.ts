@@ -117,7 +117,7 @@ describe("MDX image references", () => {
     expect(removed.source).toContain(secondImageUrl)
   })
 
-  it("extractFallbackImageReferences handles longer closing fences and reference-style images", () => {
+  it("extractFallbackImageReferences handles longer closing fences, blockquoted tilde fences, angle-bracket destinations with spaces, and reference-style images", () => {
     const source = [
       `<img src="${firstImageUrl}" alt="non-self-closing">`,
       "",
@@ -125,18 +125,25 @@ describe("MDX image references", () => {
       `![IgnoredInFence](https://cdn.example.com/in-fence.png)`,
       "````",
       "",
+      "> ~~~",
+      "> ![IgnoredInBlockquoteFence](https://cdn.example.com/in-quote-fence.png)",
+      "> ~~~",
+      "",
       `![AfterLongFence](${secondImageUrl})`,
       "",
       `![RefAlt][hero-id]`,
       `![hero-id][]`,
+      `![Spaced][spaced-id]`,
       "",
       `[hero-id]: https://cdn.example.com/images/hero.png`,
+      `[spaced-id]: <https://cdn.example.com/images/a b.png>`,
     ].join("\n")
 
     expect(extractFallbackImageReferences(source)).toEqual([
       { url: firstImageUrl, count: 1 },
       { url: secondImageUrl, count: 1 },
       { url: "https://cdn.example.com/images/hero.png", count: 2 },
+      { url: "https://cdn.example.com/images/a b.png", count: 1 },
     ])
   })
 })
