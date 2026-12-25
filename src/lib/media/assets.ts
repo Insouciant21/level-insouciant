@@ -40,6 +40,7 @@ export type MediaListQuery = {
   status?: MediaListStatus
   page?: number
   pageSize?: number
+  allowStaleCache?: boolean
 }
 
 export type MediaArticleReference = {
@@ -203,6 +204,9 @@ export async function listMediaAssets(
       lastSyncedAt = syncResult.lastSyncedAt
     } catch (error) {
       const normalized = normalizeMediaServiceError(error)
+      if (!query.allowStaleCache) {
+        throw normalized
+      }
       syncWarning = normalized.message
     }
   }
@@ -592,8 +596,13 @@ export async function deleteMediaAsset(
     })
 
     // Guard against new article references created concurrently after the initial read.
+    // Because syncArticleMediaReferences locks MediaAsset FOR SHARE before reading status
+    // and inserting ArticleMediaReference, and the UPDATE above acquires an exclusive row
+    // lock on MediaAsset, any article save that read ACTIVE before this UPDATE has already
+    // committed its ArticleMediaReference and is guaranteed visible here.
     const txWithOptionalFind = tx as Prisma.TransactionClient & {
       articleMediaReference?: Prisma.TransactionClient["articleMediaReference"]
+      unresolvedMediaReference?: Prisma.TransactionClient["unresolvedMediaReference"]
     }
     if (txWithOptionalFind.articleMediaReference?.findMany) {
       const currentRefs = await txWithOptionalFind.articleMediaReference.findMany({
@@ -604,6 +613,21 @@ export async function deleteMediaAsset(
         if (!expectedArticleIds.has(ref.articleId)) {
           throw new Error("ARTICLE_VERSION_CONFLICT")
         }
+      }
+    }
+    if (txWithOptionalFind.unresolvedMediaReference?.findMany) {
+      const canonical = canonicalizeAssetUrl(asset.publicUrl)
+      const candidates = canonical.endsWith("://")
+        ? [canonical]
+        : [canonical, `${canonical}/`]
+      const unresolved =
+        await txWithOptionalFind.unresolvedMediaReference.findMany({
+          where: { publicUrl: { in: candidates } },
+          select: { id: true },
+          take: 1,
+        })
+      if (unresolved.length > 0) {
+        throw new Error("ARTICLE_VERSION_CONFLICT")
       }
     }
 

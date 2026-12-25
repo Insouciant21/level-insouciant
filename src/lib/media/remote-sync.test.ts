@@ -2,12 +2,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { MediaAssetDto } from "@level-insouciant/media-client"
 
 import {
+  listMediaAssets,
+} from "@/lib/media/assets"
+import {
   getMediaBackendMode,
   getRemoteMediaServiceConfig,
 } from "@/lib/media/config"
 import {
   completeRemoteUploadSession,
   createRemoteUploadSession,
+  reconcilePendingUnresolvedReferences,
   resetRemoteSyncThrottleForTests,
   syncRemoteMediaChanges,
   upsertProjectedMediaAsset,
@@ -24,8 +28,11 @@ vi.mock("@/lib/prisma", () => ({
     },
     mediaAsset: {
       findUnique: vi.fn(),
+      findMany: vi.fn(),
+      count: vi.fn(),
       create: vi.fn(),
       update: vi.fn(),
+      updateMany: vi.fn(),
     },
     articleMediaReference: {
       upsert: vi.fn(),
@@ -182,7 +189,10 @@ describe("remote media backend config & projection sync", () => {
         upsert: vi.fn(),
       },
       articleMediaReference: { upsert: vi.fn() },
-      unresolvedMediaReference: { findMany: vi.fn(), deleteMany: vi.fn() },
+      unresolvedMediaReference: {
+        findMany: vi.fn().mockResolvedValue([]),
+        deleteMany: vi.fn(),
+      },
     }
     vi.mocked(prisma.$transaction).mockImplementation(async (cb) =>
       cb(tx as never)
@@ -346,5 +356,112 @@ describe("remote media backend config & projection sync", () => {
 
     const drifted = diffPgAndRemoteAssets(pgRows, [])
     expect(drifted.missingInRemote).toHaveLength(1)
+  })
+
+  it("enforces monotonic remoteVersion conditional update, monotonic cursor, unresolved sweep, and strict 503 on listMediaAssets", async () => {
+    // 1. Conditional updateMany checks remoteVersion <= dto.version so stale concurrent DTO cannot regress version
+    const txCond = {
+      mediaAsset: {
+        findUnique: vi
+          .fn()
+          .mockResolvedValueOnce({ id: sampleDto.id, remoteVersion: 1 })
+          .mockResolvedValueOnce({
+            id: sampleDto.id,
+            status: "TRASHED",
+            remoteVersion: 3,
+            publicUrl: sampleDto.publicUrl,
+          }),
+        updateMany: vi.fn().mockResolvedValue({ count: 0 }),
+      },
+      articleMediaReference: { upsert: vi.fn() },
+      unresolvedMediaReference: { findMany: vi.fn().mockResolvedValue([]), deleteMany: vi.fn() },
+    }
+    const result = await upsertProjectedMediaAsset(txCond as never, {
+      ...sampleDto,
+      status: "ACTIVE",
+      version: 2,
+    })
+    expect(txCond.mediaAsset.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: sampleDto.id, remoteVersion: { lte: 2 } },
+      })
+    )
+    expect(result?.remoteVersion).toBe(3)
+    expect(result?.status).toBe("TRASHED")
+
+    // 2. Monotonic sync cursor never regresses when another instance already persisted a higher lastSeq
+    process.env.MEDIA_BACKEND = "remote"
+    process.env.MEDIA_SERVICE_URL = "https://media.moeblue.top"
+    process.env.MEDIA_SERVICE_TOKEN = "im_test_token"
+    vi.mocked(prisma.mediaSyncState.findUnique).mockResolvedValue({
+      id: "default",
+      lastSeq: 5,
+      lastSyncedAt: null,
+      updatedAt: new Date(),
+    })
+    const txCursor = {
+      mediaAsset: {
+        findUnique: vi.fn(),
+        findMany: vi.fn().mockResolvedValue([]),
+      },
+      mediaSyncState: {
+        findUnique: vi.fn().mockResolvedValue({ id: "default", lastSeq: 12 }),
+        upsert: vi.fn(),
+      },
+      articleMediaReference: { upsert: vi.fn() },
+      unresolvedMediaReference: { findMany: vi.fn().mockResolvedValue([]), deleteMany: vi.fn() },
+    }
+    vi.mocked(prisma.$transaction).mockImplementation(async (cb) =>
+      cb(txCursor as never)
+    )
+    globalThis.fetch = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({ events: [], nextSeq: 7, hasMore: false }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    )
+    const syncRes = await syncRemoteMediaChanges({ force: true })
+    expect(syncRes.lastSeq).toBe(12)
+    expect(txCursor.mediaSyncState.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        update: expect.objectContaining({ lastSeq: 12 }),
+      })
+    )
+
+    // 3. Reconcile sweep converts pending UnresolvedMediaReference into ArticleMediaReference
+    const txSweep = {
+      unresolvedMediaReference: {
+        findMany: vi.fn().mockResolvedValue([
+          {
+            id: "u-late",
+            articleId: "art-late",
+            publicUrl: sampleDto.publicUrl,
+            contentReferenceCount: 1,
+            coverReference: false,
+          },
+        ]),
+        deleteMany: vi.fn().mockResolvedValue({ count: 1 }),
+      },
+      mediaAsset: {
+        findMany: vi.fn().mockResolvedValue([
+          { id: sampleDto.id, publicUrl: sampleDto.publicUrl },
+        ]),
+      },
+      articleMediaReference: { upsert: vi.fn() },
+    }
+    const resolved = await reconcilePendingUnresolvedReferences(txSweep as never)
+    expect(resolved).toBe(1)
+    expect(txSweep.articleMediaReference.upsert).toHaveBeenCalledTimes(1)
+
+    // 4. listMediaAssets throws 503 MEDIA_SERVICE_UNAVAILABLE strictly in remote mode when unreachable
+    resetRemoteSyncThrottleForTests()
+    delete process.env.MEDIA_SERVICE_URL
+    await expect(listMediaAssets()).rejects.toThrow("MEDIA_SERVICE_UNAVAILABLE")
+
+    // With explicit allowStaleCache (used only for SSR shell), returns cached list + syncWarning
+    vi.mocked(prisma.mediaAsset.findMany).mockResolvedValueOnce([] as never)
+    vi.mocked(prisma.mediaAsset.count).mockResolvedValueOnce(0)
+    const staleList = await listMediaAssets({ allowStaleCache: true })
+    expect(staleList.syncWarning).toBe("MEDIA_SERVICE_UNAVAILABLE")
   })
 })

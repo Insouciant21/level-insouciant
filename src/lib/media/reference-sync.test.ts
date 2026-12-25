@@ -13,10 +13,12 @@ const tx = {
   articleMediaReference: {
     deleteMany: vi.fn(),
     createMany: vi.fn(),
+    upsert: vi.fn(),
   },
   unresolvedMediaReference: {
     deleteMany: vi.fn(),
     createMany: vi.fn(),
+    upsert: vi.fn(),
   },
   article: {
     update: vi.fn(),
@@ -157,10 +159,19 @@ describe("article media reference sync", () => {
     }
   })
 
-  it("preserves existing body references and marks mediaReferencesIncomplete when MDX fails to parse", async () => {
+  it("preserves existing body references, marks mediaReferencesIncomplete, and still records non-self-closing HTML <img> tags", async () => {
+    tx.mediaAsset.findMany.mockResolvedValue([
+      {
+        id: "asset-html",
+        publicUrl: "https://cdn.example.com/non-self-closing.png",
+        status: "ACTIVE",
+      },
+    ])
+
     await syncArticleMediaReferences(tx as never, {
       id: "article-1",
-      content: "<Broken ![x](https://cdn.example.com/a.png)",
+      content:
+        'Hello <img src="https://cdn.example.com/non-self-closing.png" alt="html"> and <img src="https://cdn.example.com/new-ext.png">',
       cover: null,
     })
 
@@ -169,6 +180,26 @@ describe("article media reference sync", () => {
       where: { id: "article-1" },
       data: { mediaReferencesIncomplete: true },
     })
+    expect(tx.articleMediaReference.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          articleId_mediaAssetId: {
+            articleId: "article-1",
+            mediaAssetId: "asset-html",
+          },
+        },
+      })
+    )
+    expect(tx.unresolvedMediaReference.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          articleId_publicUrl: {
+            articleId: "article-1",
+            publicUrl: "https://cdn.example.com/new-ext.png",
+          },
+        },
+      })
+    )
   })
 
   it("clears existing references without querying assets when article has no images", async () => {

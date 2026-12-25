@@ -1,7 +1,8 @@
-import type { Article, MediaAssetStatus, Prisma } from "@prisma/client"
+import { Prisma, type Article, type MediaAssetStatus } from "@prisma/client"
 
 import {
   canonicalizeReferenceUrl,
+  extractFallbackImageReferences,
   extractImageReferences,
   normalizeReferenceUrl,
 } from "@/lib/media/references"
@@ -31,10 +32,7 @@ export function canonicalizeAssetUrl(url: string): string {
 }
 
 function mayContainImageSyntax(content: string): boolean {
-  return (
-    content.includes("![") ||
-    content.toLowerCase().includes("<img")
-  )
+  return content.includes("![") || content.toLowerCase().includes("<img")
 }
 
 export function collectArticleMediaUrlReferencesDetailed(
@@ -63,9 +61,25 @@ export function collectArticleMediaUrlReferencesDetailed(
         }
       }
     } catch {
-      // Allow draft/in-progress MDX with syntax errors to save without failing,
-      // while flagging parseFailed so existing body references are preserved.
+      // Allow draft/in-progress MDX or raw non-self-closing HTML `<img src="...">`
+      // to save without failing, while flagging parseFailed AND extracting fallback
+      // image URLs so newly added images are still tracked and protected from deletion.
       parseFailed = true
+      for (const reference of extractFallbackImageReferences(content)) {
+        const canonicalUrl = canonicalizeAssetUrl(reference.url)
+        if (!canonicalUrl) {
+          continue
+        }
+        const existing = refsByUrl.get(canonicalUrl)
+        if (existing) {
+          existing.contentReferenceCount += reference.count
+        } else {
+          refsByUrl.set(canonicalUrl, {
+            contentReferenceCount: reference.count,
+            coverReference: false,
+          })
+        }
+      }
     }
   }
 
@@ -104,6 +118,72 @@ function buildCandidatePublicUrls(urls: Iterable<string>): string[] {
   ]
 }
 
+type LockedMediaAssetRow = {
+  id: string
+  publicUrl: string
+  status?: MediaAssetStatus
+}
+
+async function lockAndFindMatchedAssets(
+  tx: Prisma.TransactionClient,
+  candidateUrls: string[]
+): Promise<LockedMediaAssetRow[]> {
+  if (candidateUrls.length === 0) return []
+
+  const txWithRaw = tx as Prisma.TransactionClient & {
+    $queryRaw?: Prisma.TransactionClient["$queryRaw"]
+  }
+
+  // Acquire PostgreSQL FOR SHARE row locks in deterministic ID order so article saves
+  // serialize cleanly against concurrent deleteMediaAsset (which takes FOR UPDATE /
+  // FOR NO KEY UPDATE when transitioning MediaAsset.status -> DELETING), while
+  // allowing multiple concurrent article saves referencing the same asset to proceed.
+  if (typeof txWithRaw.$queryRaw === "function") {
+    return txWithRaw.$queryRaw<LockedMediaAssetRow[]>(
+      Prisma.sql`
+        SELECT "id", "publicUrl", "status"
+        FROM "MediaAsset"
+        WHERE "publicUrl" IN (${Prisma.join(candidateUrls)})
+        ORDER BY "id" ASC
+        FOR SHARE
+      `
+    )
+  }
+
+  return tx.mediaAsset.findMany({
+    where: {
+      publicUrl: { in: candidateUrls },
+    },
+    select: {
+      id: true,
+      publicUrl: true,
+      status: true,
+    },
+  })
+}
+
+async function lockUnresolvedUrls(
+  tx: Prisma.TransactionClient,
+  canonicalUrls: string[]
+): Promise<boolean> {
+  if (canonicalUrls.length === 0) return false
+  const txWithRaw = tx as Prisma.TransactionClient & {
+    $executeRaw?: Prisma.TransactionClient["$executeRaw"]
+  }
+  if (typeof txWithRaw.$executeRaw !== "function") return false
+
+  // Acquire transaction-scoped advisory locks in deterministic sorted order so
+  // concurrent UnresolvedMediaReference insert and upsertProjectedMediaAsset
+  // cannot miss each other.
+  const sorted = [...new Set(canonicalUrls)].sort()
+  for (const url of sorted) {
+    await txWithRaw.$executeRaw(
+      Prisma.sql`SELECT pg_advisory_xact_lock(hashtext('media-url:' || ${url}))`
+    )
+  }
+  return true
+}
+
 export async function syncArticleMediaReferences(
   tx: Prisma.TransactionClient,
   article: Pick<Article, "id" | "content" | "cover"> & {
@@ -120,8 +200,7 @@ export async function syncArticleMediaReferences(
     article?: Prisma.TransactionClient["article"]
   }
 
-  // If MDX parsing failed, preserve existing body references so deletion cannot
-  // mistakenly treat images in a broken draft as unreferenced.
+  // Update mediaReferencesIncomplete flag only if caller hasn't already persisted it.
   if (parseFailed) {
     if (
       article.mediaReferencesIncomplete !== true &&
@@ -132,30 +211,7 @@ export async function syncArticleMediaReferences(
         data: { mediaReferencesIncomplete: true },
       })
     }
-
-    if (refsByUrl.size > 0) {
-      const coverCandidates = buildCandidatePublicUrls(refsByUrl.keys())
-      const coverMatched = await tx.mediaAsset.findMany({
-        where: {
-          publicUrl: { in: coverCandidates },
-        },
-        select: {
-          id: true,
-          publicUrl: true,
-          status: true,
-        },
-      })
-
-      for (const asset of coverMatched) {
-        if (asset.status && BLOCKED_REFERENCE_STATUSES.has(asset.status)) {
-          throw new Error("MEDIA_ASSET_DELETING")
-        }
-      }
-    }
-    return
-  }
-
-  if (
+  } else if (
     article.mediaReferencesIncomplete === true &&
     txWithOptionalModels.article?.update
   ) {
@@ -165,14 +221,19 @@ export async function syncArticleMediaReferences(
     })
   }
 
-  await tx.articleMediaReference.deleteMany({
-    where: { articleId: article.id },
-  })
-
-  if (txWithOptionalModels.unresolvedMediaReference?.deleteMany) {
-    await txWithOptionalModels.unresolvedMediaReference.deleteMany({
+  // When MDX parsing succeeded, replace all existing references cleanly.
+  // When parsing failed, PRESERVE existing body references while still upserting
+  // any newly discovered fallback/cover URLs so no referenced image can be orphaned.
+  if (!parseFailed) {
+    await tx.articleMediaReference.deleteMany({
       where: { articleId: article.id },
     })
+
+    if (txWithOptionalModels.unresolvedMediaReference?.deleteMany) {
+      await txWithOptionalModels.unresolvedMediaReference.deleteMany({
+        where: { articleId: article.id },
+      })
+    }
   }
 
   if (refsByUrl.size === 0) {
@@ -180,17 +241,7 @@ export async function syncArticleMediaReferences(
   }
 
   const candidateUrls = buildCandidatePublicUrls(refsByUrl.keys())
-
-  const matchedAssets = await tx.mediaAsset.findMany({
-    where: {
-      publicUrl: { in: candidateUrls },
-    },
-    select: {
-      id: true,
-      publicUrl: true,
-      status: true,
-    },
-  })
+  let matchedAssets = await lockAndFindMatchedAssets(tx, candidateUrls)
 
   for (const asset of matchedAssets) {
     if (asset.status && BLOCKED_REFERENCE_STATUSES.has(asset.status)) {
@@ -203,6 +254,29 @@ export async function syncArticleMediaReferences(
     matchedByCanonical.set(canonicalizeAssetUrl(asset.publicUrl), {
       id: asset.id,
     })
+  }
+
+  // Check if any URLs are unmatched; if so, take advisory URL locks and re-check
+  // MediaAsset once to close the concurrent projection window before writing
+  // UnresolvedMediaReference rows.
+  const initiallyUnmatched = [...refsByUrl.keys()].filter(
+    (url) => !matchedByCanonical.has(url)
+  )
+  if (initiallyUnmatched.length > 0) {
+    const locked = await lockUnresolvedUrls(tx, initiallyUnmatched)
+    if (locked) {
+      const recheckCandidates = buildCandidatePublicUrls(initiallyUnmatched)
+      const lateMatched = await lockAndFindMatchedAssets(tx, recheckCandidates)
+      for (const asset of lateMatched) {
+        if (asset.status && BLOCKED_REFERENCE_STATUSES.has(asset.status)) {
+          throw new Error("MEDIA_ASSET_DELETING")
+        }
+        matchedByCanonical.set(canonicalizeAssetUrl(asset.publicUrl), {
+          id: asset.id,
+        })
+      }
+      matchedAssets = [...matchedAssets, ...lateMatched]
+    }
   }
 
   const resolvedRows: Array<{
@@ -235,6 +309,54 @@ export async function syncArticleMediaReferences(
         coverReference: counts.coverReference,
       })
     }
+  }
+
+  if (parseFailed) {
+    // Additive upsert when MDX parse failed so previously tracked body references stay intact
+    // while newly added non-self-closing `<img>` or cover URLs are also recorded.
+    const txRef = tx.articleMediaReference as typeof tx.articleMediaReference & {
+      upsert?: typeof tx.articleMediaReference.upsert
+    }
+    for (const row of resolvedRows) {
+      if (typeof txRef.upsert === "function") {
+        await txRef.upsert({
+          where: {
+            articleId_mediaAssetId: {
+              articleId: row.articleId,
+              mediaAssetId: row.mediaAssetId,
+            },
+          },
+          create: row,
+          update: {
+            contentReferenceCount: row.contentReferenceCount,
+            ...(row.coverReference ? { coverReference: true } : {}),
+          },
+        })
+      }
+    }
+    const txUnres = txWithOptionalModels.unresolvedMediaReference as
+      | (Prisma.TransactionClient["unresolvedMediaReference"] & {
+          upsert?: Prisma.TransactionClient["unresolvedMediaReference"]["upsert"]
+        })
+      | undefined
+    for (const row of unresolvedRows) {
+      if (typeof txUnres?.upsert === "function") {
+        await txUnres.upsert({
+          where: {
+            articleId_publicUrl: {
+              articleId: row.articleId,
+              publicUrl: row.publicUrl,
+            },
+          },
+          create: row,
+          update: {
+            contentReferenceCount: row.contentReferenceCount,
+            ...(row.coverReference ? { coverReference: true } : {}),
+          },
+        })
+      }
+    }
+    return
   }
 
   if (resolvedRows.length > 0) {

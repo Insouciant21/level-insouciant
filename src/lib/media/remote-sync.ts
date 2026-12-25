@@ -1,7 +1,7 @@
-import type {
-  MediaAsset as MediaAssetRecord,
-  MediaAssetStatus,
+import {
   Prisma,
+  type MediaAsset as MediaAssetRecord,
+  type MediaAssetStatus,
 } from "@prisma/client"
 import {
   MediaServiceError,
@@ -73,6 +73,152 @@ function buildCanonicalUrlCandidates(publicUrl: string): string[] {
   return canonical.endsWith("://") ? [canonical] : [canonical, `${canonical}/`]
 }
 
+async function lockCanonicalUrlForProjection(
+  tx: Prisma.TransactionClient,
+  publicUrl: string
+): Promise<void> {
+  const canonical = canonicalizeAssetUrl(publicUrl)
+  if (!canonical) return
+  const txWithRaw = tx as Prisma.TransactionClient & {
+    $executeRaw?: Prisma.TransactionClient["$executeRaw"]
+  }
+  if (typeof txWithRaw.$executeRaw !== "function") return
+  await txWithRaw.$executeRaw(
+    Prisma.sql`SELECT pg_advisory_xact_lock(hashtext('media-url:' || ${canonical}))`
+  )
+}
+
+async function resolveUnresolvedReferencesForAsset(
+  tx: Prisma.TransactionClient,
+  assetId: string,
+  publicUrl: string
+): Promise<void> {
+  const txWithUnresolved = tx as Prisma.TransactionClient & {
+    unresolvedMediaReference?: Prisma.TransactionClient["unresolvedMediaReference"]
+  }
+  if (!txWithUnresolved.unresolvedMediaReference?.findMany) {
+    return
+  }
+
+  const candidates = buildCanonicalUrlCandidates(publicUrl)
+  if (candidates.length === 0) return
+
+  const unresolved = await txWithUnresolved.unresolvedMediaReference.findMany({
+    where: {
+      publicUrl: { in: candidates },
+    },
+  })
+
+  for (const ref of unresolved) {
+    const claimed = await txWithUnresolved.unresolvedMediaReference.deleteMany({
+      where: { id: ref.id },
+    })
+    if (claimed && typeof claimed.count === "number" && claimed.count === 0) {
+      continue
+    }
+    await tx.articleMediaReference.upsert({
+      where: {
+        articleId_mediaAssetId: {
+          articleId: ref.articleId,
+          mediaAssetId: assetId,
+        },
+      },
+      create: {
+        articleId: ref.articleId,
+        mediaAssetId: assetId,
+        contentReferenceCount: ref.contentReferenceCount,
+        coverReference: ref.coverReference,
+      },
+      update: {
+        contentReferenceCount: {
+          increment: ref.contentReferenceCount,
+        },
+        ...(ref.coverReference ? { coverReference: true } : {}),
+      },
+    })
+  }
+}
+
+/**
+ * Belt-and-suspenders sweep reconciling any UnresolvedMediaReference rows whose
+ * canonical URL now matches an existing ACTIVE/TRASHED MediaAsset projection.
+ */
+export async function reconcilePendingUnresolvedReferences(
+  tx: Prisma.TransactionClient
+): Promise<number> {
+  const txWithUnresolved = tx as Prisma.TransactionClient & {
+    unresolvedMediaReference?: Prisma.TransactionClient["unresolvedMediaReference"]
+  }
+  if (!txWithUnresolved.unresolvedMediaReference?.findMany) {
+    return 0
+  }
+
+  const pending = await txWithUnresolved.unresolvedMediaReference.findMany({
+    take: 100,
+  })
+  if (!Array.isArray(pending) || pending.length === 0) return 0
+
+  const candidateUrls = [
+    ...new Set(
+      pending.flatMap((row) => buildCanonicalUrlCandidates(row.publicUrl))
+    ),
+  ]
+  if (candidateUrls.length === 0) return 0
+
+  const matchedAssets = await tx.mediaAsset.findMany({
+    where: {
+      publicUrl: { in: candidateUrls },
+      status: { in: ["ACTIVE", "TRASHED"] },
+    },
+    select: {
+      id: true,
+      publicUrl: true,
+    },
+  })
+  if (matchedAssets.length === 0) return 0
+
+  const assetByCanonical = new Map(
+    matchedAssets.map((asset) => [canonicalizeAssetUrl(asset.publicUrl), asset])
+  )
+
+  let resolvedCount = 0
+  for (const ref of pending) {
+    const asset = assetByCanonical.get(canonicalizeAssetUrl(ref.publicUrl))
+    if (!asset) continue
+
+    const claimed = await txWithUnresolved.unresolvedMediaReference.deleteMany({
+      where: { id: ref.id },
+    })
+    if (claimed && typeof claimed.count === "number" && claimed.count === 0) {
+      continue
+    }
+
+    await tx.articleMediaReference.upsert({
+      where: {
+        articleId_mediaAssetId: {
+          articleId: ref.articleId,
+          mediaAssetId: asset.id,
+        },
+      },
+      create: {
+        articleId: ref.articleId,
+        mediaAssetId: asset.id,
+        contentReferenceCount: ref.contentReferenceCount,
+        coverReference: ref.coverReference,
+      },
+      update: {
+        contentReferenceCount: {
+          increment: ref.contentReferenceCount,
+        },
+        ...(ref.coverReference ? { coverReference: true } : {}),
+      },
+    })
+    resolvedCount += 1
+  }
+
+  return resolvedCount
+}
+
 export async function upsertProjectedMediaAsset(
   tx: Prisma.TransactionClient,
   dto: MediaAssetDto,
@@ -83,42 +229,131 @@ export async function upsertProjectedMediaAsset(
     return null
   }
 
+  // Serialize against concurrent article saves inserting UnresolvedMediaReference for the same URL.
+  if (mappedStatus === "ACTIVE" || mappedStatus === "TRASHED") {
+    await lockCanonicalUrlForProjection(tx, dto.publicUrl)
+  }
+
   const now = new Date()
-  const createdAt = new Date(dto.createdAt)
-  const updatedAt = new Date(dto.updatedAt)
+  const createdAtDate = new Date(dto.createdAt)
+  const updatedAtDate = new Date(dto.updatedAt)
+  const safeCreatedAt = Number.isNaN(createdAtDate.getTime())
+    ? now
+    : createdAtDate
+  const safeUpdatedAt = Number.isNaN(updatedAtDate.getTime())
+    ? now
+    : updatedAtDate
   const trashedAt = dto.trashedAt ? new Date(dto.trashedAt) : null
   const deletedAt = dto.deletedAt ? new Date(dto.deletedAt) : null
 
-  const existing = await tx.mediaAsset.findUnique({
-    where: { id: dto.id },
-  })
-
-  if (existing && existing.remoteVersion > dto.version) {
-    return existing
+  const txWithRaw = tx as Prisma.TransactionClient & {
+    $executeRaw?: Prisma.TransactionClient["$executeRaw"]
   }
 
-  const record = existing
-    ? await tx.mediaAsset.update({
-        where: { id: dto.id },
-        data: {
-          displayName: dto.displayName,
-          provider: "R2",
-          objectKey: dto.objectKey,
-          publicUrl: dto.publicUrl,
-          originalFilename: dto.originalFilename,
-          mimeType: dto.mimeType,
-          sizeBytes: dto.sizeBytes,
-          status: mappedStatus,
-          remoteVersion: dto.version,
-          syncedAt: now,
-          trashedAt,
-          deletedAt,
-          ...(options?.uploadedByUserId && !existing.uploadedByUserId
-            ? { uploadedByUserId: options.uploadedByUserId }
-            : {}),
-        },
-      })
-    : await tx.mediaAsset.create({
+  let record: MediaAssetRecord | null = null
+
+  if (typeof txWithRaw.$executeRaw === "function") {
+    // Atomic monotonic upsert: prevents both concurrent-create P2002 and
+    // older DTOs overwriting a newer remoteVersion already committed in DB.
+    await txWithRaw.$executeRaw(
+      Prisma.sql`
+        INSERT INTO "MediaAsset" (
+          "id", "displayName", "provider", "objectKey", "publicUrl",
+          "originalFilename", "mimeType", "sizeBytes", "status",
+          "remoteVersion", "syncedAt", "trashedAt", "deletedAt",
+          "uploadedByUserId", "createdAt", "updatedAt"
+        ) VALUES (
+          ${dto.id},
+          ${dto.displayName},
+          CAST('R2' AS "MediaProvider"),
+          ${dto.objectKey},
+          ${dto.publicUrl},
+          ${dto.originalFilename},
+          ${dto.mimeType},
+          ${dto.sizeBytes},
+          CAST(${mappedStatus} AS "MediaAssetStatus"),
+          ${dto.version},
+          ${now},
+          ${trashedAt},
+          ${deletedAt},
+          ${options?.uploadedByUserId ?? null},
+          ${safeCreatedAt},
+          ${safeUpdatedAt}
+        )
+        ON CONFLICT ("id") DO UPDATE SET
+          "displayName" = EXCLUDED."displayName",
+          "provider" = EXCLUDED."provider",
+          "objectKey" = EXCLUDED."objectKey",
+          "publicUrl" = EXCLUDED."publicUrl",
+          "originalFilename" = EXCLUDED."originalFilename",
+          "mimeType" = EXCLUDED."mimeType",
+          "sizeBytes" = EXCLUDED."sizeBytes",
+          "status" = EXCLUDED."status",
+          "remoteVersion" = EXCLUDED."remoteVersion",
+          "syncedAt" = EXCLUDED."syncedAt",
+          "trashedAt" = EXCLUDED."trashedAt",
+          "deletedAt" = EXCLUDED."deletedAt",
+          "uploadedByUserId" = COALESCE("MediaAsset"."uploadedByUserId", EXCLUDED."uploadedByUserId"),
+          "updatedAt" = EXCLUDED."updatedAt"
+        WHERE "MediaAsset"."remoteVersion" <= EXCLUDED."remoteVersion"
+      `
+    )
+
+    record = await tx.mediaAsset.findUnique({
+      where: { id: dto.id },
+    })
+  } else {
+    // Unit-test path with mocked Prisma transaction client: still enforce
+    // conditional version guard via updateMany(where: { remoteVersion: { lte } }).
+    const existing = await tx.mediaAsset.findUnique({
+      where: { id: dto.id },
+    })
+
+    if (existing && existing.remoteVersion > dto.version) {
+      return existing
+    }
+
+    if (existing) {
+      const txMedia = tx.mediaAsset as typeof tx.mediaAsset & {
+        updateMany?: typeof tx.mediaAsset.updateMany
+      }
+      const updateData = {
+        displayName: dto.displayName,
+        provider: "R2" as const,
+        objectKey: dto.objectKey,
+        publicUrl: dto.publicUrl,
+        originalFilename: dto.originalFilename,
+        mimeType: dto.mimeType,
+        sizeBytes: dto.sizeBytes,
+        status: mappedStatus,
+        remoteVersion: dto.version,
+        syncedAt: now,
+        trashedAt,
+        deletedAt,
+        ...(options?.uploadedByUserId && !existing.uploadedByUserId
+          ? { uploadedByUserId: options.uploadedByUserId }
+          : {}),
+      }
+
+      if (typeof txMedia.updateMany === "function") {
+        await txMedia.updateMany({
+          where: {
+            id: dto.id,
+            remoteVersion: { lte: dto.version },
+          },
+          data: updateData,
+        })
+        record = await tx.mediaAsset.findUnique({
+          where: { id: dto.id },
+        })
+      } else {
+        record = await tx.mediaAsset.update({
+          where: { id: dto.id },
+          data: updateData,
+        })
+      }
+    } else {
+      record = await tx.mediaAsset.create({
         data: {
           id: dto.id,
           displayName: dto.displayName,
@@ -134,60 +369,67 @@ export async function upsertProjectedMediaAsset(
           trashedAt,
           deletedAt,
           uploadedByUserId: options?.uploadedByUserId ?? null,
-          createdAt: Number.isNaN(createdAt.getTime()) ? now : createdAt,
-          updatedAt: Number.isNaN(updatedAt.getTime()) ? now : updatedAt,
+          createdAt: safeCreatedAt,
+          updatedAt: safeUpdatedAt,
         },
       })
-
-  // Resolve any UnresolvedMediaReference rows that pointed to this URL before projection arrived.
-  const txWithUnresolved = tx as Prisma.TransactionClient & {
-    unresolvedMediaReference?: Prisma.TransactionClient["unresolvedMediaReference"]
-  }
-  if (
-    (mappedStatus === "ACTIVE" || mappedStatus === "TRASHED") &&
-    txWithUnresolved.unresolvedMediaReference?.findMany
-  ) {
-    const candidates = buildCanonicalUrlCandidates(dto.publicUrl)
-    if (candidates.length > 0) {
-      const unresolved = await txWithUnresolved.unresolvedMediaReference.findMany({
-        where: {
-          publicUrl: { in: candidates },
-        },
-      })
-
-      for (const ref of unresolved) {
-        const claimed =
-          await txWithUnresolved.unresolvedMediaReference.deleteMany({
-            where: { id: ref.id },
-          })
-        if (claimed && typeof claimed.count === "number" && claimed.count === 0) {
-          continue
-        }
-        await tx.articleMediaReference.upsert({
-          where: {
-            articleId_mediaAssetId: {
-              articleId: ref.articleId,
-              mediaAssetId: record.id,
-            },
-          },
-          create: {
-            articleId: ref.articleId,
-            mediaAssetId: record.id,
-            contentReferenceCount: ref.contentReferenceCount,
-            coverReference: ref.coverReference,
-          },
-          update: {
-            contentReferenceCount: {
-              increment: ref.contentReferenceCount,
-            },
-            ...(ref.coverReference ? { coverReference: true } : {}),
-          },
-        })
-      }
     }
   }
 
+  if (
+    record &&
+    (record.status === "ACTIVE" || record.status === "TRASHED")
+  ) {
+    await resolveUnresolvedReferencesForAsset(tx, record.id, record.publicUrl)
+  }
+
   return record
+}
+
+async function advanceSyncCursorMonotonically(
+  tx: Prisma.TransactionClient,
+  nextSeq: number,
+  now: Date
+): Promise<number> {
+  const txWithRaw = tx as Prisma.TransactionClient & {
+    $queryRaw?: Prisma.TransactionClient["$queryRaw"]
+  }
+
+  if (typeof txWithRaw.$queryRaw === "function") {
+    const rows = await txWithRaw.$queryRaw<Array<{ lastSeq: number }>>(
+      Prisma.sql`
+        INSERT INTO "MediaSyncState" ("id", "lastSeq", "lastSyncedAt", "updatedAt")
+        VALUES (${SYNC_STATE_ID}, ${nextSeq}, ${now}, ${now})
+        ON CONFLICT ("id") DO UPDATE SET
+          "lastSeq" = GREATEST("MediaSyncState"."lastSeq", EXCLUDED."lastSeq"),
+          "lastSyncedAt" = GREATEST(
+            COALESCE("MediaSyncState"."lastSyncedAt", EXCLUDED."lastSyncedAt"),
+            EXCLUDED."lastSyncedAt"
+          ),
+          "updatedAt" = EXCLUDED."updatedAt"
+        RETURNING "lastSeq"
+      `
+    )
+    return rows[0]?.lastSeq ?? nextSeq
+  }
+
+  const current = await tx.mediaSyncState.findUnique?.({
+    where: { id: SYNC_STATE_ID },
+  })
+  const monotonicSeq = Math.max(current?.lastSeq ?? 0, nextSeq)
+  await tx.mediaSyncState.upsert({
+    where: { id: SYNC_STATE_ID },
+    create: {
+      id: SYNC_STATE_ID,
+      lastSeq: monotonicSeq,
+      lastSyncedAt: now,
+    },
+    update: {
+      lastSeq: monotonicSeq,
+      lastSyncedAt: now,
+    },
+  })
+  return monotonicSeq
 }
 
 async function runIncrementalSync(maxPages: number): Promise<SyncRemoteMediaResult> {
@@ -205,17 +447,20 @@ async function runIncrementalSync(maxPages: number): Promise<SyncRemoteMediaResu
     const batch = await client.listChanges(cursor, 100)
     const now = new Date()
 
-    await prisma.$transaction(async (tx) => {
+    const persistedSeq = await prisma.$transaction(async (tx) => {
       for (const event of batch.events) {
         if (event.payload) {
           await upsertProjectedMediaAsset(tx, event.payload)
         } else if (event.eventType === "PURGED") {
-          const existing = await tx.mediaAsset.findUnique({
-            where: { id: event.assetId },
-          })
-          if (existing && existing.remoteVersion <= event.assetVersion) {
-            await tx.mediaAsset.update({
-              where: { id: event.assetId },
+          const txMedia = tx.mediaAsset as typeof tx.mediaAsset & {
+            updateMany?: typeof tx.mediaAsset.updateMany
+          }
+          if (typeof txMedia.updateMany === "function") {
+            await txMedia.updateMany({
+              where: {
+                id: event.assetId,
+                remoteVersion: { lte: event.assetVersion },
+              },
               data: {
                 status: "DELETED",
                 remoteVersion: event.assetVersion,
@@ -223,26 +468,35 @@ async function runIncrementalSync(maxPages: number): Promise<SyncRemoteMediaResu
                 syncedAt: now,
               },
             })
+          } else {
+            const existing = await tx.mediaAsset.findUnique({
+              where: { id: event.assetId },
+            })
+            if (existing && existing.remoteVersion <= event.assetVersion) {
+              await tx.mediaAsset.update({
+                where: { id: event.assetId },
+                data: {
+                  status: "DELETED",
+                  remoteVersion: event.assetVersion,
+                  deletedAt: new Date(event.createdAt),
+                  syncedAt: now,
+                },
+              })
+            }
           }
         }
       }
 
-      const nextSeq = Math.max(cursor, batch.nextSeq)
-      await tx.mediaSyncState.upsert({
-        where: { id: SYNC_STATE_ID },
-        create: {
-          id: SYNC_STATE_ID,
-          lastSeq: nextSeq,
-          lastSyncedAt: now,
-        },
-        update: {
-          lastSeq: nextSeq,
-          lastSyncedAt: now,
-        },
-      })
+      // Compensate any UnresolvedMediaReference rows whose asset is now projected.
+      if (!batch.hasMore || batch.events.length === 0 || page === maxPages - 1) {
+        await reconcilePendingUnresolvedReferences(tx)
+      }
+
+      const candidateSeq = Math.max(cursor, batch.nextSeq)
+      return advanceSyncCursorMonotonically(tx, candidateSeq, now)
     })
 
-    cursor = Math.max(cursor, batch.nextSeq)
+    cursor = Math.max(cursor, persistedSeq)
     syncedEvents += batch.events.length
     hasMore = batch.hasMore
     lastSyncedAt = now

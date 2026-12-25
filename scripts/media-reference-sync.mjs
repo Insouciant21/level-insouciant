@@ -13,6 +13,11 @@ const mdxImageParser = unified()
 
 const HTML_IMG_SRC_RE =
   /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi
+const FENCED_CODE_BLOCK_RE =
+  /(^|\r?\n)(`{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?(?:\r?\n\2[ \t]*(?=\r?\n|$)|$)/g
+const INLINE_CODE_SPAN_RE = /`+[^`]*`+/g
+const FALLBACK_MD_IMAGE_RE =
+  /!\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^"']*["'])?\s*\)/g
 
 export function normalizeAssetUrl(url) {
   const trimmed = String(url ?? "").trim()
@@ -115,6 +120,31 @@ export function collectArticleMediaUrlReferences(content, cover) {
       })
     } catch {
       parseFailed = true
+      const withoutCode = content
+        .replace(FENCED_CODE_BLOCK_RE, "\n")
+        .replace(INLINE_CODE_SPAN_RE, "")
+      const addFallbackRef = (rawUrl) => {
+        const canonicalUrl = canonicalizeAssetUrl(rawUrl)
+        if (!canonicalUrl) return
+        const existing = refsByUrl.get(canonicalUrl)
+        if (existing) {
+          existing.contentReferenceCount += 1
+        } else {
+          refsByUrl.set(canonicalUrl, {
+            contentReferenceCount: 1,
+            coverReference: false,
+          })
+        }
+      }
+      HTML_IMG_SRC_RE.lastIndex = 0
+      let match
+      while ((match = HTML_IMG_SRC_RE.exec(withoutCode)) !== null) {
+        addFallbackRef(match[1] ?? match[2] ?? match[3] ?? "")
+      }
+      FALLBACK_MD_IMAGE_RE.lastIndex = 0
+      while ((match = FALLBACK_MD_IMAGE_RE.exec(withoutCode)) !== null) {
+        addFallbackRef(match[1] ?? "")
+      }
     }
   }
 
@@ -142,16 +172,6 @@ export async function syncArticleMediaReferences(client, article, assetIdByNorma
     article.content,
     article.cover
   )
-
-  if (refsByUrl.parseFailed) {
-    if (client.article?.update) {
-      await client.article.update({
-        where: { id: article.id },
-        data: { mediaReferencesIncomplete: true },
-      })
-    }
-    return
-  }
 
   let lookupMap = assetIdByNormalizedUrl
 
@@ -198,6 +218,48 @@ export async function syncArticleMediaReferences(client, article, assetIdByNorma
   }
 
   await client.$transaction(async (tx) => {
+    if (refsByUrl.parseFailed) {
+      if (tx.article?.update) {
+        await tx.article.update({
+          where: { id: article.id },
+          data: { mediaReferencesIncomplete: true },
+        })
+      }
+      for (const row of rows) {
+        await tx.articleMediaReference.upsert({
+          where: {
+            articleId_mediaAssetId: {
+              articleId: row.articleId,
+              mediaAssetId: row.mediaAssetId,
+            },
+          },
+          create: row,
+          update: {
+            contentReferenceCount: row.contentReferenceCount,
+            ...(row.coverReference ? { coverReference: true } : {}),
+          },
+        })
+      }
+      if (tx.unresolvedMediaReference?.upsert) {
+        for (const row of unresolvedRows) {
+          await tx.unresolvedMediaReference.upsert({
+            where: {
+              articleId_publicUrl: {
+                articleId: row.articleId,
+                publicUrl: row.publicUrl,
+              },
+            },
+            create: row,
+            update: {
+              contentReferenceCount: row.contentReferenceCount,
+              ...(row.coverReference ? { coverReference: true } : {}),
+            },
+          })
+        }
+      }
+      return
+    }
+
     await tx.articleMediaReference.deleteMany({
       where: { articleId: article.id },
     })

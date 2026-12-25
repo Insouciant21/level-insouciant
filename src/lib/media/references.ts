@@ -31,6 +31,45 @@ type MdxNode = {
 
 const HTML_IMG_SRC_RE =
   /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi
+const FENCED_CODE_BLOCK_RE = /(^|\r?\n)(`{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?(?:\r?\n\2[ \t]*(?=\r?\n|$)|$)/g
+const INLINE_CODE_SPAN_RE = /`+[^`]*`+/g
+const FALLBACK_MD_IMAGE_RE = /!\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^"']*["'])?\s*\)/g
+
+/**
+ * Fallback scanner used ONLY when full MDX parsing fails (e.g., non-self-closing
+ * HTML `<img src="...">` tags or unfinished draft syntax). Strips fenced and inline
+ * code blocks before extracting HTML `<img>` and Markdown image URLs.
+ */
+export function extractFallbackImageReferences(source: string): MediaReference[] {
+  const withoutCode = source
+    .replace(FENCED_CODE_BLOCK_RE, "\n")
+    .replace(INLINE_CODE_SPAN_RE, "")
+
+  const references = new Map<string, MediaReference>()
+  const recordUrl = (rawUrl: string) => {
+    const trimmed = rawUrl.trim()
+    if (!trimmed) return
+    const existing = references.get(trimmed)
+    if (existing) {
+      existing.count += 1
+    } else {
+      references.set(trimmed, { url: trimmed, count: 1 })
+    }
+  }
+
+  HTML_IMG_SRC_RE.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = HTML_IMG_SRC_RE.exec(withoutCode)) !== null) {
+    recordUrl(match[1] ?? match[2] ?? match[3] ?? "")
+  }
+
+  FALLBACK_MD_IMAGE_RE.lastIndex = 0
+  while ((match = FALLBACK_MD_IMAGE_RE.exec(withoutCode)) !== null) {
+    recordUrl(match[1] ?? "")
+  }
+
+  return [...references.values()]
+}
 
 export function normalizeReferenceUrl(url: string): string {
   const trimmed = url.trim()
