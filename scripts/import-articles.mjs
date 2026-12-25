@@ -6,7 +6,10 @@ import { PrismaPg } from "@prisma/adapter-pg"
 import { PrismaClient } from "@prisma/client"
 import { Pool } from "pg"
 
-import { syncArticleMediaReferences } from "./media-reference-sync.mjs"
+import {
+  collectArticleMediaUrlReferences,
+  syncArticleMediaReferencesInTx,
+} from "./media-reference-sync.mjs"
 
 const cwd = process.cwd()
 const sourceDirectories = [
@@ -92,43 +95,56 @@ async function main() {
         content: parsed.content,
       })
 
-      const saved = await prisma.article.upsert({
-        where: {
-          slug: frontmatter.slug,
-        },
-        create: {
-          slug: frontmatter.slug,
-          title: frontmatter.title,
-          desc: frontmatter.desc,
-          content: parsed.content,
-          category: frontmatter.category,
-          tags: frontmatter.tags,
-          cover: frontmatter.cover,
-          searchDocument,
-          draft: frontmatter.draft,
-          publishedAt: new Date(frontmatter.date),
-          legacySourcePath: path.relative(cwd, filePath),
-        },
-        update: {
-          title: frontmatter.title,
-          desc: frontmatter.desc,
-          content: parsed.content,
-          category: frontmatter.category,
-          tags: frontmatter.tags,
-          cover: frontmatter.cover,
-          searchDocument,
-          draft: frontmatter.draft,
-          publishedAt: new Date(frontmatter.date),
-          legacySourcePath: path.relative(cwd, filePath),
-        },
-        select: {
-          id: true,
-          content: true,
-          cover: true,
-        },
-      })
+      const precomputed = collectArticleMediaUrlReferences(
+        parsed.content,
+        frontmatter.cover
+      )
 
-      await syncArticleMediaReferences(prisma, saved)
+      await prisma.$transaction(async (tx) => {
+        const saved = await tx.article.upsert({
+          where: {
+            slug: frontmatter.slug,
+          },
+          create: {
+            slug: frontmatter.slug,
+            title: frontmatter.title,
+            desc: frontmatter.desc,
+            content: parsed.content,
+            category: frontmatter.category,
+            tags: frontmatter.tags,
+            cover: frontmatter.cover,
+            searchDocument,
+            draft: frontmatter.draft,
+            publishedAt: new Date(frontmatter.date),
+            legacySourcePath: path.relative(cwd, filePath),
+            mediaReferencesIncomplete: Boolean(precomputed.parseFailed),
+          },
+          update: {
+            title: frontmatter.title,
+            desc: frontmatter.desc,
+            content: parsed.content,
+            category: frontmatter.category,
+            tags: frontmatter.tags,
+            cover: frontmatter.cover,
+            searchDocument,
+            draft: frontmatter.draft,
+            publishedAt: new Date(frontmatter.date),
+            legacySourcePath: path.relative(cwd, filePath),
+            mediaReferencesIncomplete: Boolean(precomputed.parseFailed),
+          },
+          select: {
+            id: true,
+            content: true,
+            cover: true,
+            mediaReferencesIncomplete: true,
+          },
+        })
+
+        await syncArticleMediaReferencesInTx(tx, saved, {
+          precomputed,
+          enforceBlockedStatus: true,
+        })
+      })
     }
 
     console.log(`Imported ${files.length} article(s) from ${path.relative(cwd, articlesDirectory)}.`)

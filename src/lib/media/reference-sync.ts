@@ -4,6 +4,7 @@ import {
   canonicalizeReferenceUrl,
   extractFallbackImageReferences,
   extractImageReferences,
+  mayContainImageSyntax,
   normalizeReferenceUrl,
 } from "@/lib/media/references"
 
@@ -29,10 +30,6 @@ export function normalizeAssetUrl(url: string): string {
 
 export function canonicalizeAssetUrl(url: string): string {
   return canonicalizeReferenceUrl(url)
-}
-
-function mayContainImageSyntax(content: string): boolean {
-  return content.includes("![") || content.toLowerCase().includes("<img")
 }
 
 export function collectArticleMediaUrlReferencesDetailed(
@@ -62,14 +59,15 @@ export function collectArticleMediaUrlReferencesDetailed(
       }
     } catch {
       // Allow draft/in-progress MDX or raw non-self-closing HTML `<img src="...">`
-      // to save without failing, while flagging parseFailed AND extracting fallback
-      // image URLs so newly added images are still tracked and protected from deletion.
+      // to save without failing, while flagging mediaReferencesIncomplete and
+      // extracting standard Markdown/HTML fallback URLs.
       parseFailed = true
       for (const reference of extractFallbackImageReferences(content)) {
         const canonicalUrl = canonicalizeAssetUrl(reference.url)
         if (!canonicalUrl) {
           continue
         }
+
         const existing = refsByUrl.get(canonicalUrl)
         if (existing) {
           existing.contentReferenceCount += reference.count
@@ -124,26 +122,54 @@ type LockedMediaAssetRow = {
   status?: MediaAssetStatus
 }
 
+function canonicalPublicUrlSql(column: string): Prisma.Sql {
+  return Prisma.raw(`
+    CASE
+      WHEN btrim(${column}) ~* '^https?://[^/?#]+' THEN
+        rtrim(
+          regexp_replace(
+            regexp_replace(
+              lower(substring(btrim(${column}) FROM '(?i)^(https?://[^/?#]+)')),
+              '^(http://[^/]+):0*80$', '\\1'
+            ),
+            '^(https://[^/]+):0*443$', '\\1'
+          ) || COALESCE(
+            substring(
+              split_part(split_part(btrim(${column}), '?', 1), '#', 1)
+              FROM '(?i)^https?://[^/?#]+(/.*)$'
+            ),
+            ''
+          ),
+          '/'
+        )
+      ELSE
+        rtrim(split_part(split_part(btrim(${column}), '?', 1), '#', 1), '/')
+    END
+  `)
+}
+
 async function lockAndFindMatchedAssets(
   tx: Prisma.TransactionClient,
+  canonicalUrls: string[],
   candidateUrls: string[]
 ): Promise<LockedMediaAssetRow[]> {
-  if (candidateUrls.length === 0) return []
+  if (canonicalUrls.length === 0) return []
 
   const txWithRaw = tx as Prisma.TransactionClient & {
     $queryRaw?: Prisma.TransactionClient["$queryRaw"]
   }
 
-  // Acquire PostgreSQL FOR SHARE row locks in deterministic ID order so article saves
-  // serialize cleanly against concurrent deleteMediaAsset (which takes FOR UPDATE /
-  // FOR NO KEY UPDATE when transitioning MediaAsset.status -> DELETING), while
-  // allowing multiple concurrent article saves referencing the same asset to proceed.
+  // Acquire PostgreSQL FOR SHARE row locks in deterministic ID order so article
+  // saves serialize cleanly against MediaAsset -> DELETING transitions.
+  // Normalize MediaAsset."publicUrl" with the same HTTP(S) canonical rule
+  // (lowercase scheme/host, strip default ports, preserve path case) so assets
+  // stored with uppercase hosts or :80/:443 still match and enforce status checks.
   if (typeof txWithRaw.$queryRaw === "function") {
     return txWithRaw.$queryRaw<LockedMediaAssetRow[]>(
       Prisma.sql`
         SELECT "id", "publicUrl", "status"
         FROM "MediaAsset"
-        WHERE "publicUrl" IN (${Prisma.join(candidateUrls)})
+        WHERE ${canonicalPublicUrlSql('"publicUrl"')} IN (${Prisma.join(canonicalUrls)})
         ORDER BY "id" ASC
         FOR SHARE
       `
@@ -162,45 +188,22 @@ async function lockAndFindMatchedAssets(
   })
 }
 
-async function lockUnresolvedUrls(
-  tx: Prisma.TransactionClient,
-  canonicalUrls: string[]
-): Promise<boolean> {
-  if (canonicalUrls.length === 0) return false
-  const txWithRaw = tx as Prisma.TransactionClient & {
-    $executeRaw?: Prisma.TransactionClient["$executeRaw"]
-  }
-  if (typeof txWithRaw.$executeRaw !== "function") return false
-
-  // Acquire transaction-scoped advisory locks in deterministic sorted order so
-  // concurrent UnresolvedMediaReference insert and upsertProjectedMediaAsset
-  // cannot miss each other.
-  const sorted = [...new Set(canonicalUrls)].sort()
-  for (const url of sorted) {
-    await txWithRaw.$executeRaw(
-      Prisma.sql`SELECT pg_advisory_xact_lock(hashtext('media-url:' || ${url}))`
-    )
-  }
-  return true
-}
-
 export async function syncArticleMediaReferences(
   tx: Prisma.TransactionClient,
   article: Pick<Article, "id" | "content" | "cover"> & {
     mediaReferencesIncomplete?: boolean
-  }
+  },
+  precomputed?: CollectedArticleReferences
 ): Promise<void> {
-  const { refsByUrl, parseFailed } = collectArticleMediaUrlReferencesDetailed(
-    article.content,
-    article.cover
-  )
+  const { refsByUrl, parseFailed } =
+    precomputed ??
+    collectArticleMediaUrlReferencesDetailed(article.content, article.cover)
 
   const txWithOptionalModels = tx as Prisma.TransactionClient & {
     unresolvedMediaReference?: Prisma.TransactionClient["unresolvedMediaReference"]
     article?: Prisma.TransactionClient["article"]
   }
 
-  // Update mediaReferencesIncomplete flag only if caller hasn't already persisted it.
   if (parseFailed) {
     if (
       article.mediaReferencesIncomplete !== true &&
@@ -221,27 +224,13 @@ export async function syncArticleMediaReferences(
     })
   }
 
-  // When MDX parsing succeeded, replace all existing references cleanly.
-  // When parsing failed, PRESERVE existing body references while still upserting
-  // any newly discovered fallback/cover URLs so no referenced image can be orphaned.
-  if (!parseFailed) {
-    await tx.articleMediaReference.deleteMany({
-      where: { articleId: article.id },
-    })
-
-    if (txWithOptionalModels.unresolvedMediaReference?.deleteMany) {
-      await txWithOptionalModels.unresolvedMediaReference.deleteMany({
-        where: { articleId: article.id },
-      })
-    }
-  }
-
-  if (refsByUrl.size === 0) {
-    return
-  }
-
-  const candidateUrls = buildCandidatePublicUrls(refsByUrl.keys())
-  let matchedAssets = await lockAndFindMatchedAssets(tx, candidateUrls)
+  const canonicalUrls = [...refsByUrl.keys()]
+  const candidateUrls = buildCandidatePublicUrls(canonicalUrls)
+  const matchedAssets = await lockAndFindMatchedAssets(
+    tx,
+    canonicalUrls,
+    candidateUrls
+  )
 
   for (const asset of matchedAssets) {
     if (asset.status && BLOCKED_REFERENCE_STATUSES.has(asset.status)) {
@@ -249,34 +238,27 @@ export async function syncArticleMediaReferences(
     }
   }
 
+  if (!parseFailed) {
+    if (txWithOptionalModels.unresolvedMediaReference?.deleteMany) {
+      await txWithOptionalModels.unresolvedMediaReference.deleteMany({
+        where: { articleId: article.id },
+      })
+    }
+
+    await tx.articleMediaReference.deleteMany({
+      where: { articleId: article.id },
+    })
+  }
+
+  if (refsByUrl.size === 0) {
+    return
+  }
+
   const matchedByCanonical = new Map<string, { id: string }>()
   for (const asset of matchedAssets) {
     matchedByCanonical.set(canonicalizeAssetUrl(asset.publicUrl), {
       id: asset.id,
     })
-  }
-
-  // Check if any URLs are unmatched; if so, take advisory URL locks and re-check
-  // MediaAsset once to close the concurrent projection window before writing
-  // UnresolvedMediaReference rows.
-  const initiallyUnmatched = [...refsByUrl.keys()].filter(
-    (url) => !matchedByCanonical.has(url)
-  )
-  if (initiallyUnmatched.length > 0) {
-    const locked = await lockUnresolvedUrls(tx, initiallyUnmatched)
-    if (locked) {
-      const recheckCandidates = buildCandidatePublicUrls(initiallyUnmatched)
-      const lateMatched = await lockAndFindMatchedAssets(tx, recheckCandidates)
-      for (const asset of lateMatched) {
-        if (asset.status && BLOCKED_REFERENCE_STATUSES.has(asset.status)) {
-          throw new Error("MEDIA_ASSET_DELETING")
-        }
-        matchedByCanonical.set(canonicalizeAssetUrl(asset.publicUrl), {
-          id: asset.id,
-        })
-      }
-      matchedAssets = [...matchedAssets, ...lateMatched]
-    }
   }
 
   const resolvedRows: Array<{

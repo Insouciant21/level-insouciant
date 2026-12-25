@@ -344,6 +344,7 @@ describe("remote media backend config & projection sync", () => {
     const cleanDiff = diffPgAndRemoteAssets(pgRows, [
       {
         id: "cm_1",
+        displayName: "O'Brien's diagram.png",
         objectKey: "images/2026/08/a.png",
         publicUrl: "https://pic.moeblue.top/images/2026/08/a.png",
         mimeType: "image/png",
@@ -353,6 +354,39 @@ describe("remote media backend config & projection sync", () => {
     ])
     expect(cleanDiff.missingInRemote).toEqual([])
     expect(cleanDiff.mismatched).toEqual([])
+    expect(cleanDiff.extraInRemote).toEqual([])
+
+    const renamedOrTrashedDiff = diffPgAndRemoteAssets(
+      [{ ...pgRows[0], displayName: "new-name.png", status: "TRASHED" }],
+      [
+        {
+          id: "cm_1",
+          displayName: "old-name.png",
+          objectKey: "images/2026/08/a.png",
+          publicUrl: "https://pic.moeblue.top/images/2026/08/a.png",
+          mimeType: "image/png",
+          sizeBytes: 1234,
+          status: "ACTIVE",
+        },
+        {
+          id: "cm_extra",
+          displayName: "extra.png",
+          objectKey: "images/2026/08/extra.png",
+          publicUrl: "https://pic.moeblue.top/images/2026/08/extra.png",
+          mimeType: "image/png",
+          sizeBytes: 99,
+          status: "ACTIVE",
+        },
+      ]
+    )
+    expect(renamedOrTrashedDiff.mismatched).toHaveLength(1)
+    expect(renamedOrTrashedDiff.mismatched[0]!.diffs).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining("displayName:"),
+        expect.stringContaining("status:"),
+      ])
+    )
+    expect(renamedOrTrashedDiff.extraInRemote).toHaveLength(1)
 
     const drifted = diffPgAndRemoteAssets(pgRows, [])
     expect(drifted.missingInRemote).toHaveLength(1)
@@ -463,5 +497,29 @@ describe("remote media backend config & projection sync", () => {
     vi.mocked(prisma.mediaAsset.count).mockResolvedValueOnce(0)
     const staleList = await listMediaAssets({ allowStaleCache: true })
     expect(staleList.syncWarning).toBe("MEDIA_SERVICE_UNAVAILABLE")
+
+    // 5. Same-version TRASHED projection does NOT overwrite local DELETING / DELETE_FAILED lock
+    const txDeleting = {
+      mediaAsset: {
+        findUnique: vi.fn().mockResolvedValueOnce({
+          id: sampleDto.id,
+          status: "DELETING",
+          remoteVersion: 2,
+          publicUrl: sampleDto.publicUrl,
+        }),
+        updateMany: vi.fn(),
+        update: vi.fn(),
+      },
+      articleMediaReference: { upsert: vi.fn() },
+      unresolvedMediaReference: { findMany: vi.fn(), deleteMany: vi.fn() },
+    }
+    const preserved = await upsertProjectedMediaAsset(txDeleting as never, {
+      ...sampleDto,
+      status: "TRASHED",
+      version: 2,
+    })
+    expect(preserved?.status).toBe("DELETING")
+    expect(txDeleting.mediaAsset.updateMany).not.toHaveBeenCalled()
+    expect(txDeleting.mediaAsset.update).not.toHaveBeenCalled()
   })
 })

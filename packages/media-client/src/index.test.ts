@@ -86,6 +86,9 @@ describe("image validation", () => {
     expect(
       buildPublicUrl("https://pic.moeblue.top/", "images/2026/08/a b.png")
     ).toBe("https://pic.moeblue.top/images/2026/08/a%20b.png")
+    expect(
+      buildPublicUrl("https://IMG.Test:443/", "images/CaseSensitive.PNG")
+    ).toBe("https://img.test/images/CaseSensitive.PNG")
     expect(normalizeSearchText("  封面 图 ", "Cover.PNG")).toBe(
       "封面 图 cover.png"
     )
@@ -181,5 +184,43 @@ describe("media service client", () => {
       code: "MEDIA_REQUEST_FAILED",
       status: 200,
     } satisfies Partial<MediaServiceError>)
+
+    // Runtime validation of purgeAsset responses
+    mockFetch.mockResolvedValueOnce(Response.json({}, { status: 200 }))
+    await expect(client.purgeAsset("a1", 2)).rejects.toMatchObject({
+      name: "MediaServiceError",
+      code: "MEDIA_SERVICE_UNAVAILABLE",
+      status: 502,
+    } satisfies Partial<MediaServiceError>)
+
+    mockFetch.mockResolvedValueOnce(
+      Response.json({ assetId: "a1", status: "PURGING" }, { status: 202 })
+    )
+    await expect(client.purgeAsset("a1", 2)).rejects.toMatchObject({
+      name: "MediaServiceError",
+      code: "MEDIA_SERVICE_UNAVAILABLE",
+      status: 502,
+    } satisfies Partial<MediaServiceError>)
+
+    mockFetch.mockResolvedValueOnce(
+      Response.json({ assetId: "other-id", status: "DELETED" }, { status: 200 })
+    )
+    await expect(client.purgeAsset("a1", 2)).rejects.toMatchObject({
+      name: "MediaServiceError",
+      code: "MEDIA_SERVICE_UNAVAILABLE",
+      status: 502,
+    } satisfies Partial<MediaServiceError>)
+
+    mockFetch.mockResolvedValueOnce(
+      Response.json(
+        { assetId: "a1", status: "DELETED", cachePurged: true },
+        { status: 200 }
+      )
+    )
+    await expect(client.purgeAsset("a1", 2)).resolves.toEqual({
+      assetId: "a1",
+      status: "DELETED",
+      cachePurged: true,
+    })
   })
 })

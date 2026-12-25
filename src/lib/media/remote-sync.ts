@@ -15,10 +15,13 @@ import {
   getRemoteMediaClient,
 } from "@/lib/media/config"
 import { canonicalizeAssetUrl } from "@/lib/media/reference-sync"
+import { isRetryableTransactionConflict } from "@/lib/media/purge-cleanup"
 import { prisma } from "@/lib/prisma"
 
 const AUTO_SYNC_MIN_INTERVAL_MS = 5_000
 const SYNC_STATE_ID = "default"
+const SYNC_TX_TIMEOUT_MS = 15_000
+export const REMOTE_DELETING_LEASE_MS = 2 * 60 * 1000
 
 let inFlightSync: Promise<SyncRemoteMediaResult> | null = null
 let lastAutoSyncCompletedAt = 0
@@ -73,19 +76,30 @@ function buildCanonicalUrlCandidates(publicUrl: string): string[] {
   return canonical.endsWith("://") ? [canonical] : [canonical, `${canonical}/`]
 }
 
-async function lockCanonicalUrlForProjection(
-  tx: Prisma.TransactionClient,
-  publicUrl: string
-): Promise<void> {
-  const canonical = canonicalizeAssetUrl(publicUrl)
-  if (!canonical) return
-  const txWithRaw = tx as Prisma.TransactionClient & {
-    $executeRaw?: Prisma.TransactionClient["$executeRaw"]
-  }
-  if (typeof txWithRaw.$executeRaw !== "function") return
-  await txWithRaw.$executeRaw(
-    Prisma.sql`SELECT pg_advisory_xact_lock(hashtext('media-url:' || ${canonical}))`
-  )
+function canonicalPublicUrlSql(column: string): Prisma.Sql {
+  return Prisma.raw(`
+    CASE
+      WHEN btrim(${column}) ~* '^https?://[^/?#]+' THEN
+        rtrim(
+          regexp_replace(
+            regexp_replace(
+              lower(substring(btrim(${column}) FROM '(?i)^(https?://[^/?#]+)')),
+              '^(http://[^/]+):0*80$', '\\1'
+            ),
+            '^(https://[^/]+):0*443$', '\\1'
+          ) || COALESCE(
+            substring(
+              split_part(split_part(btrim(${column}), '?', 1), '#', 1)
+              FROM '(?i)^https?://[^/?#]+(/.*)$'
+            ),
+            ''
+          ),
+          '/'
+        )
+      ELSE
+        rtrim(split_part(split_part(btrim(${column}), '?', 1), '#', 1), '/')
+    END
+  `)
 }
 
 async function resolveUnresolvedReferencesForAsset(
@@ -93,24 +107,71 @@ async function resolveUnresolvedReferencesForAsset(
   assetId: string,
   publicUrl: string
 ): Promise<void> {
-  const txWithUnresolved = tx as Prisma.TransactionClient & {
+  const txWithOptional = tx as Prisma.TransactionClient & {
     unresolvedMediaReference?: Prisma.TransactionClient["unresolvedMediaReference"]
+    $executeRaw?: Prisma.TransactionClient["$executeRaw"]
   }
-  if (!txWithUnresolved.unresolvedMediaReference?.findMany) {
+  if (!publicUrl) return
+
+  const canonicalUrl = canonicalizeAssetUrl(publicUrl)
+  const candidates = buildCanonicalUrlCandidates(publicUrl)
+  if (!canonicalUrl || candidates.length === 0) return
+
+  if (typeof txWithOptional.$executeRaw === "function") {
+    await txWithOptional.$executeRaw(
+      Prisma.sql`
+        WITH deleted AS (
+          DELETE FROM "UnresolvedMediaReference"
+          WHERE ${canonicalPublicUrlSql('"publicUrl"')} = ${canonicalUrl}
+          RETURNING "articleId", "contentReferenceCount", "coverReference"
+        ),
+        aggregated AS (
+          SELECT
+            "articleId",
+            SUM("contentReferenceCount")::integer AS "contentReferenceCount",
+            BOOL_OR("coverReference") AS "coverReference"
+          FROM deleted
+          GROUP BY "articleId"
+        )
+        INSERT INTO "ArticleMediaReference" (
+          "id",
+          "articleId",
+          "mediaAssetId",
+          "contentReferenceCount",
+          "coverReference",
+          "createdAt",
+          "updatedAt"
+        )
+        SELECT
+          'amr_' || replace(gen_random_uuid()::text, '-', ''),
+          "articleId",
+          ${assetId},
+          "contentReferenceCount",
+          "coverReference",
+          NOW(),
+          NOW()
+        FROM aggregated
+        ON CONFLICT ("articleId", "mediaAssetId") DO UPDATE SET
+          "contentReferenceCount" = "ArticleMediaReference"."contentReferenceCount" + EXCLUDED."contentReferenceCount",
+          "coverReference" = "ArticleMediaReference"."coverReference" OR EXCLUDED."coverReference",
+          "updatedAt" = NOW()
+      `
+    )
     return
   }
 
-  const candidates = buildCanonicalUrlCandidates(publicUrl)
-  if (candidates.length === 0) return
+  if (!txWithOptional.unresolvedMediaReference?.findMany) {
+    return
+  }
 
-  const unresolved = await txWithUnresolved.unresolvedMediaReference.findMany({
+  const unresolved = await txWithOptional.unresolvedMediaReference.findMany({
     where: {
       publicUrl: { in: candidates },
     },
   })
 
   for (const ref of unresolved) {
-    const claimed = await txWithUnresolved.unresolvedMediaReference.deleteMany({
+    const claimed = await txWithOptional.unresolvedMediaReference.deleteMany({
       where: { id: ref.id },
     })
     if (claimed && typeof claimed.count === "number" && claimed.count === 0) {
@@ -140,20 +201,90 @@ async function resolveUnresolvedReferencesForAsset(
 }
 
 /**
- * Belt-and-suspenders sweep reconciling any UnresolvedMediaReference rows whose
- * canonical URL now matches an existing ACTIVE/TRASHED MediaAsset projection.
+ * Reconciles any UnresolvedMediaReference rows whose canonical URL now matches
+ * an existing ACTIVE/TRASHED/DELETED MediaAsset projection.
  */
 export async function reconcilePendingUnresolvedReferences(
   tx: Prisma.TransactionClient
 ): Promise<number> {
-  const txWithUnresolved = tx as Prisma.TransactionClient & {
+  const txWithOptional = tx as Prisma.TransactionClient & {
     unresolvedMediaReference?: Prisma.TransactionClient["unresolvedMediaReference"]
+    $queryRaw?: Prisma.TransactionClient["$queryRaw"]
   }
-  if (!txWithUnresolved.unresolvedMediaReference?.findMany) {
+
+  if (typeof txWithOptional.$queryRaw === "function") {
+    const rows = await txWithOptional.$queryRaw<Array<{ resolvedCount: number }>>(
+      Prisma.sql`
+        WITH matched AS MATERIALIZED (
+          SELECT
+            u."id",
+            u."articleId",
+            u."contentReferenceCount",
+            u."coverReference",
+            m."id" AS "assetId"
+          FROM "UnresolvedMediaReference" u
+          INNER JOIN "MediaAsset" m
+            ON m."status" IN ('ACTIVE', 'TRASHED', 'DELETED')
+           AND ${canonicalPublicUrlSql('m."publicUrl"')}
+             = ${canonicalPublicUrlSql('u."publicUrl"')}
+        ),
+        picked AS (
+          SELECT "id", "articleId", "contentReferenceCount", "coverReference", "assetId"
+          FROM matched
+          ORDER BY "id" ASC
+          LIMIT 100
+        ),
+        deleted AS (
+          DELETE FROM "UnresolvedMediaReference" u
+          USING picked p
+          WHERE u."id" = p."id"
+          RETURNING p."articleId", p."assetId", p."contentReferenceCount", p."coverReference"
+        ),
+        aggregated AS (
+          SELECT
+            "articleId",
+            "assetId",
+            SUM("contentReferenceCount")::integer AS "contentReferenceCount",
+            BOOL_OR("coverReference") AS "coverReference"
+          FROM deleted
+          GROUP BY "articleId", "assetId"
+        ),
+        upserted AS (
+          INSERT INTO "ArticleMediaReference" (
+            "id",
+            "articleId",
+            "mediaAssetId",
+            "contentReferenceCount",
+            "coverReference",
+            "createdAt",
+            "updatedAt"
+          )
+          SELECT
+            'amr_' || replace(gen_random_uuid()::text, '-', ''),
+            "articleId",
+            "assetId",
+            "contentReferenceCount",
+            "coverReference",
+            NOW(),
+            NOW()
+          FROM aggregated
+          ON CONFLICT ("articleId", "mediaAssetId") DO UPDATE SET
+            "contentReferenceCount" = "ArticleMediaReference"."contentReferenceCount" + EXCLUDED."contentReferenceCount",
+            "coverReference" = "ArticleMediaReference"."coverReference" OR EXCLUDED."coverReference",
+            "updatedAt" = NOW()
+          RETURNING 1
+        )
+        SELECT COUNT(*)::integer AS "resolvedCount" FROM deleted
+      `
+    )
+    return rows[0]?.resolvedCount ?? 0
+  }
+
+  if (!txWithOptional.unresolvedMediaReference?.findMany) {
     return 0
   }
 
-  const pending = await txWithUnresolved.unresolvedMediaReference.findMany({
+  const pending = await txWithOptional.unresolvedMediaReference.findMany({
     take: 100,
   })
   if (!Array.isArray(pending) || pending.length === 0) return 0
@@ -168,7 +299,7 @@ export async function reconcilePendingUnresolvedReferences(
   const matchedAssets = await tx.mediaAsset.findMany({
     where: {
       publicUrl: { in: candidateUrls },
-      status: { in: ["ACTIVE", "TRASHED"] },
+      status: { in: ["ACTIVE", "TRASHED", "DELETED"] },
     },
     select: {
       id: true,
@@ -186,7 +317,7 @@ export async function reconcilePendingUnresolvedReferences(
     const asset = assetByCanonical.get(canonicalizeAssetUrl(ref.publicUrl))
     if (!asset) continue
 
-    const claimed = await txWithUnresolved.unresolvedMediaReference.deleteMany({
+    const claimed = await txWithOptional.unresolvedMediaReference.deleteMany({
       where: { id: ref.id },
     })
     if (claimed && typeof claimed.count === "number" && claimed.count === 0) {
@@ -229,11 +360,6 @@ export async function upsertProjectedMediaAsset(
     return null
   }
 
-  // Serialize against concurrent article saves inserting UnresolvedMediaReference for the same URL.
-  if (mappedStatus === "ACTIVE" || mappedStatus === "TRASHED") {
-    await lockCanonicalUrlForProjection(tx, dto.publicUrl)
-  }
-
   const now = new Date()
   const createdAtDate = new Date(dto.createdAt)
   const updatedAtDate = new Date(dto.updatedAt)
@@ -253,8 +379,8 @@ export async function upsertProjectedMediaAsset(
   let record: MediaAssetRecord | null = null
 
   if (typeof txWithRaw.$executeRaw === "function") {
-    // Atomic monotonic upsert: prevents both concurrent-create P2002 and
-    // older DTOs overwriting a newer remoteVersion already committed in DB.
+    // Atomic monotonic upsert: prevents older DTOs from regressing remoteVersion
+    // and protects same-version local DELETING / DELETE_FAILED locks.
     await txWithRaw.$executeRaw(
       Prisma.sql`
         INSERT INTO "MediaAsset" (
@@ -295,7 +421,14 @@ export async function upsertProjectedMediaAsset(
           "deletedAt" = EXCLUDED."deletedAt",
           "uploadedByUserId" = COALESCE("MediaAsset"."uploadedByUserId", EXCLUDED."uploadedByUserId"),
           "updatedAt" = EXCLUDED."updatedAt"
-        WHERE "MediaAsset"."remoteVersion" <= EXCLUDED."remoteVersion"
+        WHERE "MediaAsset"."remoteVersion" < EXCLUDED."remoteVersion"
+          OR (
+            "MediaAsset"."remoteVersion" = EXCLUDED."remoteVersion"
+            AND (
+              "MediaAsset"."status" NOT IN ('DELETING', 'DELETE_FAILED')
+              OR EXCLUDED."status" = 'DELETED'
+            )
+          )
       `
     )
 
@@ -303,13 +436,20 @@ export async function upsertProjectedMediaAsset(
       where: { id: dto.id },
     })
   } else {
-    // Unit-test path with mocked Prisma transaction client: still enforce
-    // conditional version guard via updateMany(where: { remoteVersion: { lte } }).
     const existing = await tx.mediaAsset.findUnique({
       where: { id: dto.id },
     })
 
     if (existing && existing.remoteVersion > dto.version) {
+      return existing
+    }
+
+    if (
+      existing &&
+      existing.remoteVersion === dto.version &&
+      (existing.status === "DELETING" || existing.status === "DELETE_FAILED") &&
+      mappedStatus !== "DELETED"
+    ) {
       return existing
     }
 
@@ -378,9 +518,15 @@ export async function upsertProjectedMediaAsset(
 
   if (
     record &&
-    (record.status === "ACTIVE" || record.status === "TRASHED")
+    (record.status === "ACTIVE" ||
+      record.status === "TRASHED" ||
+      record.status === "DELETED")
   ) {
-    await resolveUnresolvedReferencesForAsset(tx, record.id, record.publicUrl)
+    await resolveUnresolvedReferencesForAsset(
+      tx,
+      record.id,
+      record.publicUrl ?? dto.publicUrl
+    )
   }
 
   return record
@@ -432,7 +578,9 @@ async function advanceSyncCursorMonotonically(
   return monotonicSeq
 }
 
-async function runIncrementalSync(maxPages: number): Promise<SyncRemoteMediaResult> {
+async function runIncrementalSync(
+  maxPages: number
+): Promise<SyncRemoteMediaResult> {
   const client = getRemoteMediaClient()
   const state = await prisma.mediaSyncState.findUnique({
     where: { id: SYNC_STATE_ID },
@@ -446,55 +594,85 @@ async function runIncrementalSync(maxPages: number): Promise<SyncRemoteMediaResu
   for (let page = 0; page < maxPages; page += 1) {
     const batch = await client.listChanges(cursor, 100)
     const now = new Date()
+    const targetSeq = Math.max(
+      cursor,
+      batch.nextSeq,
+      batch.events[batch.events.length - 1]?.seq ?? cursor
+    )
 
-    const persistedSeq = await prisma.$transaction(async (tx) => {
-      for (const event of batch.events) {
-        if (event.payload) {
-          await upsertProjectedMediaAsset(tx, event.payload)
-        } else if (event.eventType === "PURGED") {
-          const txMedia = tx.mediaAsset as typeof tx.mediaAsset & {
-            updateMany?: typeof tx.mediaAsset.updateMany
-          }
-          if (typeof txMedia.updateMany === "function") {
-            await txMedia.updateMany({
-              where: {
-                id: event.assetId,
-                remoteVersion: { lte: event.assetVersion },
-              },
-              data: {
-                status: "DELETED",
-                remoteVersion: event.assetVersion,
-                deletedAt: new Date(event.createdAt),
-                syncedAt: now,
-              },
-            })
-          } else {
-            const existing = await tx.mediaAsset.findUnique({
-              where: { id: event.assetId },
-            })
-            if (existing && existing.remoteVersion <= event.assetVersion) {
-              await tx.mediaAsset.update({
-                where: { id: event.assetId },
-                data: {
-                  status: "DELETED",
-                  remoteVersion: event.assetVersion,
-                  deletedAt: new Date(event.createdAt),
-                  syncedAt: now,
-                },
-              })
+    let persistedSeq = cursor
+    const maxAttempts = 3
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        persistedSeq = await prisma.$transaction(
+          async (tx) => {
+            for (const event of batch.events) {
+              if (event.payload) {
+                await upsertProjectedMediaAsset(tx, event.payload)
+              } else if (event.eventType === "PURGED") {
+                const existing = await tx.mediaAsset.findUnique?.({
+                  where: { id: event.assetId },
+                  select: {
+                    id: true,
+                    publicUrl: true,
+                    remoteVersion: true,
+                  },
+                })
+                const txMedia = tx.mediaAsset as typeof tx.mediaAsset & {
+                  updateMany?: typeof tx.mediaAsset.updateMany
+                }
+                if (typeof txMedia.updateMany === "function") {
+                  await txMedia.updateMany({
+                    where: {
+                      id: event.assetId,
+                      remoteVersion: { lte: event.assetVersion },
+                    },
+                    data: {
+                      status: "DELETED",
+                      remoteVersion: event.assetVersion,
+                      deletedAt: new Date(event.createdAt),
+                      syncedAt: now,
+                    },
+                  })
+                } else if (
+                  existing &&
+                  existing.remoteVersion <= event.assetVersion
+                ) {
+                  await tx.mediaAsset.update({
+                    where: { id: event.assetId },
+                    data: {
+                      status: "DELETED",
+                      remoteVersion: event.assetVersion,
+                      deletedAt: new Date(event.createdAt),
+                      syncedAt: now,
+                    },
+                  })
+                }
+                if (
+                  existing?.publicUrl &&
+                  existing.remoteVersion <= event.assetVersion
+                ) {
+                  await resolveUnresolvedReferencesForAsset(
+                    tx,
+                    existing.id,
+                    existing.publicUrl
+                  )
+                }
+              }
             }
-          }
+
+            return advanceSyncCursorMonotonically(tx, targetSeq, now)
+          },
+          { timeout: SYNC_TX_TIMEOUT_MS }
+        )
+        break
+      } catch (error) {
+        if (isRetryableTransactionConflict(error) && attempt < maxAttempts - 1) {
+          continue
         }
+        throw error
       }
-
-      // Compensate any UnresolvedMediaReference rows whose asset is now projected.
-      if (!batch.hasMore || batch.events.length === 0 || page === maxPages - 1) {
-        await reconcilePendingUnresolvedReferences(tx)
-      }
-
-      const candidateSeq = Math.max(cursor, batch.nextSeq)
-      return advanceSyncCursorMonotonically(tx, candidateSeq, now)
-    })
+    }
 
     cursor = Math.max(cursor, persistedSeq)
     syncedEvents += batch.events.length
@@ -504,6 +682,34 @@ async function runIncrementalSync(maxPages: number): Promise<SyncRemoteMediaResu
     if (!batch.hasMore || batch.events.length === 0) {
       break
     }
+  }
+
+  // Best-effort sweep for any pending UnresolvedMediaReference rows
+  try {
+    await prisma.$transaction(async (tx) => {
+      await reconcilePendingUnresolvedReferences(tx)
+    })
+  } catch {
+    // Non-fatal housekeeping
+  }
+
+  // Best-effort recovery for stale DELETING leases older than 2 minutes
+  try {
+    const staleCutoff = new Date(Date.now() - REMOTE_DELETING_LEASE_MS)
+    const prismaMedia = prisma.mediaAsset as typeof prisma.mediaAsset & {
+      updateMany?: typeof prisma.mediaAsset.updateMany
+    }
+    if (typeof prismaMedia.updateMany === "function") {
+      await prismaMedia.updateMany({
+        where: {
+          status: "DELETING",
+          updatedAt: { lte: staleCutoff },
+        },
+        data: { status: "DELETE_FAILED" },
+      })
+    }
+  } catch {
+    // Non-fatal housekeeping
   }
 
   lastAutoSyncCompletedAt = Date.now()

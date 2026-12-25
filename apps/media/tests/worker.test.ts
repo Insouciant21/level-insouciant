@@ -10,6 +10,11 @@ import {
   type UploadSessionDto,
 } from "@level-insouciant/media-client"
 
+import {
+  purgeCdnCacheUrl,
+  purgeCdnCacheUrlWithRetryQueue,
+  retryQueuedCdnPurges,
+} from "../src/worker/cdn-purge"
 import { generateToken, sha256Hex } from "../src/worker/crypto"
 import { reconcileStaleUploadSessions } from "../src/worker/reconcile"
 import {
@@ -71,6 +76,7 @@ async function seedToken(
 
 async function clearDatabase() {
   await env.DB.batch([
+    env.DB.prepare("DELETE FROM cdn_purge_queue"),
     env.DB.prepare("DELETE FROM asset_events"),
     env.DB.prepare("DELETE FROM upload_sessions"),
     env.DB.prepare("DELETE FROM assets"),
@@ -1083,5 +1089,96 @@ describe("media worker core", () => {
     expect(new Date(backedOff!.lease_expires_at!).getTime()).toBeGreaterThan(
       Date.now() + 5 * 60_000
     )
+  })
+
+  it("purges Cloudflare CDN cache URL best-effort when configured and returns null when unconfigured", async () => {
+    const targetUrl = "https://pic.moeblue.top/images/2026/12/sample.png"
+
+    // Unconfigured -> null (no HTTP call)
+    expect(await purgeCdnCacheUrl({}, targetUrl)).toBeNull()
+
+    // Configured -> calls Zone purge_cache with exact single-file payload
+    let capturedUrl = ""
+    let capturedBody = ""
+    const okFetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
+      capturedUrl = String(url)
+      capturedBody = String(init?.body ?? "")
+      return new Response(JSON.stringify({ success: true }), { status: 200 })
+    }) as typeof globalThis.fetch
+
+    expect(
+      await purgeCdnCacheUrl(
+        {
+          CF_ZONE_ID: "cddd6b1e1b1cbcda1f531beaacdb9dd7",
+          CF_CACHE_PURGE_TOKEN: "cf-test-token",
+        },
+        targetUrl,
+        { fetch: okFetch }
+      )
+    ).toBe(true)
+    expect(capturedUrl).toBe(
+      "https://api.cloudflare.com/client/v4/zones/cddd6b1e1b1cbcda1f531beaacdb9dd7/purge_cache"
+    )
+    expect(JSON.parse(capturedBody)).toEqual({ files: [targetUrl] })
+
+    // Remote 500 or network error -> returns false without throwing
+    const failFetch = (async () =>
+      new Response(JSON.stringify({ success: false }), {
+        status: 500,
+      })) as typeof globalThis.fetch
+    expect(
+      await purgeCdnCacheUrl(
+        {
+          CF_ZONE_ID: "cddd6b1e1b1cbcda1f531beaacdb9dd7",
+          CF_CACHE_PURGE_TOKEN: "cf-test-token",
+        },
+        targetUrl,
+        { fetch: failFetch }
+      )
+    ).toBe(false)
+
+    // Failed purge persists in cdn_purge_queue and succeeds on later cron retry
+    const t0 = new Date("2026-12-26T00:00:00.000Z")
+    const cdnEnv = {
+      DB: env.DB,
+      CF_ZONE_ID: "cddd6b1e1b1cbcda1f531beaacdb9dd7",
+      CF_CACHE_PURGE_TOKEN: "cf-test-token",
+    }
+    expect(
+      await purgeCdnCacheUrlWithRetryQueue(cdnEnv, targetUrl, t0, {
+        fetch: failFetch,
+      })
+    ).toBe(false)
+
+    const queued = await env.DB.prepare(
+      `SELECT url, attempts FROM cdn_purge_queue WHERE url = ?`
+    )
+      .bind(targetUrl)
+      .first<{ url: string; attempts: number }>()
+    expect(queued).toEqual({ url: targetUrl, attempts: 0 })
+
+    // Not due yet at +1 min
+    expect(
+      await retryQueuedCdnPurges(
+        cdnEnv,
+        new Date(t0.getTime() + 60_000),
+        { fetch: okFetch }
+      )
+    ).toBe(0)
+
+    // Due at +10 min -> retries and deletes queue entry once Cloudflare returns 200
+    expect(
+      await retryQueuedCdnPurges(
+        cdnEnv,
+        new Date(t0.getTime() + 10 * 60_000),
+        { fetch: okFetch }
+      )
+    ).toBe(1)
+    const afterRetry = await env.DB.prepare(
+      `SELECT url FROM cdn_purge_queue WHERE url = ?`
+    )
+      .bind(targetUrl)
+      .first()
+    expect(afterRetry).toBeNull()
   })
 })

@@ -152,7 +152,7 @@ describe("DELETE /api/admin/media/:id", () => {
     )
 
     expect(response.status).toBe(200)
-    expect(retryMediaAssetDeletion).toHaveBeenCalledWith("asset-1")
+    expect(retryMediaAssetDeletion).toHaveBeenCalledWith("asset-1", admin.id)
     expect(deleteMediaAsset).not.toHaveBeenCalled()
   })
 

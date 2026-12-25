@@ -3,6 +3,7 @@ import { Copy, FilePenLine, LoaderCircle, RotateCcw, Trash2 } from "lucide-react
 
 import {
   deleteMediaAsset,
+  purgeMediaAsset,
   renameMediaAsset,
   restoreMediaAsset,
   retryMediaAssetDeletion,
@@ -18,7 +19,8 @@ type MediaAssetCardProps = {
   priority?: boolean
   onOpen: (asset: MediaAssetSummary) => void
   onChanged: (updatedAsset?: MediaAssetSummary) => void
-  onDeleted: (assetId: string) => void
+  onDeleted: (assetId: string, options?: { cachePurged?: boolean | null }) => void
+  onOperationError?: (message: string | null) => void
 }
 
 const MediaAssetCard = memo(function MediaAssetCard({
@@ -28,6 +30,7 @@ const MediaAssetCard = memo(function MediaAssetCard({
   onOpen,
   onChanged,
   onDeleted,
+  onOperationError,
 }: MediaAssetCardProps) {
   const [isRenaming, setIsRenaming] = useState(false)
   const [displayName, setDisplayName] = useState(asset.displayName)
@@ -67,10 +70,10 @@ const MediaAssetCard = memo(function MediaAssetCard({
     }
   }
 
-  async function handleDelete(retry = false) {
+  async function handleDelete(mode: "default" | "retry" | "purge" = "default") {
     const isRemote = backend === "remote"
     if (
-      !retry &&
+      mode === "default" &&
       !window.confirm(
         isRemote
           ? "确定将该图片移入图床回收站吗？原图链接和文章引用仍会保留，可随时恢复。"
@@ -82,24 +85,59 @@ const MediaAssetCard = memo(function MediaAssetCard({
       return
     }
 
+    if (
+      mode === "purge" &&
+      !window.confirm(
+        asset.linkedArticleCount > 0
+          ? `确认彻底删除「${asset.displayName}」？该操作不可逆：将永久删除 R2 原图，确认删除后再清理 ${asset.linkedArticleCount} 篇关联文章的正文和封面引用（若已配置 Zone 凭据，将尝试清除 CDN 缓存）。`
+          : `确认彻底删除「${asset.displayName}」？该操作不可逆，将永久删除 R2 原图（若已配置 Zone 凭据，将尝试清除 CDN 缓存）。`
+      )
+    ) {
+      return
+    }
+
     setIsBusy(true)
     setError(null)
+    onOperationError?.(null)
 
     try {
-      const result = retry
-        ? await retryMediaAssetDeletion(asset.id)
-        : await deleteMediaAsset(asset.id)
+      const result =
+        mode === "retry"
+          ? await retryMediaAssetDeletion(asset.id)
+          : mode === "purge"
+            ? await purgeMediaAsset(asset.id)
+            : await deleteMediaAsset(asset.id)
 
       if (result.status === "DELETE_FAILED") {
-        setError("对象存储删除失败，可稍后重试。")
+        const message =
+          result.affectedArticleCount > 0
+            ? `远端彻底删除失败（已清理 ${result.affectedArticleCount} 篇关联文章引用），请排查后点击重试。`
+            : "远端彻底删除失败，请排查后点击重试。"
+        setError(message)
+        onOperationError?.(message)
+        onChanged()
+      } else if (result.pendingReferenceCleanup) {
+        const cacheHint =
+          result.cachePurged === false
+            ? "（CDN 缓存清除未成功，原图链接可能在边缘节点短期缓存）"
+            : ""
+        const message = `远端原图已删除，已清理 ${result.affectedArticleCount} 篇关联文章引用，仍有剩余引用待清理，请点击重试清理引用${cacheHint}。`
+        setError(message)
+        onOperationError?.(message)
         onChanged()
       } else if (result.status === "TRASHED") {
         onChanged()
       } else {
-        onDeleted(asset.id)
+        onDeleted(asset.id, { cachePurged: result.cachePurged })
       }
     } catch (deleteError) {
-      setError(deleteError instanceof Error ? deleteError.message : "删除失败")
+      const message =
+        deleteError instanceof Error ? deleteError.message : "删除失败"
+      setError(message)
+      onOperationError?.(message)
+      if (mode === "purge" || mode === "retry") {
+        onChanged()
+      }
     } finally {
       setIsBusy(false)
     }
@@ -180,6 +218,10 @@ const MediaAssetCard = memo(function MediaAssetCard({
                 <span className="admin-status-pill admin-status-muted">
                   删除待重试
                 </span>
+              ) : asset.status === "DELETED" && asset.linkedArticleCount > 0 ? (
+                <span className="admin-status-pill admin-status-muted">
+                  待清理引用
+                </span>
               ) : null}
               <span className="admin-status-pill admin-status-live">
                 {asset.provider.toUpperCase()}
@@ -196,7 +238,13 @@ const MediaAssetCard = memo(function MediaAssetCard({
 
         {asset.status === "DELETE_FAILED" && backend === "remote" ? (
           <p className="mt-2 text-xs text-[var(--admin-warning)]">
-            远端彻底删除未完成，将由独立图床定时对账自动重试。
+            远端彻底删除未完成，关联文章引用暂未改动；如已修复权限或网络问题，请点击下方重试彻底删除。
+          </p>
+        ) : asset.status === "DELETED" &&
+          asset.linkedArticleCount > 0 &&
+          backend === "remote" ? (
+          <p className="mt-2 text-xs text-[var(--admin-warning)]">
+            远端原图已删除，但仍有 {asset.linkedArticleCount} 篇关联文章引用待清理；修复文章或冲突后请点击下方重试清理。
           </p>
         ) : null}
 
@@ -205,7 +253,11 @@ const MediaAssetCard = memo(function MediaAssetCard({
         ) : null}
 
         <div className="mt-4 flex flex-wrap gap-2">
-          {!(asset.status === "DELETE_FAILED" && backend === "remote") ? (
+          {!(
+            backend === "remote" &&
+            (asset.status === "DELETE_FAILED" ||
+              (asset.status === "DELETED" && asset.linkedArticleCount > 0))
+          ) ? (
             <>
               <Button
                 type="button"
@@ -237,41 +289,62 @@ const MediaAssetCard = memo(function MediaAssetCard({
             </>
           ) : null}
           {asset.status === "TRASHED" ? (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => void handleRestore()}
-              disabled={isBusy}
-            >
-              {isBusy ? (
-                <LoaderCircle className="size-3.5 animate-spin" />
-              ) : (
-                <RotateCcw className="size-3.5" aria-hidden="true" />
-              )}
-              恢复
-            </Button>
-          ) : asset.status === "DELETE_FAILED" ? (
-            backend === "local" ? (
+            <>
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
-                onClick={() => void handleDelete(true)}
+                onClick={() => void handleRestore()}
                 disabled={isBusy}
               >
                 {isBusy ? (
                   <LoaderCircle className="size-3.5 animate-spin" />
-                ) : null}
-                重试删除
+                ) : (
+                  <RotateCcw className="size-3.5" aria-hidden="true" />
+                )}
+                恢复
               </Button>
-            ) : null
+              {backend === "remote" ? (
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="sm"
+                  onClick={() => void handleDelete("purge")}
+                  disabled={isBusy}
+                >
+                  {isBusy ? (
+                    <LoaderCircle className="size-3.5 animate-spin" />
+                  ) : (
+                    <Trash2 className="size-3.5" aria-hidden="true" />
+                  )}
+                  彻底删除
+                </Button>
+              ) : null}
+            </>
+          ) : asset.status === "DELETE_FAILED" ||
+            (asset.status === "DELETED" && asset.linkedArticleCount > 0) ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => void handleDelete("retry")}
+              disabled={isBusy}
+            >
+              {isBusy ? (
+                <LoaderCircle className="size-3.5 animate-spin" />
+              ) : null}
+              {asset.status === "DELETED"
+                ? "重试清理引用"
+                : backend === "remote"
+                  ? "重试彻底删除"
+                  : "重试删除"}
+            </Button>
           ) : (
             <Button
               type="button"
               variant="destructive"
               size="sm"
-              onClick={() => void handleDelete()}
+              onClick={() => void handleDelete("default")}
               disabled={isBusy || asset.status === "DELETING"}
             >
               {isBusy ? (

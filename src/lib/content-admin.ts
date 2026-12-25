@@ -271,7 +271,7 @@ export async function createManagedArticle(
     throw new Error("ARTICLE_SLUG_TAKEN")
   }
 
-  const { parseFailed } = collectArticleMediaUrlReferencesDetailed(
+  const precomputedRefs = collectArticleMediaUrlReferencesDetailed(
     normalized.content,
     normalized.cover
   )
@@ -290,12 +290,12 @@ export async function createManagedArticle(
         draft: normalized.draft,
         publishedAt: normalized.publishedAt,
         lastEditedByUserId: editorUserId,
-        mediaReferencesIncomplete: parseFailed,
+        mediaReferencesIncomplete: precomputedRefs.parseFailed,
       },
     })
 
     await createArticleRevisionSnapshot(tx, article, editorUserId, reason)
-    await syncArticleMediaReferences(tx, article)
+    await syncArticleMediaReferences(tx, article, precomputedRefs)
     return article
   })
   if (!normalized.draft) invalidatePublicPages()
@@ -322,7 +322,7 @@ export async function updateManagedArticle(
 
   // Only skip invalidation if the write itself verifies the previous draft state.
   const draftOnly = existing.draft && normalized.draft
-  const { parseFailed } = collectArticleMediaUrlReferencesDetailed(
+  const precomputedRefs = collectArticleMediaUrlReferencesDetailed(
     normalized.content,
     normalized.cover
   )
@@ -344,7 +344,7 @@ export async function updateManagedArticle(
           draft: normalized.draft,
           publishedAt: normalized.publishedAt,
           lastEditedByUserId: editorUserId,
-          mediaReferencesIncomplete: parseFailed,
+          mediaReferencesIncomplete: precomputedRefs.parseFailed,
         },
       })
       .catch((error: unknown) => {
@@ -366,7 +366,7 @@ export async function updateManagedArticle(
       editorUserId,
       guard?.reason ?? "Article updated"
     )
-    await syncArticleMediaReferences(tx, article)
+    await syncArticleMediaReferences(tx, article, precomputedRefs)
     return article
   })
   if (!draftOnly) invalidatePublicPages()
@@ -623,7 +623,7 @@ export async function restoreArticleRevision(
     throw new Error("REVISION_NOT_FOUND")
   }
 
-  const { parseFailed } = collectArticleMediaUrlReferencesDetailed(
+  const precomputedRefs = collectArticleMediaUrlReferencesDetailed(
     revision.content,
     revision.cover
   )
@@ -648,7 +648,7 @@ export async function restoreArticleRevision(
         draft: revision.draft,
         publishedAt: revision.publishedAt,
         lastEditedByUserId: editorUserId,
-        mediaReferencesIncomplete: parseFailed,
+        mediaReferencesIncomplete: precomputedRefs.parseFailed,
       },
     })
 
@@ -658,7 +658,7 @@ export async function restoreArticleRevision(
       editorUserId,
       `Restored revision ${revision.id}`
     )
-    await syncArticleMediaReferences(tx, updated)
+    await syncArticleMediaReferences(tx, updated, precomputedRefs)
     return updated
   })
   invalidatePublicPages()

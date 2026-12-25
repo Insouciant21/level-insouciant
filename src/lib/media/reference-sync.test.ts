@@ -215,4 +215,31 @@ describe("article media reference sync", () => {
     expect(tx.mediaAsset.findMany).not.toHaveBeenCalled()
     expect(tx.articleMediaReference.createMany).not.toHaveBeenCalled()
   })
+
+  it("blocks saving articles with MdxBodyImage or srcSet referencing a DELETING asset", async () => {
+    const deletingAsset = {
+      id: "asset-del",
+      publicUrl: "https://img.test/post/aaaaaa.png",
+      status: "DELETING",
+    }
+
+    tx.mediaAsset.findMany.mockResolvedValue([deletingAsset])
+
+    await expect(
+      syncArticleMediaReferences(tx as never, {
+        id: "article-1",
+        content: '<MdxBodyImage src="https://img.test/post/aaaaaa.png" />',
+        cover: null,
+      })
+    ).rejects.toThrow("MEDIA_ASSET_DELETING")
+
+    await expect(
+      syncArticleMediaReferences(tx as never, {
+        id: "article-1",
+        content:
+          '<img src="https://img.test/post/other.png" srcSet="https://img.test/post/aaaaaa.png 2x" />',
+        cover: null,
+      })
+    ).rejects.toThrow("MEDIA_ASSET_DELETING")
+  })
 })

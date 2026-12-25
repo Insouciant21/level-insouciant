@@ -200,15 +200,28 @@ export async function renameMediaAsset(
 
 export async function deleteMediaAsset(
   id: string,
-  options?: { retry?: boolean }
-): Promise<{ assetId: string; status: string; affectedArticleCount: number }> {
-  const retry = options?.retry ? "?retry=1" : ""
+  options?: { retry?: boolean; purge?: boolean }
+): Promise<{
+  assetId: string
+  status: string
+  affectedArticleCount: number
+  cachePurged?: boolean | null
+  pendingReferenceCleanup?: boolean
+}> {
+  const params = new URLSearchParams()
+  if (options?.retry) params.set("retry", "1")
+  if (options?.purge) params.set("purge", "1")
+  const qs = params.toString()
   const response = await fetch(
-    `/api/admin/media/${encodeURIComponent(id)}${retry}`,
+    `/api/admin/media/${encodeURIComponent(id)}${qs ? `?${qs}` : ""}`,
     { method: "DELETE" }
   )
 
   return parseResponse(response)
+}
+
+export async function purgeMediaAsset(id: string) {
+  return deleteMediaAsset(id, { purge: true })
 }
 
 export async function retryMediaAssetDeletion(id: string) {

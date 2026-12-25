@@ -1,11 +1,14 @@
-import type {
-  Article,
-  MediaAsset as MediaAssetRecord,
-  MediaAssetStatus,
-  MediaProvider,
+import {
   Prisma,
+  type Article,
+  type MediaAsset as MediaAssetRecord,
+  type MediaAssetStatus,
+  type MediaProvider,
 } from "@prisma/client"
-import { uploadDirectBytes } from "@level-insouciant/media-client"
+import {
+  MediaServiceError,
+  uploadDirectBytes,
+} from "@level-insouciant/media-client"
 
 import {
   buildSearchDocument,
@@ -19,9 +22,16 @@ import {
 import { prisma } from "@/lib/prisma"
 import { invalidatePublicPages } from "@/server/public-page-cache"
 import { canonicalizeAssetUrl } from "@/lib/media/reference-sync"
-import { removeImageReferences } from "@/lib/media/references"
+import {
+  articleForMediaSelect,
+  buildArticleRewrites,
+  finalizeRemotePurgedAsset,
+  isPrismaRecordNotFound,
+  isRetryableTransactionConflict,
+} from "@/lib/media/purge-cleanup"
 import {
   normalizeMediaServiceError,
+  REMOTE_DELETING_LEASE_MS,
   syncRemoteMediaChanges,
   upsertProjectedMediaAsset,
 } from "@/lib/media/remote-sync"
@@ -88,43 +98,9 @@ export type DeleteMediaResult = {
   assetId: string
   status: "DELETED" | "DELETE_FAILED" | "TRASHED"
   affectedArticleCount: number
+  cachePurged?: boolean | null
+  pendingReferenceCleanup?: boolean
 }
-
-type ArticleForMedia = Pick<
-  Article,
-  | "id"
-  | "slug"
-  | "title"
-  | "desc"
-  | "category"
-  | "tags"
-  | "content"
-  | "cover"
-  | "draft"
-  | "publishedAt"
-> & {
-  version?: string
-}
-
-type ArticleRewrite = {
-  article: ArticleForMedia
-  content: string
-  cover: string | null
-}
-
-const articleForMediaSelect = {
-  id: true,
-  version: true,
-  slug: true,
-  title: true,
-  desc: true,
-  category: true,
-  tags: true,
-  content: true,
-  cover: true,
-  draft: true,
-  publishedAt: true,
-} as const
 
 const localListableAssetStatuses: MediaAssetStatus[] = [
   "ACTIVE",
@@ -221,9 +197,27 @@ export async function listMediaAssets(
       : localListableAssetStatuses
 
   const where: Prisma.MediaAssetWhereInput = {
-    status: {
-      in: listableStatuses,
-    },
+    ...(backend === "remote"
+      ? {
+          OR: [
+            {
+              status: {
+                in: listableStatuses,
+              },
+            },
+            {
+              status: "DELETED",
+              articleReferences: {
+                some: {},
+              },
+            },
+          ],
+        }
+      : {
+          status: {
+            in: listableStatuses,
+          },
+        }),
     ...(normalizedQuery
       ? {
           displayName: {
@@ -480,87 +474,412 @@ export async function restoreMediaAsset(
     throw normalizeMediaServiceError(error)
   }
 
-  return prisma.$transaction(async (tx) => {
-    const record = await upsertProjectedMediaAsset(tx, remoteAsset)
-    if (!record) {
-      throw new Error("MEDIA_ASSET_NOT_FOUND")
-    }
-    const linkedCount = await tx.articleMediaReference.count({
-      where: { mediaAssetId: record.id },
+  return runWithConflictRetry(() =>
+    prisma.$transaction(async (tx) => {
+      const record = await upsertProjectedMediaAsset(tx, remoteAsset)
+      if (!record) {
+        throw new Error("MEDIA_ASSET_NOT_FOUND")
+      }
+      const linkedCount = await tx.articleMediaReference.count({
+        where: { mediaAssetId: record.id },
+      })
+      return toMediaAssetSummary(record, linkedCount)
     })
-    return toMediaAssetSummary(record, linkedCount)
-  })
+  )
 }
 
-async function buildArticleRewrites(
-  asset: MediaAssetRecord,
-  articles: ArticleForMedia[]
-): Promise<ArticleRewrite[]> {
-  return articles.flatMap((article) => {
-    let rewrittenContent: string
+function normalizePurgeWorkerError(error: unknown): Error {
+  if (
+    error instanceof MediaServiceError &&
+    (error.status === 401 ||
+      error.status === 403 ||
+      error.code === "AUTH_REQUIRED" ||
+      error.code === "FORBIDDEN" ||
+      error.code === "MEDIA_PURGE_FORBIDDEN")
+  ) {
+    return new Error("MEDIA_PURGE_FORBIDDEN")
+  }
+  return normalizeMediaServiceError(error)
+}
 
+async function runWithConflictRetry<T>(
+  work: () => Promise<T>,
+  maxAttempts = 3
+): Promise<T> {
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
-      rewrittenContent = removeImageReferences(
-        article.content,
-        asset.publicUrl
-      ).source
-    } catch {
-      throw new Error("MEDIA_REFERENCE_REWRITE_FAILED")
+      return await work()
+    } catch (error) {
+      if (isRetryableTransactionConflict(error) && attempt < maxAttempts - 1) {
+        continue
+      }
+      throw error
     }
-
-    const coverMatches =
-      article.cover !== null &&
-      canonicalizeAssetUrl(article.cover) ===
-        canonicalizeAssetUrl(asset.publicUrl)
-
-    if (rewrittenContent === article.content && !coverMatches) {
-      return []
-    }
-
-    return [
-      {
-        article,
-        content: rewrittenContent,
-        cover: coverMatches ? null : article.cover,
-      },
-    ]
-  })
+  }
+  throw new Error("MEDIA_REQUEST_FAILED")
 }
 
-function isPrismaRecordNotFound(error: unknown): boolean {
+/**
+ * Simple conservative guard for drafts whose MDX failed to parse
+ * (`mediaReferencesIncomplete = true`): blocks permanent deletion if the cover
+ * matches, the raw draft text contains the canonical/raw URL, or any HTTP(S)
+ * URL token in the draft canonicalizes to the asset URL (covering uppercase
+ * scheme/host and default `:80`/`:443` port variants). Intentionally accepts
+ * false positives on code snippets until the draft is fixed.
+ */
+function incompleteDraftReferencesUrl(
+  draft: { content: string; cover: string | null },
+  canonicalUrl: string,
+  rawPublicUrl?: string
+): boolean {
+  if (
+    draft.cover !== null &&
+    canonicalizeAssetUrl(draft.cover) === canonicalUrl
+  ) {
+    return true
+  }
+  const lowerContent = draft.content.toLowerCase()
+  if (lowerContent.includes(canonicalUrl.toLowerCase())) {
+    return true
+  }
+  const trimmedRaw = rawPublicUrl?.trim()
+  if (trimmedRaw && lowerContent.includes(trimmedRaw.toLowerCase())) {
+    return true
+  }
+  if (/^https?:\/\//i.test(canonicalUrl)) {
+    const httpUrlRe = /https?:\/\/[^\s"'<>)\]`]+/gi
+    let match: RegExpExecArray | null
+    while ((match = httpUrlRe.exec(draft.content)) !== null) {
+      if (canonicalizeAssetUrl(match[0]) === canonicalUrl) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+async function assertNoBlockingIncompleteDrafts(
+  tx: Prisma.TransactionClient,
+  canonicalUrl: string,
+  rawPublicUrl: string,
+  errorCode: string
+): Promise<void> {
+  const txOptional = tx as Prisma.TransactionClient & {
+    article?: Prisma.TransactionClient["article"]
+  }
+  if (!txOptional.article?.findMany) return
+
+  const incompleteDrafts = await txOptional.article.findMany({
+    where: { mediaReferencesIncomplete: true },
+    select: { id: true, content: true, cover: true },
+  })
+  for (const draft of incompleteDrafts ?? []) {
+    if (incompleteDraftReferencesUrl(draft, canonicalUrl, rawPublicUrl)) {
+      throw new Error(errorCode)
+    }
+  }
+}
+
+function isExplicitPreR2PurgeRejection(code: string): boolean {
   return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    (error as { code?: unknown }).code === "P2025"
+    code === "MEDIA_PURGE_FORBIDDEN" ||
+    code === "MEDIA_ASSET_VERSION_CONFLICT" ||
+    code === "MEDIA_ASSET_NOT_AVAILABLE"
   )
 }
 
 export async function deleteMediaAsset(
   id: string,
-  editorUserId: string
+  editorUserId: string,
+  options?: { purge?: boolean }
 ): Promise<DeleteMediaResult> {
   if (getMediaBackendMode() === "remote") {
-    // PR 3 safe non-destructive default during cutover: move asset to remote trash
-    // while keeping original R2 URL and article references intact.
-    // Protected permanent purge is wired in PR 4.
     const client = getRemoteMediaClient()
+
+    if (!options?.purge) {
+      let remoteAsset
+      try {
+        remoteAsset = await client.trashAsset(id)
+      } catch (error) {
+        throw normalizeMediaServiceError(error)
+      }
+
+      await runWithConflictRetry(() =>
+        prisma.$transaction(async (tx) => {
+          await upsertProjectedMediaAsset(tx, remoteAsset)
+        })
+      )
+
+      return {
+        assetId: id,
+        status: "TRASHED",
+        affectedArticleCount: 0,
+      }
+    }
+
+    // Protected permanent purge protocol:
+    // 1. Re-fetch authoritative remote state and require TRASHED / PURGE_FAILED.
     let remoteAsset
     try {
-      remoteAsset = await client.trashAsset(id)
+      remoteAsset = await client.getAsset(id)
     } catch (error) {
-      throw normalizeMediaServiceError(error)
+      throw normalizePurgeWorkerError(error)
     }
+
+    if (remoteAsset.status === "DELETED") {
+      const projectedDeleted = await runWithConflictRetry(() =>
+        prisma.$transaction(async (tx) =>
+          upsertProjectedMediaAsset(tx, remoteAsset)
+        )
+      )
+      if (!projectedDeleted) {
+        return {
+          assetId: id,
+          status: "DELETED",
+          affectedArticleCount: 0,
+        }
+      }
+      return finalizeRemotePurgedAsset({
+        id,
+        asset: projectedDeleted,
+        expectedVersion: Math.max(
+          projectedDeleted.remoteVersion,
+          remoteAsset.version - 1
+        ),
+        claimTime: null,
+        editorUserId,
+      })
+    }
+
+    if (remoteAsset.status === "ACTIVE") {
+      throw new Error("MEDIA_ASSET_NOT_TRASHED")
+    }
+
+    if (
+      remoteAsset.status !== "TRASHED" &&
+      remoteAsset.status !== "PURGE_FAILED"
+    ) {
+      throw new Error("MEDIA_ASSET_NOT_AVAILABLE")
+    }
+
+    // 2. Project authoritative remote state locally.
+    const projectedAsset = await runWithConflictRetry(() =>
+      prisma.$transaction(async (tx) =>
+        upsertProjectedMediaAsset(tx, remoteAsset)
+      )
+    )
+    if (!projectedAsset) {
+      throw new Error("MEDIA_ASSET_NOT_FOUND")
+    }
+
+    const claimNow = new Date()
+    const staleCutoff = new Date(claimNow.getTime() - REMOTE_DELETING_LEASE_MS)
+    if (projectedAsset.status === "DELETED") {
+      return finalizeRemotePurgedAsset({
+        id,
+        asset: projectedAsset,
+        expectedVersion: Math.max(
+          projectedAsset.remoteVersion,
+          remoteAsset.version - 1
+        ),
+        claimTime: null,
+        editorUserId,
+      })
+    }
+    if (projectedAsset.status === "ACTIVE") {
+      throw new Error("MEDIA_ASSET_NOT_TRASHED")
+    }
+    if (projectedAsset.remoteVersion !== remoteAsset.version) {
+      throw new Error("MEDIA_ASSET_VERSION_CONFLICT")
+    }
+    if (
+      projectedAsset.status === "DELETING" &&
+      projectedAsset.updatedAt > staleCutoff
+    ) {
+      throw new Error("MEDIA_ASSET_NOT_AVAILABLE")
+    }
+
+    // 3. Validate all linked articles can be rewritten BEFORE claiming or calling Worker.
+    const linkedArticles = await prisma.article.findMany({
+      where: {
+        mediaReferences: {
+          some: {
+            mediaAssetId: id,
+          },
+        },
+      },
+      select: articleForMediaSelect,
+    })
+    await buildArticleRewrites(projectedAsset, linkedArticles)
+    const expectedArticleIds = new Set(linkedArticles.map((a) => a.id))
+    const expectedVersionByArticleId = new Map(
+      linkedArticles.map((a) => [a.id, a.version])
+    )
+    const canonicalUrl = canonicalizeAssetUrl(projectedAsset.publicUrl)
+    const urlCandidates = canonicalUrl.endsWith("://")
+      ? [canonicalUrl]
+      : [canonicalUrl, `${canonicalUrl}/`]
+
+    // 4. Lock-first protocol: claim local projection -> DELETING bound to
+    //    remoteAsset.version, verify references & incomplete drafts, WITHOUT
+    //    modifying articles until Worker confirms DELETED.
+    const claimTime = new Date()
+    const claimStaleCutoff = new Date(
+      claimTime.getTime() - REMOTE_DELETING_LEASE_MS
+    )
 
     await prisma.$transaction(async (tx) => {
-      await upsertProjectedMediaAsset(tx, remoteAsset)
+      const txMedia = tx.mediaAsset as typeof tx.mediaAsset & {
+        updateMany?: typeof tx.mediaAsset.updateMany
+      }
+      if (typeof txMedia.updateMany === "function") {
+        const claimed = await txMedia.updateMany({
+          where: {
+            id,
+            remoteVersion: remoteAsset.version,
+            OR: [
+              { status: { in: ["TRASHED", "DELETE_FAILED"] } },
+              {
+                status: "DELETING",
+                updatedAt: { lte: claimStaleCutoff },
+              },
+            ],
+          },
+          data: { status: "DELETING", updatedAt: claimTime },
+        })
+        if (claimed.count === 0) {
+          throw new Error("MEDIA_ASSET_VERSION_CONFLICT")
+        }
+      } else {
+        await tx.mediaAsset.update({
+          where: { id },
+          data: { status: "DELETING", updatedAt: claimTime },
+        })
+      }
+
+      const txWithOptional = tx as Prisma.TransactionClient & {
+        articleMediaReference?: Prisma.TransactionClient["articleMediaReference"]
+        unresolvedMediaReference?: Prisma.TransactionClient["unresolvedMediaReference"]
+        article?: Prisma.TransactionClient["article"]
+      }
+
+      if (txWithOptional.articleMediaReference?.findMany) {
+        const currentRefs =
+          await txWithOptional.articleMediaReference.findMany({
+            where: { mediaAssetId: id },
+            select: { articleId: true },
+          })
+        for (const ref of currentRefs) {
+          if (!expectedArticleIds.has(ref.articleId)) {
+            throw new Error("ARTICLE_VERSION_CONFLICT")
+          }
+        }
+        if (currentRefs.length > 0 && txWithOptional.article?.findMany) {
+          const currentLinked = await txWithOptional.article.findMany({
+            where: { id: { in: currentRefs.map((ref) => ref.articleId) } },
+            select: articleForMediaSelect,
+          })
+          for (const currentArticle of currentLinked ?? []) {
+            const expectedVersion = expectedVersionByArticleId.get(
+              currentArticle.id
+            )
+            if (
+              typeof expectedVersion === "string" &&
+              currentArticle.version !== expectedVersion
+            ) {
+              await buildArticleRewrites(projectedAsset, [currentArticle])
+            }
+          }
+        }
+      }
+
+      if (txWithOptional.unresolvedMediaReference?.findMany) {
+        const unresolved =
+          await txWithOptional.unresolvedMediaReference.findMany({
+            where: { publicUrl: { in: urlCandidates } },
+            select: { id: true },
+            take: 1,
+          })
+        if (unresolved.length > 0) {
+          throw new Error("ARTICLE_VERSION_CONFLICT")
+        }
+      }
+
+      await assertNoBlockingIncompleteDrafts(
+        tx,
+        canonicalUrl,
+        projectedAsset.publicUrl,
+        "MEDIA_REFERENCE_REWRITE_FAILED"
+      )
     })
 
-    return {
-      assetId: id,
-      status: "TRASHED",
-      affectedArticleCount: 0,
+    // 5. Execute guarded remote purge with expectedVersion BEFORE touching articles.
+    let purgeRes: {
+      assetId: string
+      status: "DELETED"
+      cachePurged?: boolean | null
     }
+    try {
+      purgeRes = await client.purgeAsset(id, remoteAsset.version)
+    } catch (error) {
+      const normalized = normalizePurgeWorkerError(error)
+      const preR2Rejected = isExplicitPreR2PurgeRejection(normalized.message)
+      const revertTargetStatus: MediaAssetStatus = preR2Rejected
+        ? projectedAsset.status === "DELETE_FAILED"
+          ? "DELETE_FAILED"
+          : "TRASHED"
+        : "DELETE_FAILED"
+
+      const reverted = await prisma.mediaAsset.updateMany({
+        where: {
+          id,
+          status: "DELETING",
+          remoteVersion: remoteAsset.version,
+          updatedAt: claimTime,
+        },
+        data: { status: revertTargetStatus },
+      })
+
+      if (reverted.count === 0) {
+        const latest = await prisma.mediaAsset.findUnique({ where: { id } })
+        if (latest?.status === "DELETED") {
+          return finalizeRemotePurgedAsset({
+            id,
+            asset: latest,
+            expectedVersion: remoteAsset.version,
+            claimTime: null,
+            editorUserId,
+          })
+        }
+        if (
+          latest &&
+          (latest.status === "ACTIVE" ||
+            latest.remoteVersion > remoteAsset.version)
+        ) {
+          throw new Error("MEDIA_ASSET_VERSION_CONFLICT")
+        }
+      }
+
+      if (preR2Rejected) {
+        throw normalized
+      }
+
+      return {
+        assetId: id,
+        status: "DELETE_FAILED",
+        affectedArticleCount: 0,
+      }
+    }
+
+    // 6. Worker confirmed DELETED: rewrite linked articles and mark DELETED tombstone.
+    return finalizeRemotePurgedAsset({
+      id,
+      asset: projectedAsset,
+      expectedVersion: remoteAsset.version,
+      claimTime,
+      editorUserId,
+      cachePurged: purgeRes.cachePurged ?? null,
+    })
   }
 
   const asset = await prisma.mediaAsset.findUnique({
@@ -595,11 +914,6 @@ export async function deleteMediaAsset(
       data: { status: "DELETING" },
     })
 
-    // Guard against new article references created concurrently after the initial read.
-    // Because syncArticleMediaReferences locks MediaAsset FOR SHARE before reading status
-    // and inserting ArticleMediaReference, and the UPDATE above acquires an exclusive row
-    // lock on MediaAsset, any article save that read ACTIVE before this UPDATE has already
-    // committed its ArticleMediaReference and is guaranteed visible here.
     const txWithOptionalFind = tx as Prisma.TransactionClient & {
       articleMediaReference?: Prisma.TransactionClient["articleMediaReference"]
       unresolvedMediaReference?: Prisma.TransactionClient["unresolvedMediaReference"]
@@ -701,10 +1015,253 @@ export async function deleteMediaAsset(
 }
 
 export async function retryMediaAssetDeletion(
-  id: string
+  id: string,
+  editorUserId?: string
 ): Promise<DeleteMediaResult> {
-  if (getMediaBackendMode() === "remote") {
-    throw new Error("MEDIA_ASSET_NOT_RETRYABLE")
+  const backend = getMediaBackendMode()
+
+  if (backend === "remote") {
+    const client = getRemoteMediaClient()
+
+    const asset = await prisma.mediaAsset.findUnique({
+      where: { id },
+    })
+    if (!asset) {
+      throw new Error("MEDIA_ASSET_NOT_FOUND")
+    }
+
+    const canonicalUrl = canonicalizeAssetUrl(asset.publicUrl)
+    const urlCandidates = canonicalUrl.endsWith("://")
+      ? [canonicalUrl]
+      : [canonicalUrl, `${canonicalUrl}/`]
+
+    if (asset.status === "DELETED") {
+      return finalizeRemotePurgedAsset({
+        id,
+        asset,
+        expectedVersion: asset.remoteVersion,
+        claimTime: null,
+        editorUserId: editorUserId ?? null,
+        requirePendingReferences: true,
+      })
+    }
+
+    const nowCheck = new Date()
+    const staleCutoff = new Date(nowCheck.getTime() - REMOTE_DELETING_LEASE_MS)
+    const isRetryableLocalStatus =
+      asset.status === "DELETE_FAILED" ||
+      (asset.status === "DELETING" && asset.updatedAt <= staleCutoff)
+    if (!isRetryableLocalStatus) {
+      throw new Error("MEDIA_ASSET_NOT_RETRYABLE")
+    }
+
+    let remoteAsset
+    try {
+      remoteAsset = await client.getAsset(id)
+    } catch (error) {
+      throw normalizePurgeWorkerError(error)
+    }
+
+    if (remoteAsset.status === "DELETED") {
+      const projectedDeleted = await runWithConflictRetry(() =>
+        prisma.$transaction(async (tx) =>
+          upsertProjectedMediaAsset(tx, remoteAsset)
+        )
+      )
+      return finalizeRemotePurgedAsset({
+        id,
+        asset: projectedDeleted ?? asset,
+        expectedVersion: Math.max(asset.remoteVersion, remoteAsset.version - 1),
+        claimTime: null,
+        editorUserId: editorUserId ?? null,
+      })
+    }
+
+    if (
+      remoteAsset.status !== "TRASHED" &&
+      remoteAsset.status !== "PURGE_FAILED" &&
+      remoteAsset.status !== "PURGING"
+    ) {
+      if (
+        remoteAsset.status === "ACTIVE" &&
+        remoteAsset.version > asset.remoteVersion
+      ) {
+        await prisma.$transaction(async (tx) => {
+          await upsertProjectedMediaAsset(tx, remoteAsset)
+        })
+      }
+      throw new Error("MEDIA_ASSET_NOT_RETRYABLE")
+    }
+
+    if (remoteAsset.version !== asset.remoteVersion) {
+      await runWithConflictRetry(() =>
+        prisma.$transaction(async (tx) => {
+          await upsertProjectedMediaAsset(tx, remoteAsset)
+        })
+      )
+      throw new Error("MEDIA_ASSET_VERSION_CONFLICT")
+    }
+
+    const linkedArticles = await prisma.article.findMany({
+      where: {
+        mediaReferences: {
+          some: {
+            mediaAssetId: id,
+          },
+        },
+      },
+      select: articleForMediaSelect,
+    })
+    await buildArticleRewrites(asset, linkedArticles)
+    const expectedArticleIds = new Set(linkedArticles.map((a) => a.id))
+    const expectedVersionByArticleId = new Map(
+      linkedArticles.map((a) => [a.id, a.version])
+    )
+
+    const claimTime = new Date()
+    const claimStaleCutoff = new Date(
+      claimTime.getTime() - REMOTE_DELETING_LEASE_MS
+    )
+
+    await prisma.$transaction(async (tx) => {
+      const txMedia = tx.mediaAsset as typeof tx.mediaAsset & {
+        updateMany?: typeof tx.mediaAsset.updateMany
+      }
+      if (typeof txMedia.updateMany === "function") {
+        const claimed = await txMedia.updateMany({
+          where: {
+            id,
+            remoteVersion: remoteAsset.version,
+            OR: [
+              { status: "DELETE_FAILED" },
+              {
+                status: "DELETING",
+                updatedAt: { lte: claimStaleCutoff },
+              },
+            ],
+          },
+          data: { status: "DELETING", updatedAt: claimTime },
+        })
+        if (claimed.count === 0) {
+          throw new Error("MEDIA_ASSET_VERSION_CONFLICT")
+        }
+      } else {
+        await tx.mediaAsset.update({
+          where: { id },
+          data: { status: "DELETING", updatedAt: claimTime },
+        })
+      }
+
+      const txOptional = tx as Prisma.TransactionClient & {
+        articleMediaReference?: Prisma.TransactionClient["articleMediaReference"]
+        unresolvedMediaReference?: Prisma.TransactionClient["unresolvedMediaReference"]
+        article?: Prisma.TransactionClient["article"]
+      }
+
+      if (txOptional.articleMediaReference?.findMany) {
+        const currentRefs = await txOptional.articleMediaReference.findMany({
+          where: { mediaAssetId: id },
+          select: { articleId: true },
+        })
+        for (const ref of currentRefs) {
+          if (!expectedArticleIds.has(ref.articleId)) {
+            throw new Error("MEDIA_ASSET_IN_USE")
+          }
+        }
+        if (currentRefs.length > 0 && txOptional.article?.findMany) {
+          const currentLinked = await txOptional.article.findMany({
+            where: { id: { in: currentRefs.map((ref) => ref.articleId) } },
+            select: articleForMediaSelect,
+          })
+          for (const currentArticle of currentLinked ?? []) {
+            const expectedVersion = expectedVersionByArticleId.get(
+              currentArticle.id
+            )
+            if (
+              typeof expectedVersion === "string" &&
+              currentArticle.version !== expectedVersion
+            ) {
+              await buildArticleRewrites(asset, [currentArticle])
+            }
+          }
+        }
+      }
+
+      if (txOptional.unresolvedMediaReference?.count) {
+        const unresolvedCount = await txOptional.unresolvedMediaReference.count({
+          where: { publicUrl: { in: urlCandidates } },
+        })
+        if (unresolvedCount > 0) {
+          throw new Error("MEDIA_ASSET_IN_USE")
+        }
+      }
+
+      await assertNoBlockingIncompleteDrafts(
+        tx,
+        canonicalUrl,
+        asset.publicUrl,
+        "MEDIA_ASSET_IN_USE"
+      )
+    })
+
+    let purgeRes: {
+      assetId: string
+      status: "DELETED"
+      cachePurged?: boolean | null
+    }
+    try {
+      purgeRes = await client.purgeAsset(id, remoteAsset.version)
+    } catch (error) {
+      const normalized = normalizePurgeWorkerError(error)
+      const reverted = await prisma.mediaAsset.updateMany({
+        where: {
+          id,
+          status: "DELETING",
+          remoteVersion: remoteAsset.version,
+          updatedAt: claimTime,
+        },
+        data: { status: "DELETE_FAILED" },
+      })
+
+      if (reverted.count === 0) {
+        const latest = await prisma.mediaAsset.findUnique({ where: { id } })
+        if (latest?.status === "DELETED") {
+          return finalizeRemotePurgedAsset({
+            id,
+            asset: latest,
+            expectedVersion: remoteAsset.version,
+            claimTime: null,
+            editorUserId: editorUserId ?? null,
+          })
+        }
+        if (
+          latest &&
+          (latest.status === "ACTIVE" ||
+            latest.remoteVersion > remoteAsset.version)
+        ) {
+          throw new Error("MEDIA_ASSET_VERSION_CONFLICT")
+        }
+      }
+
+      if (isExplicitPreR2PurgeRejection(normalized.message)) {
+        throw normalized
+      }
+
+      return {
+        assetId: id,
+        status: "DELETE_FAILED",
+        affectedArticleCount: 0,
+      }
+    }
+
+    return finalizeRemotePurgedAsset({
+      id,
+      asset,
+      expectedVersion: remoteAsset.version,
+      claimTime,
+      editorUserId: editorUserId ?? null,
+      cachePurged: purgeRes.cachePurged ?? null,
+    })
   }
 
   const asset = await prisma.mediaAsset.findUnique({
