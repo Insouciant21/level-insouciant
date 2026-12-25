@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest"
 
 import {
   countImageReference,
+  extractFallbackImageReferences,
   extractImageReferences,
   hasMissingImageAlt,
   removeImageReferences,
@@ -87,5 +88,62 @@ describe("MDX image references", () => {
     expect(() => removeImageReferences(invalidMdx, firstImageUrl)).toThrow(
       "MEDIA_REFERENCE_REWRITE_FAILED"
     )
+  })
+
+  it("extracts and removes JSX <img>, reference-style Markdown images, and query-param URLs", () => {
+    const source = [
+      "Intro",
+      "",
+      `![RefImg][pic-1]`,
+      "",
+      `<img src="${firstImageUrl}?v=2" alt="jsx img" />`,
+      "",
+      `Inline <img src="${secondImageUrl}" alt="inline jsx" /> text`,
+      "",
+      `[pic-1]: ${firstImageUrl}`,
+    ].join("\n")
+
+    expect(extractImageReferences(source)).toEqual([
+      { url: firstImageUrl, count: 1 },
+      { url: `${firstImageUrl}?v=2`, count: 1 },
+      { url: secondImageUrl, count: 1 },
+    ])
+    expect(countImageReference(source, firstImageUrl)).toBe(2)
+
+    const removed = removeImageReferences(source, firstImageUrl)
+    expect(removed.removed).toBe(2)
+    expect(removed.source).not.toContain("![RefImg][pic-1]")
+    expect(removed.source).not.toContain(`<img src="${firstImageUrl}?v=2"`)
+    expect(removed.source).toContain(secondImageUrl)
+  })
+
+  it("extractFallbackImageReferences handles longer closing fences, blockquoted tilde fences, angle-bracket destinations with spaces, and reference-style images", () => {
+    const source = [
+      `<img src="${firstImageUrl}" alt="non-self-closing">`,
+      "",
+      "```md",
+      `![IgnoredInFence](https://cdn.example.com/in-fence.png)`,
+      "````",
+      "",
+      "> ~~~",
+      "> ![IgnoredInBlockquoteFence](https://cdn.example.com/in-quote-fence.png)",
+      "> ~~~",
+      "",
+      `![AfterLongFence](${secondImageUrl})`,
+      "",
+      `![RefAlt][hero-id]`,
+      `![hero-id][]`,
+      `![Spaced][spaced-id]`,
+      "",
+      `[hero-id]: https://cdn.example.com/images/hero.png`,
+      `[spaced-id]: <https://cdn.example.com/images/a b.png>`,
+    ].join("\n")
+
+    expect(extractFallbackImageReferences(source)).toEqual([
+      { url: firstImageUrl, count: 1 },
+      { url: secondImageUrl, count: 1 },
+      { url: "https://cdn.example.com/images/hero.png", count: 2 },
+      { url: "https://cdn.example.com/images/a b.png", count: 1 },
+    ])
   })
 })

@@ -48,7 +48,8 @@ export function App() {
   const [loading, setLoading] = useState(false)
   const [toast, setToast] = useState<string | null>(null)
 
-  const currentViewKey = `${tab}|${query}|${page}`
+  const effectiveQuery = tab === "library" ? query : ""
+  const currentViewKey = `${tab}|${effectiveQuery}|${page}`
   const requestIdRef = useRef(0)
   const abortControllerRef = useRef<AbortController | null>(null)
   const activeTabRef = useRef<TabKey>(tab)
@@ -81,14 +82,14 @@ export function App() {
     const controller = new AbortController()
     abortControllerRef.current = controller
     const reqId = ++requestIdRef.current
-    const viewKey = `${tab}|${query}|${page}`
+    const viewKey = `${tab}|${effectiveQuery}|${page}`
 
     setLoading(true)
     setLoadError(null)
     try {
       const res = await fetchAdminAssets(
         {
-          query,
+          query: effectiveQuery,
           status: tab === "trash" ? "trashed" : "active",
           page,
           pageSize: 24,
@@ -113,7 +114,7 @@ export function App() {
         setLoading(false)
       }
     }
-  }, [notify, page, query, tab])
+  }, [effectiveQuery, notify, page, tab])
 
   const loadAssetsRef = useRef(loadAssets)
   loadAssetsRef.current = loadAssets

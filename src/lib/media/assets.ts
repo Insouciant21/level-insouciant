@@ -5,15 +5,26 @@ import type {
   MediaProvider,
   Prisma,
 } from "@prisma/client"
+import { uploadDirectBytes } from "@level-insouciant/media-client"
 
 import {
   buildSearchDocument,
   createArticleRevisionSnapshot,
 } from "@/lib/content-search"
+import {
+  getMediaBackendMode,
+  getRemoteMediaClient,
+  type MediaBackendMode,
+} from "@/lib/media/config"
 import { prisma } from "@/lib/prisma"
 import { invalidatePublicPages } from "@/server/public-page-cache"
-import { normalizeAssetUrl } from "@/lib/media/reference-sync"
+import { canonicalizeAssetUrl } from "@/lib/media/reference-sync"
 import { removeImageReferences } from "@/lib/media/references"
+import {
+  normalizeMediaServiceError,
+  syncRemoteMediaChanges,
+  upsertProjectedMediaAsset,
+} from "@/lib/media/remote-sync"
 import {
   createObjectKey,
   getActiveMediaProvider,
@@ -29,6 +40,7 @@ export type MediaListQuery = {
   status?: MediaListStatus
   page?: number
   pageSize?: number
+  allowStaleCache?: boolean
 }
 
 export type MediaArticleReference = {
@@ -50,6 +62,8 @@ export type MediaAssetSummary = {
   mimeType: string
   sizeBytes: number
   status: string
+  remoteVersion?: number
+  trashedAt?: string | null
   createdAt: string
   updatedAt: string
   linkedArticleCount: number
@@ -65,11 +79,14 @@ export type MediaListResult = {
   pageSize: number
   total: number
   totalPages: number
+  backend?: MediaBackendMode
+  lastSyncedAt?: string | null
+  syncWarning?: string | null
 }
 
 export type DeleteMediaResult = {
   assetId: string
-  status: "DELETED" | "DELETE_FAILED"
+  status: "DELETED" | "DELETE_FAILED" | "TRASHED"
   affectedArticleCount: number
 }
 
@@ -85,7 +102,9 @@ type ArticleForMedia = Pick<
   | "cover"
   | "draft"
   | "publishedAt"
->
+> & {
+  version?: string
+}
 
 type ArticleRewrite = {
   article: ArticleForMedia
@@ -95,6 +114,7 @@ type ArticleRewrite = {
 
 const articleForMediaSelect = {
   id: true,
+  version: true,
   slug: true,
   title: true,
   desc: true,
@@ -106,7 +126,15 @@ const articleForMediaSelect = {
   publishedAt: true,
 } as const
 
-const listableAssetStatuses: MediaAssetStatus[] = ["ACTIVE", "DELETE_FAILED"]
+const localListableAssetStatuses: MediaAssetStatus[] = [
+  "ACTIVE",
+  "DELETE_FAILED",
+]
+const remoteListableAssetStatuses: MediaAssetStatus[] = [
+  "ACTIVE",
+  "TRASHED",
+  "DELETE_FAILED",
+]
 
 function toProviderKey(provider: MediaProvider): MediaProviderKey {
   const normalized = provider.toLowerCase()
@@ -118,11 +146,11 @@ function toProviderKey(provider: MediaProvider): MediaProviderKey {
   throw new Error("MEDIA_STORAGE_NOT_CONFIGURED")
 }
 
-function toMediaAssetSummary(
+export function toMediaAssetSummary(
   asset: MediaAssetRecord,
   linkedArticleCount: number
 ): MediaAssetSummary {
-  return {
+  const summary: MediaAssetSummary = {
     id: asset.id,
     displayName: asset.displayName,
     provider: toProviderKey(asset.provider),
@@ -136,6 +164,15 @@ function toMediaAssetSummary(
     updatedAt: asset.updatedAt.toISOString(),
     linkedArticleCount,
   }
+
+  if (typeof asset.remoteVersion === "number") {
+    summary.remoteVersion = asset.remoteVersion
+  }
+  if (asset.trashedAt !== undefined) {
+    summary.trashedAt = asset.trashedAt ? asset.trashedAt.toISOString() : null
+  }
+
+  return summary
 }
 
 function clampPage(value: number | undefined, fallback: number): number {
@@ -157,13 +194,35 @@ function clampPageSize(value: number | undefined): number {
 export async function listMediaAssets(
   query: MediaListQuery = {}
 ): Promise<MediaListResult> {
+  const backend = getMediaBackendMode()
+  let lastSyncedAt: string | null = null
+  let syncWarning: string | null = null
+
+  if (backend === "remote") {
+    try {
+      const syncResult = await syncRemoteMediaChanges()
+      lastSyncedAt = syncResult.lastSyncedAt
+    } catch (error) {
+      const normalized = normalizeMediaServiceError(error)
+      if (!query.allowStaleCache) {
+        throw normalized
+      }
+      syncWarning = normalized.message
+    }
+  }
+
   const normalizedQuery = query.query?.trim() ?? ""
   const status = query.status ?? "all"
   const page = clampPage(query.page, 1)
   const pageSize = clampPageSize(query.pageSize)
+  const listableStatuses =
+    backend === "remote"
+      ? remoteListableAssetStatuses
+      : localListableAssetStatuses
+
   const where: Prisma.MediaAssetWhereInput = {
     status: {
-      in: listableAssetStatuses,
+      in: listableStatuses,
     },
     ...(normalizedQuery
       ? {
@@ -217,6 +276,13 @@ export async function listMediaAssets(
     pageSize,
     total,
     totalPages: Math.max(1, Math.ceil(total / pageSize)),
+    ...(backend === "remote"
+      ? {
+          backend,
+          lastSyncedAt,
+          syncWarning,
+        }
+      : {}),
   }
 }
 
@@ -276,6 +342,43 @@ export async function createMediaAsset(input: {
     mimeType: input.file.type,
     sizeBytes: input.file.size,
   })
+
+  if (getMediaBackendMode() === "remote") {
+    const client = getRemoteMediaClient()
+    const bytes = new Uint8Array(await input.file.arrayBuffer())
+    try {
+      const session = await client.createUploadSession({
+        filename: input.file.name.trim(),
+        mimeType: contentType,
+        sizeBytes: bytes.byteLength,
+      })
+      if (!session.uploadToken) {
+        throw new Error("MEDIA_UPLOAD_CONFLICT")
+      }
+      const remoteAsset = await uploadDirectBytes({
+        uploadUrl: session.uploadUrl,
+        uploadToken: session.uploadToken,
+        body: bytes,
+        contentType,
+      })
+      const projected = await prisma.$transaction(async (tx) => {
+        const record = await upsertProjectedMediaAsset(tx, remoteAsset, {
+          uploadedByUserId: input.uploadedByUserId,
+        })
+        if (!record) {
+          throw new Error("MEDIA_REQUEST_FAILED")
+        }
+        const linkedCount = await tx.articleMediaReference.count({
+          where: { mediaAssetId: record.id },
+        })
+        return toMediaAssetSummary(record, linkedCount)
+      })
+      return projected
+    } catch (error) {
+      throw normalizeMediaServiceError(error)
+    }
+  }
+
   const objectKey = createObjectKey(input.file.name)
   const providerKey = getActiveMediaProvider()
   const storage = getObjectStorageProvider(providerKey)
@@ -314,6 +417,27 @@ export async function renameMediaAsset(
     throw new Error("INVALID_MEDIA_DISPLAY_NAME")
   }
 
+  if (getMediaBackendMode() === "remote") {
+    const client = getRemoteMediaClient()
+    let remoteAsset
+    try {
+      remoteAsset = await client.renameAsset(id, normalizedDisplayName)
+    } catch (error) {
+      throw normalizeMediaServiceError(error)
+    }
+
+    return prisma.$transaction(async (tx) => {
+      const record = await upsertProjectedMediaAsset(tx, remoteAsset)
+      if (!record) {
+        throw new Error("MEDIA_ASSET_NOT_FOUND")
+      }
+      const linkedCount = await tx.articleMediaReference.count({
+        where: { mediaAssetId: record.id },
+      })
+      return toMediaAssetSummary(record, linkedCount)
+    })
+  }
+
   const existing = await prisma.mediaAsset.findUnique({
     where: { id },
   })
@@ -341,6 +465,33 @@ export async function renameMediaAsset(
   return toMediaAssetSummary(asset, asset._count.articleReferences)
 }
 
+export async function restoreMediaAsset(
+  id: string
+): Promise<MediaAssetSummary> {
+  if (getMediaBackendMode() !== "remote") {
+    throw new Error("MEDIA_REMOTE_MODE_DISABLED")
+  }
+
+  const client = getRemoteMediaClient()
+  let remoteAsset
+  try {
+    remoteAsset = await client.restoreAsset(id)
+  } catch (error) {
+    throw normalizeMediaServiceError(error)
+  }
+
+  return prisma.$transaction(async (tx) => {
+    const record = await upsertProjectedMediaAsset(tx, remoteAsset)
+    if (!record) {
+      throw new Error("MEDIA_ASSET_NOT_FOUND")
+    }
+    const linkedCount = await tx.articleMediaReference.count({
+      where: { mediaAssetId: record.id },
+    })
+    return toMediaAssetSummary(record, linkedCount)
+  })
+}
+
 async function buildArticleRewrites(
   asset: MediaAssetRecord,
   articles: ArticleForMedia[]
@@ -359,7 +510,8 @@ async function buildArticleRewrites(
 
     const coverMatches =
       article.cover !== null &&
-      normalizeAssetUrl(article.cover) === normalizeAssetUrl(asset.publicUrl)
+      canonicalizeAssetUrl(article.cover) ===
+        canonicalizeAssetUrl(asset.publicUrl)
 
     if (rewrittenContent === article.content && !coverMatches) {
       return []
@@ -375,10 +527,42 @@ async function buildArticleRewrites(
   })
 }
 
+function isPrismaRecordNotFound(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: unknown }).code === "P2025"
+  )
+}
+
 export async function deleteMediaAsset(
   id: string,
   editorUserId: string
 ): Promise<DeleteMediaResult> {
+  if (getMediaBackendMode() === "remote") {
+    // PR 3 safe non-destructive default during cutover: move asset to remote trash
+    // while keeping original R2 URL and article references intact.
+    // Protected permanent purge is wired in PR 4.
+    const client = getRemoteMediaClient()
+    let remoteAsset
+    try {
+      remoteAsset = await client.trashAsset(id)
+    } catch (error) {
+      throw normalizeMediaServiceError(error)
+    }
+
+    await prisma.$transaction(async (tx) => {
+      await upsertProjectedMediaAsset(tx, remoteAsset)
+    })
+
+    return {
+      assetId: id,
+      status: "TRASHED",
+      affectedArticleCount: 0,
+    }
+  }
+
   const asset = await prisma.mediaAsset.findUnique({
     where: { id },
   })
@@ -403,32 +587,81 @@ export async function deleteMediaAsset(
   })
   const rewrites = await buildArticleRewrites(asset, linkedArticles)
 
+  const expectedArticleIds = new Set(linkedArticles.map((a) => a.id))
+
   await prisma.$transaction(async (tx) => {
     await tx.mediaAsset.update({
       where: { id },
       data: { status: "DELETING" },
     })
 
+    // Guard against new article references created concurrently after the initial read.
+    // Because syncArticleMediaReferences locks MediaAsset FOR SHARE before reading status
+    // and inserting ArticleMediaReference, and the UPDATE above acquires an exclusive row
+    // lock on MediaAsset, any article save that read ACTIVE before this UPDATE has already
+    // committed its ArticleMediaReference and is guaranteed visible here.
+    const txWithOptionalFind = tx as Prisma.TransactionClient & {
+      articleMediaReference?: Prisma.TransactionClient["articleMediaReference"]
+      unresolvedMediaReference?: Prisma.TransactionClient["unresolvedMediaReference"]
+    }
+    if (txWithOptionalFind.articleMediaReference?.findMany) {
+      const currentRefs = await txWithOptionalFind.articleMediaReference.findMany({
+        where: { mediaAssetId: id },
+        select: { articleId: true },
+      })
+      for (const ref of currentRefs) {
+        if (!expectedArticleIds.has(ref.articleId)) {
+          throw new Error("ARTICLE_VERSION_CONFLICT")
+        }
+      }
+    }
+    if (txWithOptionalFind.unresolvedMediaReference?.findMany) {
+      const canonical = canonicalizeAssetUrl(asset.publicUrl)
+      const candidates = canonical.endsWith("://")
+        ? [canonical]
+        : [canonical, `${canonical}/`]
+      const unresolved =
+        await txWithOptionalFind.unresolvedMediaReference.findMany({
+          where: { publicUrl: { in: candidates } },
+          select: { id: true },
+          take: 1,
+        })
+      if (unresolved.length > 0) {
+        throw new Error("ARTICLE_VERSION_CONFLICT")
+      }
+    }
+
     await tx.articleMediaReference.deleteMany({
       where: { mediaAssetId: id },
     })
 
     for (const rewrite of rewrites) {
-      const updated = await tx.article.update({
-        where: { id: rewrite.article.id },
-        data: {
-          content: rewrite.content,
-          cover: rewrite.cover,
-          searchDocument: buildSearchDocument({
-            title: rewrite.article.title,
-            desc: rewrite.article.desc,
-            category: rewrite.article.category,
-            tags: rewrite.article.tags,
+      const hasVersion = typeof rewrite.article.version === "string"
+      let updated: Article
+      try {
+        updated = await tx.article.update({
+          where: hasVersion
+            ? { id: rewrite.article.id, version: rewrite.article.version }
+            : { id: rewrite.article.id },
+          data: {
             content: rewrite.content,
-          }),
-          lastEditedByUserId: editorUserId,
-        },
-      })
+            cover: rewrite.cover,
+            searchDocument: buildSearchDocument({
+              title: rewrite.article.title,
+              desc: rewrite.article.desc,
+              category: rewrite.article.category,
+              tags: rewrite.article.tags,
+              content: rewrite.content,
+            }),
+            lastEditedByUserId: editorUserId,
+          },
+        })
+      } catch (error) {
+        if (isPrismaRecordNotFound(error)) {
+          throw new Error("ARTICLE_VERSION_CONFLICT", { cause: error })
+        }
+        throw error
+      }
 
       await createArticleRevisionSnapshot(
         tx,
@@ -470,6 +703,10 @@ export async function deleteMediaAsset(
 export async function retryMediaAssetDeletion(
   id: string
 ): Promise<DeleteMediaResult> {
+  if (getMediaBackendMode() === "remote") {
+    throw new Error("MEDIA_ASSET_NOT_RETRYABLE")
+  }
+
   const asset = await prisma.mediaAsset.findUnique({
     where: { id },
   })
@@ -480,6 +717,18 @@ export async function retryMediaAssetDeletion(
 
   if (asset.status !== "DELETE_FAILED") {
     throw new Error("MEDIA_ASSET_NOT_RETRYABLE")
+  }
+
+  const prismaWithRefs = prisma as typeof prisma & {
+    articleMediaReference?: typeof prisma.articleMediaReference
+  }
+  if (prismaWithRefs.articleMediaReference?.count) {
+    const activeRefs = await prismaWithRefs.articleMediaReference.count({
+      where: { mediaAssetId: id },
+    })
+    if (activeRefs > 0) {
+      throw new Error("MEDIA_ASSET_IN_USE")
+    }
   }
 
   const storage = getObjectStorageProvider(toProviderKey(asset.provider))

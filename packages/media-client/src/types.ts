@@ -73,6 +73,7 @@ export type UploadSessionStatus =
   | "PENDING"
   | "UPLOADING"
   | "COMPLETED"
+  | "CLEANUP_PENDING"
   | "FAILED"
   | "EXPIRED"
 

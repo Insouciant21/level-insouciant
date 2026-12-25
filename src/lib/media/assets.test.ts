@@ -401,4 +401,31 @@ describe("media asset service", () => {
     expect(prisma.$transaction).not.toHaveBeenCalled()
     expect(storageProvider.delete).not.toHaveBeenCalled()
   })
+
+  it("enforces Article.version optimistic lock when rewriting linked articles on delete", async () => {
+    const versionedArticle = {
+      ...article,
+      version: "11111111-1111-4111-8111-111111111111",
+    }
+    vi.mocked(prisma.mediaAsset.findUnique).mockResolvedValue(asset as never)
+    vi.mocked(prisma.article.findMany).mockResolvedValue([
+      versionedArticle,
+    ] as never)
+    tx.article.update.mockRejectedValueOnce(
+      Object.assign(new Error("Record to update not found"), { code: "P2025" })
+    )
+
+    await expect(deleteMediaAsset("asset-1", "admin-1")).rejects.toThrow(
+      "ARTICLE_VERSION_CONFLICT"
+    )
+    expect(tx.article.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          id: versionedArticle.id,
+          version: versionedArticle.version,
+        },
+      })
+    )
+    expect(storageProvider.delete).not.toHaveBeenCalled()
+  })
 })

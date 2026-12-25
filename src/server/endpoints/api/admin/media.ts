@@ -1,23 +1,6 @@
 import { getCurrentAdmin } from "@/lib/auth"
 import { createMediaAsset, listMediaAssets } from "@/lib/media/assets"
-
-function getServiceErrorResponse(error: unknown) {
-  const code = error instanceof Error ? error.message : "MEDIA_REQUEST_FAILED"
-
-  if (
-    code === "INVALID_MEDIA_FILE" ||
-    code === "MEDIA_FILE_TOO_LARGE" ||
-    code === "INVALID_MEDIA_TYPE"
-  ) {
-    return Response.json({ error: code }, { status: 400 })
-  }
-
-  if (code === "MEDIA_STORAGE_NOT_CONFIGURED") {
-    return Response.json({ error: code }, { status: 503 })
-  }
-
-  return Response.json({ error: "MEDIA_REQUEST_FAILED" }, { status: 500 })
-}
+import { getMediaServiceErrorResponse } from "@/server/endpoints/api/admin/media/error-response"
 
 function parseOptionalNumber(value: string | null): number | undefined {
   if (value === null || value.trim() === "") {
@@ -52,7 +35,7 @@ export async function GET(request: Request) {
 
     return Response.json(result)
   } catch (error) {
-    return getServiceErrorResponse(error)
+    return getMediaServiceErrorResponse(error)
   }
 }
 
@@ -88,6 +71,6 @@ export async function POST(request: Request) {
 
     return Response.json(asset, { status: 201 })
   } catch (error) {
-    return getServiceErrorResponse(error)
+    return getMediaServiceErrorResponse(error)
   }
 }

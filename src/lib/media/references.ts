@@ -1,3 +1,6 @@
+import remarkGfm from "remark-gfm"
+import remarkParse from "remark-parse"
+import { unified } from "unified"
 import { parseMdxTree } from "@/lib/mdx"
 import { visit } from "unist-util-visit"
 
@@ -11,28 +14,57 @@ type MdxPosition = {
   end: { offset?: number }
 }
 
+type MdxJsxAttribute = {
+  type: string
+  name?: string
+  value?: unknown
+}
+
 type MdxNode = {
   type: string
   url?: string
   alt?: string | null
+  identifier?: string
+  name?: string
+  value?: string
+  attributes?: MdxJsxAttribute[]
   children?: MdxNode[]
   position?: MdxPosition
 }
 
-function visitImageNodes(
-  tree: MdxNode,
-  visitor: (node: MdxNode, parent: MdxNode | undefined) => void
-) {
-  visit(tree as never, "image", ((
-    node: unknown,
-    _index: number | undefined,
-    parent: unknown
-  ) => {
-    visitor(node as MdxNode, parent as MdxNode | undefined)
-  }) as never)
+const HTML_IMG_SRC_RE =
+  /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi
+
+const commonMarkFallbackParser = unified().use(remarkParse).use(remarkGfm)
+
+/**
+ * Fallback scanner used ONLY when full MDX parsing fails (e.g., non-self-closing
+ * HTML `<img src="...">` tags or unfinished draft syntax). Uses CommonMark + GFM
+ * (`remark-parse`, without `remark-mdx`) so fenced/blockquote/indented code blocks,
+ * inline code spans, angle-bracket URLs with spaces, reference-style images, and
+ * raw HTML `<img>` nodes are all parsed per CommonMark spec without throwing.
+ */
+export function extractFallbackImageReferences(source: string): MediaReference[] {
+  const tree = commonMarkFallbackParser.parse(source) as MdxNode
+  const definitions = collectDefinitions(tree)
+  const references = new Map<string, MediaReference>()
+
+  visitAllNodes(tree, (node) => {
+    const urls = getNodeImageUrls(node, definitions)
+    for (const url of urls) {
+      const reference = references.get(url)
+      if (reference) {
+        reference.count += 1
+      } else {
+        references.set(url, { url, count: 1 })
+      }
+    }
+  })
+
+  return [...references.values()]
 }
 
-function normalizeReferenceUrl(url: string): string {
+export function normalizeReferenceUrl(url: string): string {
   const trimmed = url.trim()
 
   if (trimmed.endsWith("://")) {
@@ -42,12 +74,116 @@ function normalizeReferenceUrl(url: string): string {
   return trimmed.replace(/([^:])\/+$/, "$1")
 }
 
+export function canonicalizeReferenceUrl(url: string): string {
+  const normalized = normalizeReferenceUrl(url)
+  if (!normalized || normalized.endsWith("://")) {
+    return normalized
+  }
+
+  const queryOrHashIndex = normalized.search(/[?#]/)
+  if (queryOrHashIndex === -1) {
+    return normalized
+  }
+
+  return normalizeReferenceUrl(normalized.slice(0, queryOrHashIndex))
+}
+
 function parseMdx(source: string): MdxNode {
   try {
     return parseMdxTree(source) as MdxNode
   } catch {
     throw new Error("MEDIA_REFERENCE_PARSE_FAILED")
   }
+}
+
+function collectDefinitions(tree: MdxNode): Map<string, string> {
+  const definitions = new Map<string, string>()
+
+  visit(tree as never, "definition", ((node: unknown) => {
+    const def = node as MdxNode
+    if (typeof def.identifier === "string" && typeof def.url === "string") {
+      const key = def.identifier.trim().toLowerCase()
+      if (key && !definitions.has(key)) {
+        definitions.set(key, def.url)
+      }
+    }
+  }) as never)
+
+  return definitions
+}
+
+function getJsxImgSrc(node: MdxNode): string | null {
+  if (
+    (node.type !== "mdxJsxFlowElement" && node.type !== "mdxJsxTextElement") ||
+    typeof node.name !== "string" ||
+    node.name.toLowerCase() !== "img" ||
+    !Array.isArray(node.attributes)
+  ) {
+    return null
+  }
+
+  for (const attr of node.attributes) {
+    if (
+      attr.type === "mdxJsxAttribute" &&
+      attr.name === "src" &&
+      typeof attr.value === "string" &&
+      attr.value.trim()
+    ) {
+      return attr.value.trim()
+    }
+  }
+
+  return null
+}
+
+function getNodeImageUrls(
+  node: MdxNode,
+  definitions: Map<string, string>
+): string[] {
+  if (node.type === "image" && typeof node.url === "string") {
+    return [node.url]
+  }
+
+  if (
+    node.type === "imageReference" &&
+    typeof node.identifier === "string"
+  ) {
+    const resolved = definitions.get(node.identifier.trim().toLowerCase())
+    return resolved ? [resolved] : []
+  }
+
+  const jsxSrc = getJsxImgSrc(node)
+  if (jsxSrc) {
+    return [jsxSrc]
+  }
+
+  if (node.type === "html" && typeof node.value === "string") {
+    const urls: string[] = []
+    HTML_IMG_SRC_RE.lastIndex = 0
+    let match: RegExpExecArray | null
+    while ((match = HTML_IMG_SRC_RE.exec(node.value)) !== null) {
+      const src = (match[1] ?? match[2] ?? match[3] ?? "").trim()
+      if (src) {
+        urls.push(src)
+      }
+    }
+    return urls
+  }
+
+  return []
+}
+
+function visitAllNodes(
+  tree: MdxNode,
+  visitor: (node: MdxNode, parent: MdxNode | undefined) => void
+) {
+  visit(tree as never, ((
+    node: unknown,
+    _index: number | undefined,
+    parent: unknown
+  ) => {
+    visitor(node as MdxNode, parent as MdxNode | undefined)
+  }) as never)
 }
 
 function getOffsets(node: MdxNode): { start: number; end: number } {
@@ -112,42 +248,61 @@ function getStandaloneParagraphRange(
   return { start, end }
 }
 
-function isTargetImage(node: MdxNode, normalizedUrl: string): boolean {
-  return (
-    node.type === "image" &&
-    typeof node.url === "string" &&
-    normalizeReferenceUrl(node.url) === normalizedUrl
-  )
+function matchesTargetUrl(candidateUrl: string, targetCanonical: string): boolean {
+  return canonicalizeReferenceUrl(candidateUrl) === targetCanonical
+}
+
+function isRemovableTargetNode(
+  node: MdxNode,
+  definitions: Map<string, string>,
+  targetCanonical: string
+): boolean {
+  if (node.type === "image" && typeof node.url === "string") {
+    return matchesTargetUrl(node.url, targetCanonical)
+  }
+
+  if (
+    node.type === "imageReference" &&
+    typeof node.identifier === "string"
+  ) {
+    const resolved = definitions.get(node.identifier.trim().toLowerCase())
+    return resolved ? matchesTargetUrl(resolved, targetCanonical) : false
+  }
+
+  const jsxSrc = getJsxImgSrc(node)
+  if (jsxSrc) {
+    return matchesTargetUrl(jsxSrc, targetCanonical)
+  }
+
+  return false
 }
 
 export function extractImageReferences(source: string): MediaReference[] {
   const tree = parseMdx(source)
+  const definitions = collectDefinitions(tree)
   const references = new Map<string, MediaReference>()
 
-  visitImageNodes(tree, (imageNode) => {
-    if (typeof imageNode.url !== "string") {
-      return
+  visitAllNodes(tree, (node) => {
+    const urls = getNodeImageUrls(node, definitions)
+    for (const url of urls) {
+      const reference = references.get(url)
+      if (reference) {
+        reference.count += 1
+      } else {
+        references.set(url, { url, count: 1 })
+      }
     }
-
-    const reference = references.get(imageNode.url)
-
-    if (reference) {
-      reference.count += 1
-      return
-    }
-
-    references.set(imageNode.url, { url: imageNode.url, count: 1 })
   })
 
   return [...references.values()]
 }
 
 export function countImageReference(source: string, publicUrl: string): number {
-  const normalizedUrl = normalizeReferenceUrl(publicUrl)
+  const targetCanonical = canonicalizeReferenceUrl(publicUrl)
 
   return extractImageReferences(source).reduce(
     (count, reference) =>
-      normalizeReferenceUrl(reference.url) === normalizedUrl
+      matchesTargetUrl(reference.url, targetCanonical)
         ? count + reference.count
         : count,
     0
@@ -165,11 +320,12 @@ export function hasMissingImageAlt(source: string): boolean {
 
   let missingAlt = false
 
-  visitImageNodes(tree, (imageNode) => {
+  visit(tree as never, "image", ((node: unknown) => {
+    const imageNode = node as MdxNode
     if (typeof imageNode.alt !== "string" || !imageNode.alt.trim()) {
       missingAlt = true
     }
-  })
+  }) as never)
 
   return missingAlt
 }
@@ -178,7 +334,7 @@ export function removeImageReferences(
   source: string,
   publicUrl: string
 ): { source: string; removed: number } {
-  const normalizedUrl = normalizeReferenceUrl(publicUrl)
+  const targetCanonical = canonicalizeReferenceUrl(publicUrl)
   let tree: MdxNode
 
   try {
@@ -187,11 +343,12 @@ export function removeImageReferences(
     throw new Error("MEDIA_REFERENCE_REWRITE_FAILED")
   }
 
+  const definitions = collectDefinitions(tree)
   const ranges: Array<{ start: number; end: number }> = []
   let removed = 0
 
-  visitImageNodes(tree, (imageNode, parentNode) => {
-    if (!isTargetImage(imageNode, normalizedUrl)) {
+  visitAllNodes(tree, (node, parentNode) => {
+    if (!isRemovableTargetNode(node, definitions, targetCanonical)) {
       return
     }
 
@@ -202,13 +359,20 @@ export function removeImageReferences(
       parentNode.type === "paragraph" &&
       parentNode.children &&
       parentNode.children.length > 0 &&
-      parentNode.children.every((child) => isTargetImage(child, normalizedUrl))
+      parentNode.children.every((child) =>
+        isRemovableTargetNode(child, definitions, targetCanonical)
+      )
     ) {
       ranges.push(getStandaloneParagraphRange(source, parentNode))
       return
     }
 
-    ranges.push(getOffsets(imageNode))
+    if (node.type === "mdxJsxFlowElement") {
+      ranges.push(getStandaloneParagraphRange(source, node))
+      return
+    }
+
+    ranges.push(getOffsets(node))
   })
 
   const uniqueRanges = [
