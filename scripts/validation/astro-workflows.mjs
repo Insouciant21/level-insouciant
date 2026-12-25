@@ -18,8 +18,11 @@ const page = await admin.newPage()
 const errors = []
 page.on("pageerror", (e) => errors.push(e.message))
 const slug = "astro-validation-" + Date.now()
+const longToken = "com.example.CredentialProviderService:".repeat(10)
 const source =
-  "## 测试表格\n\n| 名称 | 内容 |\n| --- | --- |\n| 条目 | 已保存 |\n\n## 公式 $x^2$\n\n$$\nx^2+y^2=z^2\n$$\n\n```js\nconst value = 1\n```\n\n## 重复\n\n## 重复\n"
+  "## 测试表格\n\n| 名称 | 内容 |\n| --- | --- |\n| 条目 | 已保存 |\n\n## 公式 $x^2$\n\n$$\nx^2+y^2=z^2\n$$\n\n```js\nconst value = 1\n```\n\n## 重复\n\n## 重复\n\n" +
+  longToken +
+  "\n"
 async function action(context, name, form, path = "/admin/articles") {
   const r = await context.request.post(base + path + "?_action=" + name, {
     form,
@@ -98,6 +101,28 @@ try {
     waitUntil: "domcontentloaded",
     timeout: 60000,
   })
+  const originalViewport = page.viewportSize()
+  await page.setViewportSize({ width: 390, height: 844 })
+  const details = page.locator("article details").last()
+  await details.locator("summary").click()
+  const body = details.locator("pre")
+  await body.waitFor()
+  assert.ok((await body.textContent()).includes(longToken))
+  for (const width of [320, 390, 768, 1440]) {
+    await page.setViewportSize({ width, height: 844 })
+    assert.ok(
+      await body.evaluate((pre) => {
+        const root = document.documentElement
+        return (
+          root.scrollWidth <= root.clientWidth &&
+          pre.scrollWidth <= pre.clientWidth
+        )
+      }),
+      `Revision body overflows at ${width}px`
+    )
+  }
+  await page.setViewportSize(originalViewport)
+  console.log("revision body wraps without changing source")
   const revisionId = await page
     .locator("input[name=revisionId]")
     .last()
