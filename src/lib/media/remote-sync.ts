@@ -19,6 +19,7 @@ import { prisma } from "@/lib/prisma"
 
 const AUTO_SYNC_MIN_INTERVAL_MS = 5_000
 const SYNC_STATE_ID = "default"
+export const REMOTE_DELETING_LEASE_MS = 2 * 60 * 1000
 
 let inFlightSync: Promise<SyncRemoteMediaResult> | null = null
 let lastAutoSyncCompletedAt = 0
@@ -503,9 +504,24 @@ async function runIncrementalSync(maxPages: number): Promise<SyncRemoteMediaResu
         }
       }
 
-      // Compensate any UnresolvedMediaReference rows whose asset is now projected.
+      // Compensate any UnresolvedMediaReference rows whose asset is now projected,
+      // and recover any stale DELETING claims whose lease expired (e.g. blog crashed
+      // before sending /purge) back to DELETE_FAILED so they become visible & retryable.
       if (!batch.hasMore || batch.events.length === 0 || page === maxPages - 1) {
         await reconcilePendingUnresolvedReferences(tx)
+        const txMedia = tx.mediaAsset as typeof tx.mediaAsset & {
+          updateMany?: typeof tx.mediaAsset.updateMany
+        }
+        if (typeof txMedia.updateMany === "function") {
+          const staleCutoff = new Date(now.getTime() - REMOTE_DELETING_LEASE_MS)
+          await txMedia.updateMany({
+            where: {
+              status: "DELETING",
+              updatedAt: { lte: staleCutoff },
+            },
+            data: { status: "DELETE_FAILED" },
+          })
+        }
       }
 
       const candidateSeq = Math.max(cursor, batch.nextSeq)

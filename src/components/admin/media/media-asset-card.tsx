@@ -19,7 +19,7 @@ type MediaAssetCardProps = {
   priority?: boolean
   onOpen: (asset: MediaAssetSummary) => void
   onChanged: (updatedAsset?: MediaAssetSummary) => void
-  onDeleted: (assetId: string) => void
+  onDeleted: (assetId: string, options?: { cachePurged?: boolean | null }) => void
 }
 
 const MediaAssetCard = memo(function MediaAssetCard({
@@ -87,8 +87,8 @@ const MediaAssetCard = memo(function MediaAssetCard({
       mode === "purge" &&
       !window.confirm(
         asset.linkedArticleCount > 0
-          ? `确认彻底删除「${asset.displayName}」？该操作不可逆：将先从 ${asset.linkedArticleCount} 篇关联文章的正文和封面中移除引用，随后永久删除 R2 原图并清除 CDN 缓存。`
-          : `确认彻底删除「${asset.displayName}」？该操作不可逆，将永久删除 R2 原图并清除 CDN 缓存。`
+          ? `确认彻底删除「${asset.displayName}」？该操作不可逆：将先从 ${asset.linkedArticleCount} 篇关联文章的正文和封面中移除引用，随后永久删除 R2 原图（若已配置 Zone 凭据，将尝试清除 CDN 缓存）。`
+          : `确认彻底删除「${asset.displayName}」？该操作不可逆，将永久删除 R2 原图（若已配置 Zone 凭据，将尝试清除 CDN 缓存）。`
       )
     ) {
       return
@@ -106,15 +106,18 @@ const MediaAssetCard = memo(function MediaAssetCard({
             : await deleteMediaAsset(asset.id)
 
       if (result.status === "DELETE_FAILED") {
-        setError("对象存储或远端图床删除失败，可稍后点击重试。")
+        setError("远端彻底删除失败，关联文章引用已清理，请排查后点击重试。")
         onChanged()
       } else if (result.status === "TRASHED") {
         onChanged()
       } else {
-        onDeleted(asset.id)
+        onDeleted(asset.id, { cachePurged: result.cachePurged })
       }
     } catch (deleteError) {
       setError(deleteError instanceof Error ? deleteError.message : "删除失败")
+      if (mode === "purge" || mode === "retry") {
+        onChanged()
+      }
     } finally {
       setIsBusy(false)
     }
@@ -211,7 +214,7 @@ const MediaAssetCard = memo(function MediaAssetCard({
 
         {asset.status === "DELETE_FAILED" && backend === "remote" ? (
           <p className="mt-2 text-xs text-[var(--admin-warning)]">
-            远端彻底删除未完成，文章引用已锁定清理，可点击下方重试或等待定时对账完成。
+            远端彻底删除未完成，关联文章引用已锁定清理；如已修复权限或网络问题，请点击下方重试彻底删除。
           </p>
         ) : null}
 

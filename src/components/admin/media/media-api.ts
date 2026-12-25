@@ -201,7 +201,12 @@ export async function renameMediaAsset(
 export async function deleteMediaAsset(
   id: string,
   options?: { retry?: boolean; purge?: boolean }
-): Promise<{ assetId: string; status: string; affectedArticleCount: number }> {
+): Promise<{
+  assetId: string
+  status: string
+  affectedArticleCount: number
+  cachePurged?: boolean | null
+}> {
   const params = new URLSearchParams()
   if (options?.retry) params.set("retry", "1")
   if (options?.purge) params.set("purge", "1")

@@ -91,13 +91,16 @@ const tx = {
   articleMediaReference: {
     deleteMany: vi.fn(),
     upsert: vi.fn(),
+    count: vi.fn(),
   },
   unresolvedMediaReference: {
     findMany: vi.fn(),
     deleteMany: vi.fn(),
+    count: vi.fn(),
   },
   article: {
     update: vi.fn(),
+    findMany: vi.fn(),
   },
   articleRevision: {
     create: vi.fn(),
@@ -119,7 +122,10 @@ function resetMocks() {
   tx.mediaAsset.update.mockResolvedValue({ ...asset, status: "DELETING" })
   tx.mediaAsset.updateMany.mockResolvedValue({ count: 1 })
   tx.articleMediaReference.deleteMany.mockResolvedValue({ count: 0 })
+  tx.articleMediaReference.count.mockResolvedValue(0)
   tx.unresolvedMediaReference.findMany.mockResolvedValue([])
+  tx.unresolvedMediaReference.count.mockResolvedValue(0)
+  tx.article.findMany.mockResolvedValue([])
   tx.article.update.mockResolvedValue({ ...article, content: "Intro\n" })
   tx.articleRevision.create.mockResolvedValue({})
   vi.mocked(prisma.articleMediaReference.count).mockResolvedValue(0)
@@ -520,6 +526,7 @@ describe("media asset service", () => {
         assetId: asset.id,
         status: "DELETED",
         affectedArticleCount: 1,
+        cachePurged: true,
       })
       expect(fetchMock).toHaveBeenNthCalledWith(
         2,
@@ -530,9 +537,13 @@ describe("media asset service", () => {
         })
       )
       expect(prisma.mediaAsset.delete).not.toHaveBeenCalled()
-      expect(prisma.mediaAsset.update).toHaveBeenCalledWith(
+      expect(prisma.mediaAsset.updateMany).toHaveBeenCalledWith(
         expect.objectContaining({
-          where: { id: asset.id },
+          where: expect.objectContaining({
+            id: asset.id,
+            status: "DELETING",
+            remoteVersion: 3,
+          }),
           data: expect.objectContaining({
             status: "DELETED",
             remoteVersion: 4,
@@ -540,13 +551,13 @@ describe("media asset service", () => {
         })
       )
 
-      // 3. Remote retryMediaAssetDeletion succeeds from DELETE_FAILED and marks DELETED tombstone
+      // 3. Remote retryMediaAssetDeletion succeeds from DELETE_FAILED (and expired DELETING) and marks DELETED tombstone
       vi.mocked(prisma.mediaAsset.findUnique).mockResolvedValueOnce({
         ...asset,
-        status: "DELETE_FAILED",
+        status: "DELETING",
         remoteVersion: 3,
+        updatedAt: new Date(Date.now() - 5 * 60_000),
       } as never)
-      vi.mocked(prisma.article.findMany).mockResolvedValueOnce([] as never)
 
       globalThis.fetch = vi
         .fn()
@@ -560,7 +571,11 @@ describe("media asset service", () => {
         )
         .mockResolvedValueOnce(
           new Response(
-            JSON.stringify({ assetId: asset.id, status: "DELETED" }),
+            JSON.stringify({
+              assetId: asset.id,
+              status: "DELETED",
+              cachePurged: false,
+            }),
             { status: 200 }
           )
         )
@@ -570,7 +585,98 @@ describe("media asset service", () => {
         assetId: asset.id,
         status: "DELETED",
         affectedArticleCount: 0,
+        cachePurged: false,
       })
+
+      // 4. Stale TRASHED v3 GET cannot claim an already-restored ACTIVE v4 projection (zero article rewrites!)
+      tx.article.update.mockClear()
+      tx.mediaAsset.findUnique.mockResolvedValueOnce({
+        ...asset,
+        status: "ACTIVE",
+        remoteVersion: 4,
+      })
+      globalThis.fetch = vi.fn().mockResolvedValueOnce(
+        new Response(JSON.stringify({ data: trashedRemoteDto }), {
+          status: 200,
+        })
+      )
+      await expect(
+        deleteMediaAsset(asset.id, "admin-1", { purge: true })
+      ).rejects.toThrow("MEDIA_ASSET_NOT_TRASHED")
+      expect(tx.article.update).not.toHaveBeenCalled()
+
+      // 5. Retry aborts with MEDIA_ASSET_VERSION_CONFLICT when remote version advanced (never purges un-audited v4!)
+      vi.mocked(prisma.mediaAsset.findUnique).mockResolvedValueOnce({
+        ...asset,
+        status: "DELETE_FAILED",
+        remoteVersion: 3,
+      } as never)
+      tx.mediaAsset.findUnique
+        .mockResolvedValueOnce({ ...asset, status: "DELETE_FAILED", remoteVersion: 3 })
+        .mockResolvedValueOnce({ ...asset, status: "TRASHED", remoteVersion: 4 })
+      const retryFetch = vi.fn().mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ data: { ...trashedRemoteDto, version: 4 } }),
+          { status: 200 }
+        )
+      )
+      globalThis.fetch = retryFetch
+      await expect(retryMediaAssetDeletion(asset.id)).rejects.toThrow(
+        "MEDIA_ASSET_VERSION_CONFLICT"
+      )
+      expect(retryFetch).toHaveBeenCalledTimes(1)
+
+      // 6. Late /purge failure when DELETED tombstone was already synced preserves DELETED (does not overwrite with DELETE_FAILED)
+      tx.mediaAsset.findUnique
+        .mockResolvedValueOnce({ ...asset, remoteVersion: 3, status: "TRASHED" })
+        .mockResolvedValueOnce({ ...asset, remoteVersion: 3, status: "TRASHED" })
+      vi.mocked(prisma.article.findMany).mockResolvedValueOnce([] as never)
+      vi.mocked(prisma.mediaAsset.updateMany).mockResolvedValueOnce({ count: 0 })
+      vi.mocked(prisma.mediaAsset.findUnique).mockResolvedValueOnce({
+        ...asset,
+        status: "DELETED",
+        remoteVersion: 4,
+      } as never)
+      globalThis.fetch = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ data: trashedRemoteDto }), {
+            status: 200,
+          })
+        )
+        .mockRejectedValueOnce(new Error("connection dropped"))
+
+      const lateRes = await deleteMediaAsset(asset.id, "admin-1", {
+        purge: true,
+      })
+      expect(lateRes).toEqual({
+        assetId: asset.id,
+        status: "DELETED",
+        affectedArticleCount: 0,
+      })
+
+      // 7. Explicit Worker 403 MEDIA_PURGE_FORBIDDEN propagates to caller instead of being masked as HTTP 200 DELETE_FAILED
+      tx.mediaAsset.findUnique
+        .mockResolvedValueOnce({ ...asset, remoteVersion: 3, status: "TRASHED" })
+        .mockResolvedValueOnce({ ...asset, remoteVersion: 3, status: "TRASHED" })
+      vi.mocked(prisma.article.findMany).mockResolvedValueOnce([] as never)
+      vi.mocked(prisma.mediaAsset.updateMany).mockResolvedValueOnce({ count: 1 })
+      globalThis.fetch = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ data: trashedRemoteDto }), {
+            status: 200,
+          })
+        )
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ error: "MEDIA_PURGE_FORBIDDEN" }), {
+            status: 403,
+          })
+        )
+
+      await expect(
+        deleteMediaAsset(asset.id, "admin-1", { purge: true })
+      ).rejects.toThrow("MEDIA_PURGE_FORBIDDEN")
     } finally {
       process.env = originalEnv
       globalThis.fetch = originalFetch

@@ -418,9 +418,14 @@ export async function reconcileStaleUploadSessions(
     .all<AssetRow>()
 
   let purged = 0
+  const urlsToPurgeCdn: string[] = []
   for (const row of stalePurges) {
+    const itemNow = new Date()
+    const itemNowIso = itemNow.toISOString()
     const claimToken = createId()
-    const leaseExpiresAt = new Date(now.getTime() + 2 * 60 * 1000).toISOString()
+    const leaseExpiresAt = new Date(
+      itemNow.getTime() + 2 * 60 * 1000
+    ).toISOString()
 
     const claim = await env.DB.prepare(
       `UPDATE assets
@@ -431,7 +436,7 @@ export async function reconcileStaleUploadSessions(
            OR (status = 'PURGING' AND (purge_lease_expires_at IS NULL OR purge_lease_expires_at <= ?))
          )`
     )
-      .bind(claimToken, leaseExpiresAt, nowIso, row.id, row.version, nowIso)
+      .bind(claimToken, leaseExpiresAt, itemNowIso, row.id, row.version, itemNowIso)
       .run()
 
     if ((claim.meta?.changes ?? 0) === 0) {
@@ -446,19 +451,20 @@ export async function reconcileStaleUploadSessions(
          SET status = 'PURGE_FAILED', purge_lease_expires_at = NULL, updated_at = ?
          WHERE id = ? AND claim_token = ? AND status = 'PURGING'`
       )
-        .bind(nowIso, row.id, claimToken)
+        .bind(new Date().toISOString(), row.id, claimToken)
         .run()
         .catch(() => undefined)
       continue
     }
 
+    const finalizedIso = new Date().toISOString()
     const nextVersion = row.version + 1
     const tombstone: MediaAssetDto = {
       ...toAssetDto(row),
       status: "DELETED",
       version: nextVersion,
-      updatedAt: nowIso,
-      deletedAt: nowIso,
+      updatedAt: finalizedIso,
+      deletedAt: finalizedIso,
     }
 
     const [finalizeRes] = await env.DB.batch([
@@ -466,7 +472,14 @@ export async function reconcileStaleUploadSessions(
         `UPDATE assets
          SET status = 'DELETED', deleted_at = ?, claim_token = NULL, purge_lease_expires_at = NULL, version = ?, updated_at = ?
          WHERE id = ? AND version = ? AND claim_token = ? AND status = 'PURGING'`
-      ).bind(nowIso, nextVersion, nowIso, row.id, row.version, claimToken),
+      ).bind(
+        finalizedIso,
+        nextVersion,
+        finalizedIso,
+        row.id,
+        row.version,
+        claimToken
+      ),
       buildInsertEventStmt(
         env.DB,
         {
@@ -474,16 +487,26 @@ export async function reconcileStaleUploadSessions(
           assetVersion: nextVersion,
           eventType: "PURGED",
           payload: tombstone,
-          createdAt: nowIso,
+          createdAt: finalizedIso,
         },
         { onlyIfUpdated: true }
       ),
     ])
 
     if ((finalizeRes?.meta?.changes ?? 0) > 0) {
-      await purgeCdnCacheUrl(env, row.public_url)
+      urlsToPurgeCdn.push(row.public_url)
       purged += 1
     }
+  }
+
+  // Run best-effort CDN cache purges AFTER all R2/D1 lease work finishes, in bounded
+  // concurrency batches so external Cloudflare API latency never eats into purge leases.
+  const CDN_PURGE_CONCURRENCY = 5
+  for (let i = 0; i < urlsToPurgeCdn.length; i += CDN_PURGE_CONCURRENCY) {
+    const slice = urlsToPurgeCdn.slice(i, i + CDN_PURGE_CONCURRENCY)
+    await Promise.allSettled(
+      slice.map((url) => purgeCdnCacheUrl(env, url))
+    )
   }
 
   return { recovered, expired, failed, purged }

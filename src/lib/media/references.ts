@@ -34,29 +34,69 @@ type MdxNode = {
 
 const HTML_IMG_SRC_RE =
   /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi
+const FALLBACK_MD_IMAGE_IN_HTML_RE =
+  /!\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^"']*["'])?\s*\)/g
+const FALLBACK_REF_IMAGE_IN_HTML_RE = /!\[([^\]]*)\](?:\[([^\]]*)\])?(?!\()/g
 
 const commonMarkFallbackParser = unified().use(remarkParse).use(remarkGfm)
 
 /**
  * Fallback scanner used ONLY when full MDX parsing fails (e.g., non-self-closing
- * HTML `<img src="...">` tags or unfinished draft syntax). Uses CommonMark + GFM
- * (`remark-parse`, without `remark-mdx`) so fenced/blockquote/indented code blocks,
- * inline code spans, angle-bracket URLs with spaces, reference-style images, and
- * raw HTML `<img>` nodes are all parsed per CommonMark spec without throwing.
+ * HTML `<img src="...">` tags or unclosed HTML blocks like `<div>\n![draft](url)`).
+ * Uses CommonMark + GFM (`remark-parse`, without `remark-mdx`) so fenced/blockquote/
+ * indented code blocks and inline code spans stay ignored, while HTML blocks are
+ * additionally scanned for inline/reference Markdown images that CommonMark keeps
+ * as raw HTML text inside unclosed tags.
  */
 export function extractFallbackImageReferences(source: string): MediaReference[] {
   const tree = commonMarkFallbackParser.parse(source) as MdxNode
   const definitions = collectDefinitions(tree)
   const references = new Map<string, MediaReference>()
 
+  const recordUrl = (url: string) => {
+    const trimmed = url.trim()
+    if (!trimmed) return
+    const reference = references.get(trimmed)
+    if (reference) {
+      reference.count += 1
+    } else {
+      references.set(trimmed, { url: trimmed, count: 1 })
+    }
+  }
+
   visitAllNodes(tree, (node) => {
-    const urls = getNodeImageUrls(node, definitions)
-    for (const url of urls) {
-      const reference = references.get(url)
-      if (reference) {
-        reference.count += 1
-      } else {
-        references.set(url, { url, count: 1 })
+    for (const url of getNodeImageUrls(node, definitions)) {
+      recordUrl(url)
+    }
+
+    // CommonMark treats `<div>\n![img](url)` as a raw HTML block where Markdown
+    // image syntax is not parsed into `image` AST nodes. Scan raw HTML nodes so
+    // incomplete drafts still lock and protect referenced media URLs.
+    if (node.type === "html" && typeof node.value === "string") {
+      FALLBACK_MD_IMAGE_IN_HTML_RE.lastIndex = 0
+      let match: RegExpExecArray | null
+      while ((match = FALLBACK_MD_IMAGE_IN_HTML_RE.exec(node.value)) !== null) {
+        recordUrl(match[1] ?? "")
+      }
+
+      if (definitions.size > 0) {
+        FALLBACK_REF_IMAGE_IN_HTML_RE.lastIndex = 0
+        while (
+          (match = FALLBACK_REF_IMAGE_IN_HTML_RE.exec(node.value)) !== null
+        ) {
+          const alt = match[1] ?? ""
+          const label = match[2]
+          const refId = (
+            label !== undefined && label.trim() !== "" ? label : alt
+          )
+            .trim()
+            .replace(/\s+/g, " ")
+            .toLowerCase()
+          const resolved = refId ? definitions.get(refId) : undefined
+          if (resolved) {
+            recordUrl(resolved)
+          }
+        }
       }
     }
   })
