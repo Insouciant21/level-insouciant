@@ -522,12 +522,15 @@ async function runWithConflictRetry<T>(
 /**
  * Simple conservative guard for drafts whose MDX failed to parse
  * (`mediaReferencesIncomplete = true`): blocks permanent deletion if the cover
- * matches or the raw draft text mentions the canonical URL (intentionally
- * accepting false positives on code snippets until the draft is fixed).
+ * matches, the raw draft text contains the canonical/raw URL, or any HTTP(S)
+ * URL token in the draft canonicalizes to the asset URL (covering uppercase
+ * scheme/host and default `:80`/`:443` port variants). Intentionally accepts
+ * false positives on code snippets until the draft is fixed.
  */
 function incompleteDraftReferencesUrl(
   draft: { content: string; cover: string | null },
-  canonicalUrl: string
+  canonicalUrl: string,
+  rawPublicUrl?: string
 ): boolean {
   if (
     draft.cover !== null &&
@@ -535,12 +538,30 @@ function incompleteDraftReferencesUrl(
   ) {
     return true
   }
-  return draft.content.toLowerCase().includes(canonicalUrl.toLowerCase())
+  const lowerContent = draft.content.toLowerCase()
+  if (lowerContent.includes(canonicalUrl.toLowerCase())) {
+    return true
+  }
+  const trimmedRaw = rawPublicUrl?.trim()
+  if (trimmedRaw && lowerContent.includes(trimmedRaw.toLowerCase())) {
+    return true
+  }
+  if (/^https?:\/\//i.test(canonicalUrl)) {
+    const httpUrlRe = /https?:\/\/[^\s"'<>)\]`]+/gi
+    let match: RegExpExecArray | null
+    while ((match = httpUrlRe.exec(draft.content)) !== null) {
+      if (canonicalizeAssetUrl(match[0]) === canonicalUrl) {
+        return true
+      }
+    }
+  }
+  return false
 }
 
 async function assertNoBlockingIncompleteDrafts(
   tx: Prisma.TransactionClient,
   canonicalUrl: string,
+  rawPublicUrl: string,
   errorCode: string
 ): Promise<void> {
   const txOptional = tx as Prisma.TransactionClient & {
@@ -553,7 +574,7 @@ async function assertNoBlockingIncompleteDrafts(
     select: { id: true, content: true, cover: true },
   })
   for (const draft of incompleteDrafts ?? []) {
-    if (incompleteDraftReferencesUrl(draft, canonicalUrl)) {
+    if (incompleteDraftReferencesUrl(draft, canonicalUrl, rawPublicUrl)) {
       throw new Error(errorCode)
     }
   }
@@ -787,6 +808,7 @@ export async function deleteMediaAsset(
       await assertNoBlockingIncompleteDrafts(
         tx,
         canonicalUrl,
+        projectedAsset.publicUrl,
         "MEDIA_REFERENCE_REWRITE_FAILED"
       )
     })
@@ -1177,6 +1199,7 @@ export async function retryMediaAssetDeletion(
       await assertNoBlockingIncompleteDrafts(
         tx,
         canonicalUrl,
+        asset.publicUrl,
         "MEDIA_ASSET_IN_USE"
       )
     })

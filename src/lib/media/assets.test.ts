@@ -838,29 +838,78 @@ describe("media asset service", () => {
         })
       )
 
-      // 11. Incomplete draft mentioning the asset URL conservatively blocks purge
-      //     before calling Worker /purge until the draft syntax is fixed!
+      // 11. Incomplete draft mentioning the asset URL (including uppercase host +
+      //     default :443 port variant) conservatively blocks BOTH initial purge
+      //     and DELETE_FAILED retry before calling Worker /purge!
+      const nonCanonicalRawUrl = "https://CDN.Example.COM:443/images/object.png"
       tx.mediaAsset.findUnique
-        .mockResolvedValueOnce({ ...asset, remoteVersion: 3, status: "TRASHED" })
-        .mockResolvedValueOnce({ ...asset, remoteVersion: 3, status: "TRASHED" })
+        .mockResolvedValueOnce({
+          ...asset,
+          publicUrl: nonCanonicalRawUrl,
+          remoteVersion: 3,
+          status: "TRASHED",
+        })
+        .mockResolvedValueOnce({
+          ...asset,
+          publicUrl: nonCanonicalRawUrl,
+          remoteVersion: 3,
+          status: "TRASHED",
+        })
       vi.mocked(prisma.article.findMany).mockResolvedValueOnce([] as never)
       tx.article.findMany.mockResolvedValueOnce([
         {
           id: "draft-broken",
-          content: `<div>\nBroken draft referencing ${asset.publicUrl}`,
+          content: `<div>\n![图](${nonCanonicalRawUrl})`,
           cover: null,
         },
       ])
       const brokenDraftFetchSpy = vi.fn().mockResolvedValueOnce(
-        new Response(JSON.stringify({ data: trashedRemoteDto }), {
-          status: 200,
-        })
+        new Response(
+          JSON.stringify({
+            data: { ...trashedRemoteDto, publicUrl: nonCanonicalRawUrl },
+          }),
+          { status: 200 }
+        )
       )
       globalThis.fetch = brokenDraftFetchSpy
       await expect(
         deleteMediaAsset(asset.id, "admin-1", { purge: true })
       ).rejects.toThrow("MEDIA_REFERENCE_REWRITE_FAILED")
       expect(brokenDraftFetchSpy).toHaveBeenCalledTimes(1)
+
+      // Retry from DELETE_FAILED is also blocked before calling /purge
+      vi.mocked(prisma.mediaAsset.findUnique).mockResolvedValueOnce({
+        ...asset,
+        publicUrl: nonCanonicalRawUrl,
+        status: "DELETE_FAILED",
+        remoteVersion: 3,
+      } as never)
+      vi.mocked(prisma.article.findMany).mockResolvedValueOnce([] as never)
+      tx.article.findMany.mockResolvedValueOnce([
+        {
+          id: "draft-broken",
+          content: `<div>\n![图](${nonCanonicalRawUrl})`,
+          cover: null,
+        },
+      ])
+      const retryBrokenDraftSpy = vi.fn().mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            data: {
+              ...trashedRemoteDto,
+              publicUrl: nonCanonicalRawUrl,
+              status: "PURGE_FAILED",
+              version: 3,
+            },
+          }),
+          { status: 200 }
+        )
+      )
+      globalThis.fetch = retryBrokenDraftSpy
+      await expect(retryMediaAssetDeletion(asset.id)).rejects.toThrow(
+        "MEDIA_ASSET_IN_USE"
+      )
+      expect(retryBrokenDraftSpy).toHaveBeenCalledTimes(1)
 
       // 12. Prisma 7 adapter-pg P2010 wrapping SQLSTATE 40P01 / TransactionWriteConflict
       //     is recognized as retryable while unrelated P2010 syntax errors are NOT.

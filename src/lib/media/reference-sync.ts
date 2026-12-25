@@ -129,14 +129,14 @@ function canonicalPublicUrlSql(column: string): Prisma.Sql {
         rtrim(
           regexp_replace(
             regexp_replace(
-              lower(substring(btrim(${column}) FROM '^(https?://[^/?#]+)')),
+              lower(substring(btrim(${column}) FROM '(?i)^(https?://[^/?#]+)')),
               '^(http://[^/]+):0*80$', '\\1'
             ),
             '^(https://[^/]+):0*443$', '\\1'
           ) || COALESCE(
             substring(
               split_part(split_part(btrim(${column}), '?', 1), '#', 1)
-              FROM '^https?://[^/?#]+(/.*)$'
+              FROM '(?i)^https?://[^/?#]+(/.*)$'
             ),
             ''
           ),
