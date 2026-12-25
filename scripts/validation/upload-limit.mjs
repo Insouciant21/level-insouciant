@@ -20,11 +20,24 @@ const cookie = login.headers
   .getSetCookie()
   .map((value) => value.split(";")[0])
   .join("; ")
+function createValidPngPayload(size) {
+  const bytes = new Uint8Array(size)
+  // Valid 1x1 PNG header + IHDR chunk followed by zero padding for size boundary testing.
+  const header = [
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xde,
+  ]
+  bytes.set(header, 0)
+  return bytes
+}
 for (const size of [50 * 1024 * 1024 + 1, 50 * 1024 * 1024]) {
   const form = new FormData()
   form.set(
     "file",
-    new Blob([new Uint8Array(size)], { type: "image/png" }),
+    new Blob([createValidPngPayload(size)], { type: "image/png" }),
     "limit.png"
   )
   const response = await fetch(base + "/api/admin/media", {
