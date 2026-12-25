@@ -176,6 +176,10 @@ const MediaAssetCard = memo(function MediaAssetCard({
                 <span className="admin-status-pill admin-status-muted">
                   回收站
                 </span>
+              ) : asset.status === "DELETE_FAILED" ? (
+                <span className="admin-status-pill admin-status-muted">
+                  删除待重试
+                </span>
               ) : null}
               <span className="admin-status-pill admin-status-live">
                 {asset.provider.toUpperCase()}
@@ -190,38 +194,48 @@ const MediaAssetCard = memo(function MediaAssetCard({
             : "未关联文章"}
         </p>
 
+        {asset.status === "DELETE_FAILED" && backend === "remote" ? (
+          <p className="mt-2 text-xs text-[var(--admin-warning)]">
+            远端彻底删除未完成，将由独立图床定时对账自动重试。
+          </p>
+        ) : null}
+
         {error ? (
           <p className="mt-2 text-xs text-[var(--admin-warning)]">{error}</p>
         ) : null}
 
         <div className="mt-4 flex flex-wrap gap-2">
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            onClick={() =>
-              setIsRenaming((current) => {
-                if (!current) {
-                  setDisplayName(asset.displayName)
-                  setError(null)
+          {!(asset.status === "DELETE_FAILED" && backend === "remote") ? (
+            <>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() =>
+                  setIsRenaming((current) => {
+                    if (!current) {
+                      setDisplayName(asset.displayName)
+                      setError(null)
+                    }
+                    return !current
+                  })
                 }
-                return !current
-              })
-            }
-            disabled={isBusy}
-          >
-            <FilePenLine className="size-3.5" aria-hidden="true" />
-            {isRenaming ? "取消" : "改名"}
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            onClick={copyPublicUrl}
-          >
-            <Copy className="size-3.5" aria-hidden="true" />
-            复制 URL
-          </Button>
+                disabled={isBusy}
+              >
+                <FilePenLine className="size-3.5" aria-hidden="true" />
+                {isRenaming ? "取消" : "改名"}
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={copyPublicUrl}
+              >
+                <Copy className="size-3.5" aria-hidden="true" />
+                复制 URL
+              </Button>
+            </>
+          ) : null}
           {asset.status === "TRASHED" ? (
             <Button
               type="button"
@@ -238,18 +252,20 @@ const MediaAssetCard = memo(function MediaAssetCard({
               恢复
             </Button>
           ) : asset.status === "DELETE_FAILED" ? (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => void handleDelete(true)}
-              disabled={isBusy}
-            >
-              {isBusy ? (
-                <LoaderCircle className="size-3.5 animate-spin" />
-              ) : null}
-              重试删除
-            </Button>
+            backend === "local" ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => void handleDelete(true)}
+                disabled={isBusy}
+              >
+                {isBusy ? (
+                  <LoaderCircle className="size-3.5 animate-spin" />
+                ) : null}
+                重试删除
+              </Button>
+            ) : null
           ) : (
             <Button
               type="button"
