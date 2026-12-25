@@ -14,6 +14,13 @@ const tx = {
     deleteMany: vi.fn(),
     createMany: vi.fn(),
   },
+  unresolvedMediaReference: {
+    deleteMany: vi.fn(),
+    createMany: vi.fn(),
+  },
+  article: {
+    update: vi.fn(),
+  },
 }
 
 beforeEach(() => {
@@ -21,6 +28,9 @@ beforeEach(() => {
   tx.mediaAsset.findMany.mockResolvedValue([])
   tx.articleMediaReference.deleteMany.mockResolvedValue({ count: 0 })
   tx.articleMediaReference.createMany.mockResolvedValue({ count: 0 })
+  tx.unresolvedMediaReference.deleteMany.mockResolvedValue({ count: 0 })
+  tx.unresolvedMediaReference.createMany.mockResolvedValue({ count: 0 })
+  tx.article.update.mockResolvedValue({})
 })
 
 describe("article media reference sync", () => {
@@ -31,11 +41,14 @@ describe("article media reference sync", () => {
     expect(normalizeAssetUrl("https://")).toBe("https://")
   })
 
-  it("collects content and cover references while ignoring broken MDX", () => {
+  it("collects content, JSX <img>, reference-style, and cover references while ignoring broken MDX", () => {
     const refs = collectArticleMediaUrlReferences(
       [
         "![one](https://cdn.example.com/a.png)",
         "![two](https://cdn.example.com/a.png/)",
+        `<img src="https://cdn.example.com/a.png?v=1" alt="jsx" />`,
+        "![ref][r1]",
+        "[r1]: https://cdn.example.com/ref.png",
         "```md",
         "![code](https://cdn.example.com/ignored.png)",
         "```",
@@ -44,8 +57,12 @@ describe("article media reference sync", () => {
     )
 
     expect(refs.get("https://cdn.example.com/a.png")).toEqual({
-      contentReferenceCount: 2,
+      contentReferenceCount: 3,
       coverReference: true,
+    })
+    expect(refs.get("https://cdn.example.com/ref.png")).toEqual({
+      contentReferenceCount: 1,
+      coverReference: false,
     })
     expect(refs.has("https://cdn.example.com/ignored.png")).toBe(false)
 
@@ -59,17 +76,19 @@ describe("article media reference sync", () => {
     })
   })
 
-  it("syncs matched MediaAsset rows inside the transaction", async () => {
+  it("syncs matched MediaAsset rows and stores unmatched URLs as UnresolvedMediaReference", async () => {
     tx.mediaAsset.findMany.mockResolvedValue([
       {
         id: "asset-1",
         publicUrl: "https://cdn.example.com/a.png",
+        status: "ACTIVE",
       },
     ])
 
     await syncArticleMediaReferences(tx as never, {
       id: "article-1",
-      content: "![one](https://cdn.example.com/a.png)\n![ext](https://other.example.com/b.png)",
+      content:
+        "![one](https://cdn.example.com/a.png)\n![ext](https://other.example.com/b.png)",
       cover: "https://cdn.example.com/a.png/",
     })
 
@@ -86,11 +105,11 @@ describe("article media reference sync", () => {
             "https://other.example.com/b.png/",
           ],
         },
-        status: { not: "DELETING" },
       },
       select: {
         id: true,
         publicUrl: true,
+        status: true,
       },
     })
     expect(tx.articleMediaReference.createMany).toHaveBeenCalledWith({
@@ -102,6 +121,53 @@ describe("article media reference sync", () => {
           coverReference: true,
         },
       ],
+    })
+    expect(tx.unresolvedMediaReference.createMany).toHaveBeenCalledWith({
+      data: [
+        {
+          articleId: "article-1",
+          publicUrl: "https://other.example.com/b.png",
+          contentReferenceCount: 1,
+          coverReference: false,
+        },
+      ],
+      skipDuplicates: true,
+    })
+  })
+
+  it("blocks saving references to DELETING, DELETE_FAILED, or DELETED assets", async () => {
+    for (const status of ["DELETING", "DELETE_FAILED", "DELETED"] as const) {
+      vi.clearAllMocks()
+      tx.mediaAsset.findMany.mockResolvedValue([
+        {
+          id: "asset-del",
+          publicUrl: "https://cdn.example.com/del.png",
+          status,
+        },
+      ])
+
+      await expect(
+        syncArticleMediaReferences(tx as never, {
+          id: "article-1",
+          content: "![d](https://cdn.example.com/del.png)",
+          cover: null,
+        })
+      ).rejects.toThrow("MEDIA_ASSET_DELETING")
+      expect(tx.articleMediaReference.createMany).not.toHaveBeenCalled()
+    }
+  })
+
+  it("preserves existing body references and marks mediaReferencesIncomplete when MDX fails to parse", async () => {
+    await syncArticleMediaReferences(tx as never, {
+      id: "article-1",
+      content: "<Broken ![x](https://cdn.example.com/a.png)",
+      cover: null,
+    })
+
+    expect(tx.articleMediaReference.deleteMany).not.toHaveBeenCalled()
+    expect(tx.article.update).toHaveBeenCalledWith({
+      where: { id: "article-1" },
+      data: { mediaReferencesIncomplete: true },
     })
   })
 

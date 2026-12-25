@@ -7,7 +7,10 @@ import {
   buildSearchDocument,
   createArticleRevisionSnapshot,
 } from "@/lib/content-search"
-import { syncArticleMediaReferences } from "@/lib/media/reference-sync"
+import {
+  collectArticleMediaUrlReferencesDetailed,
+  syncArticleMediaReferences,
+} from "@/lib/media/reference-sync"
 import { prisma } from "@/lib/prisma"
 import { formatArchiveCode } from "@/lib/archive-presentation"
 import {
@@ -268,6 +271,11 @@ export async function createManagedArticle(
     throw new Error("ARTICLE_SLUG_TAKEN")
   }
 
+  const { parseFailed } = collectArticleMediaUrlReferencesDetailed(
+    normalized.content,
+    normalized.cover
+  )
+
   const result = await prisma.$transaction(async (tx) => {
     const article = await tx.article.create({
       data: {
@@ -282,6 +290,7 @@ export async function createManagedArticle(
         draft: normalized.draft,
         publishedAt: normalized.publishedAt,
         lastEditedByUserId: editorUserId,
+        mediaReferencesIncomplete: parseFailed,
       },
     })
 
@@ -313,6 +322,10 @@ export async function updateManagedArticle(
 
   // Only skip invalidation if the write itself verifies the previous draft state.
   const draftOnly = existing.draft && normalized.draft
+  const { parseFailed } = collectArticleMediaUrlReferencesDetailed(
+    normalized.content,
+    normalized.cover
+  )
   const result = await prisma.$transaction(async (tx) => {
     const article = await tx.article
       .update({
@@ -331,6 +344,7 @@ export async function updateManagedArticle(
           draft: normalized.draft,
           publishedAt: normalized.publishedAt,
           lastEditedByUserId: editorUserId,
+          mediaReferencesIncomplete: parseFailed,
         },
       })
       .catch((error: unknown) => {
@@ -609,6 +623,11 @@ export async function restoreArticleRevision(
     throw new Error("REVISION_NOT_FOUND")
   }
 
+  const { parseFailed } = collectArticleMediaUrlReferencesDetailed(
+    revision.content,
+    revision.cover
+  )
+
   const result = await prisma.$transaction(async (tx) => {
     const updated = await tx.article.update({
       where: { id: article.id },
@@ -629,6 +648,7 @@ export async function restoreArticleRevision(
         draft: revision.draft,
         publishedAt: revision.publishedAt,
         lastEditedByUserId: editorUserId,
+        mediaReferencesIncomplete: parseFailed,
       },
     })
 

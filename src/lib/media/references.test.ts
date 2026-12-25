@@ -88,4 +88,31 @@ describe("MDX image references", () => {
       "MEDIA_REFERENCE_REWRITE_FAILED"
     )
   })
+
+  it("extracts and removes JSX <img>, reference-style Markdown images, and query-param URLs", () => {
+    const source = [
+      "Intro",
+      "",
+      `![RefImg][pic-1]`,
+      "",
+      `<img src="${firstImageUrl}?v=2" alt="jsx img" />`,
+      "",
+      `Inline <img src="${secondImageUrl}" alt="inline jsx" /> text`,
+      "",
+      `[pic-1]: ${firstImageUrl}`,
+    ].join("\n")
+
+    expect(extractImageReferences(source)).toEqual([
+      { url: firstImageUrl, count: 1 },
+      { url: `${firstImageUrl}?v=2`, count: 1 },
+      { url: secondImageUrl, count: 1 },
+    ])
+    expect(countImageReference(source, firstImageUrl)).toBe(2)
+
+    const removed = removeImageReferences(source, firstImageUrl)
+    expect(removed.removed).toBe(2)
+    expect(removed.source).not.toContain("![RefImg][pic-1]")
+    expect(removed.source).not.toContain(`<img src="${firstImageUrl}?v=2"`)
+    expect(removed.source).toContain(secondImageUrl)
+  })
 })

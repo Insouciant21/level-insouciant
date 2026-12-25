@@ -11,6 +11,9 @@ const mdxImageParser = unified()
   .use(remarkGfm)
   .use(remarkMath, { singleDollarTextMath: true })
 
+const HTML_IMG_SRC_RE =
+  /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi
+
 export function normalizeAssetUrl(url) {
   const trimmed = String(url ?? "").trim()
 
@@ -21,45 +24,108 @@ export function normalizeAssetUrl(url) {
   return trimmed.replace(/([^:])\/+$/, "$1")
 }
 
+export function canonicalizeAssetUrl(url) {
+  const normalized = normalizeAssetUrl(url)
+  if (!normalized || normalized.endsWith("://")) {
+    return normalized
+  }
+  const idx = normalized.search(/[?#]/)
+  return idx === -1 ? normalized : normalizeAssetUrl(normalized.slice(0, idx))
+}
+
+function getJsxImgSrc(node) {
+  if (
+    (node?.type !== "mdxJsxFlowElement" && node?.type !== "mdxJsxTextElement") ||
+    typeof node?.name !== "string" ||
+    node.name.toLowerCase() !== "img" ||
+    !Array.isArray(node.attributes)
+  ) {
+    return null
+  }
+  for (const attr of node.attributes) {
+    if (
+      attr?.type === "mdxJsxAttribute" &&
+      attr?.name === "src" &&
+      typeof attr?.value === "string" &&
+      attr.value.trim()
+    ) {
+      return attr.value.trim()
+    }
+  }
+  return null
+}
+
 export function collectArticleMediaUrlReferences(content, cover) {
   const refsByUrl = new Map()
+  let parseFailed = false
 
-  if (typeof content === "string" && content.includes("![")) {
+  if (
+    typeof content === "string" &&
+    (content.includes("![") || content.toLowerCase().includes("<img"))
+  ) {
     try {
       const tree = mdxImageParser.parse(content)
-      visit(tree, "image", (node) => {
-        if (typeof node?.url !== "string") {
-          return
+      const definitions = new Map()
+      visit(tree, "definition", (node) => {
+        if (typeof node?.identifier === "string" && typeof node?.url === "string") {
+          const key = node.identifier.trim().toLowerCase()
+          if (key && !definitions.has(key)) {
+            definitions.set(key, node.url)
+          }
         }
+      })
 
-        const normalizedUrl = normalizeAssetUrl(node.url)
-        if (!normalizedUrl) {
-          return
-        }
-
-        const existing = refsByUrl.get(normalizedUrl)
+      const addRef = (rawUrl) => {
+        const canonicalUrl = canonicalizeAssetUrl(rawUrl)
+        if (!canonicalUrl) return
+        const existing = refsByUrl.get(canonicalUrl)
         if (existing) {
           existing.contentReferenceCount += 1
         } else {
-          refsByUrl.set(normalizedUrl, {
+          refsByUrl.set(canonicalUrl, {
             contentReferenceCount: 1,
             coverReference: false,
           })
         }
+      }
+
+      visit(tree, (node) => {
+        if (node?.type === "image" && typeof node?.url === "string") {
+          addRef(node.url)
+          return
+        }
+        if (node?.type === "imageReference" && typeof node?.identifier === "string") {
+          const resolved = definitions.get(node.identifier.trim().toLowerCase())
+          if (resolved) addRef(resolved)
+          return
+        }
+        const jsxSrc = getJsxImgSrc(node)
+        if (jsxSrc) {
+          addRef(jsxSrc)
+          return
+        }
+        if (node?.type === "html" && typeof node?.value === "string") {
+          HTML_IMG_SRC_RE.lastIndex = 0
+          let match
+          while ((match = HTML_IMG_SRC_RE.exec(node.value)) !== null) {
+            const src = (match[1] ?? match[2] ?? match[3] ?? "").trim()
+            if (src) addRef(src)
+          }
+        }
       })
     } catch {
-      // Ignore draft syntax errors during sync.
+      parseFailed = true
     }
   }
 
   if (typeof cover === "string" && cover.trim() !== "") {
-    const normalizedCover = normalizeAssetUrl(cover)
-    if (normalizedCover) {
-      const existing = refsByUrl.get(normalizedCover)
+    const canonicalCover = canonicalizeAssetUrl(cover)
+    if (canonicalCover) {
+      const existing = refsByUrl.get(canonicalCover)
       if (existing) {
         existing.coverReference = true
       } else {
-        refsByUrl.set(normalizedCover, {
+        refsByUrl.set(canonicalCover, {
           contentReferenceCount: 0,
           coverReference: true,
         })
@@ -67,6 +133,7 @@ export function collectArticleMediaUrlReferences(content, cover) {
     }
   }
 
+  refsByUrl.parseFailed = parseFailed
   return refsByUrl
 }
 
@@ -75,6 +142,16 @@ export async function syncArticleMediaReferences(client, article, assetIdByNorma
     article.content,
     article.cover
   )
+
+  if (refsByUrl.parseFailed) {
+    if (client.article?.update) {
+      await client.article.update({
+        where: { id: article.id },
+        data: { mediaReferencesIncomplete: true },
+      })
+    }
+    return
+  }
 
   let lookupMap = assetIdByNormalizedUrl
 
@@ -89,27 +166,31 @@ export async function syncArticleMediaReferences(client, article, assetIdByNorma
     const matchedAssets = await client.mediaAsset.findMany({
       where: {
         publicUrl: { in: candidateUrls },
-        status: { not: "DELETING" },
+        status: { in: ["ACTIVE", "TRASHED"] },
       },
       select: { id: true, publicUrl: true },
     })
     lookupMap = new Map(
-      matchedAssets.map((asset) => [normalizeAssetUrl(asset.publicUrl), asset.id])
+      matchedAssets.map((asset) => [canonicalizeAssetUrl(asset.publicUrl), asset.id])
     )
   }
 
   const rows = []
+  const unresolvedRows = []
 
-  if (lookupMap) {
-    for (const [normalizedUrl, counts] of refsByUrl.entries()) {
-      const mediaAssetId = lookupMap.get(normalizedUrl)
-      if (!mediaAssetId) {
-        continue
-      }
-
+  for (const [normalizedUrl, counts] of refsByUrl.entries()) {
+    const mediaAssetId = lookupMap?.get(normalizedUrl)
+    if (mediaAssetId) {
       rows.push({
         articleId: article.id,
         mediaAssetId,
+        contentReferenceCount: counts.contentReferenceCount,
+        coverReference: counts.coverReference,
+      })
+    } else {
+      unresolvedRows.push({
+        articleId: article.id,
+        publicUrl: normalizedUrl,
         contentReferenceCount: counts.contentReferenceCount,
         coverReference: counts.coverReference,
       })
@@ -120,9 +201,20 @@ export async function syncArticleMediaReferences(client, article, assetIdByNorma
     await tx.articleMediaReference.deleteMany({
       where: { articleId: article.id },
     })
+    if (tx.unresolvedMediaReference?.deleteMany) {
+      await tx.unresolvedMediaReference.deleteMany({
+        where: { articleId: article.id },
+      })
+    }
 
     if (rows.length > 0) {
       await tx.articleMediaReference.createMany({ data: rows })
+    }
+    if (unresolvedRows.length > 0 && tx.unresolvedMediaReference?.createMany) {
+      await tx.unresolvedMediaReference.createMany({
+        data: unresolvedRows,
+        skipDuplicates: true,
+      })
     }
   })
 }
