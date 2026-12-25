@@ -4,15 +4,15 @@ import { motion as Motion, useReducedMotion } from "motion/react"
 
 import { getArchiveSignal } from "@/lib/archive-presentation"
 import { cn } from "@/lib/utils"
-import type { ArticleSummary } from "@/types/blog"
+import type { HomeArticle } from "@/server/pages/index"
 
 type HomeDoorGridProps = {
-  articles: ArticleSummary[]
+  articles: HomeArticle[]
   showDeadEnd?: boolean
 }
 
 type HomeDoorCardProps = {
-  article: ArticleSummary
+  article: HomeArticle
   featured: boolean
   wide?: boolean
   index: number

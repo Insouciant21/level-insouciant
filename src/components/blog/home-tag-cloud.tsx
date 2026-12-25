@@ -7,6 +7,7 @@ import type { ArchiveItem } from "@/types/blog"
 
 type HomeTagCloudProps = {
   items: ArchiveItem[]
+  total: number
 }
 
 const tagCloudPanelClass = "public-summary-panel px-6 py-6 sm:px-7"
@@ -34,13 +35,12 @@ function getDensityClass(count: number, min: number, max: number) {
   return densityClasses[index]
 }
 
-function HomeTagCloud({ items }: HomeTagCloudProps) {
+function HomeTagCloud({ items, total }: HomeTagCloudProps) {
   if (items.length === 0) {
     return null
   }
 
-  const visibleItems = items.slice(0, 14)
-  const counts = visibleItems.map((item) => item.count)
+  const counts = items.map((item) => item.count)
   const min = Math.min(...counts)
   const max = Math.max(...counts)
 
@@ -57,13 +57,13 @@ function HomeTagCloud({ items }: HomeTagCloudProps) {
           href="/tags"
           className="chrome-pill hover:border-foreground/35 hover:bg-[#d9d1ad]/65"
         >
-          <span>{items.length} 项</span>
+          <span>{total} 项</span>
           <ArrowRight className="size-3.5" aria-hidden="true" />
         </Link>
       </header>
 
       <div className="flex flex-wrap gap-2.5">
-        {visibleItems.map((item) => (
+        {items.map((item) => (
           <Link
             key={item.slug}
             href={getArchiveHref("tags", item)}

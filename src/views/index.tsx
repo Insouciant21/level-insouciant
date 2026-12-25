@@ -10,21 +10,24 @@ import { MotionReveal } from "@/components/motion/page-transition"
 import type { load } from "@/server/pages/index"
 import { IslandProvider } from "@/components/providers/island-provider"
 function View({
-  siteConfig,
-  archiveOverview,
-  allArticles,
+  heroTitle,
+  profile,
+  email,
+  tags,
+  tagCount,
+  articleCount,
   hitokotoQuotes,
-  doorArticles,
+  articles,
 }: Awaited<ReturnType<typeof load>>) {
   return (
     <PageShell className="gap-10 pt-8 sm:pt-10 lg:gap-12 lg:pt-10">
-      <HomeHero title={siteConfig.hero.title} />
+      <HomeHero title={heroTitle} />
 
       <section>
-        {doorArticles.length > 0 ? (
+        {articles.length > 0 ? (
           <HomeDoorGrid
-            articles={doorArticles}
-            showDeadEnd={allArticles.length <= 6}
+            articles={articles}
+            showDeadEnd={articleCount === articles.length}
           />
         ) : (
           <EmptyState
@@ -36,21 +39,18 @@ function View({
 
       <section className="grid gap-4 xl:grid-cols-[minmax(0,1.08fr)_minmax(0,0.92fr)]">
         <MotionReveal variant="fadeUp" duration={0.3} delay={0.06}>
-          <HomeTimeline articles={allArticles} />
+          <HomeTimeline articles={articles} total={articleCount} />
         </MotionReveal>
 
         <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-1">
           <MotionReveal variant="fadeUp" duration={0.3} delay={0.1}>
-            <HomeTagCloud items={archiveOverview.tags} />
+            <HomeTagCloud items={tags} total={tagCount} />
           </MotionReveal>
           <MotionReveal variant="fadeUp" duration={0.3} delay={0.14}>
             <HomeProfileCard
-              title={siteConfig.profile.title}
-              summary={siteConfig.profile.summary}
-              status={siteConfig.profile.status}
-              location={siteConfig.profile.location}
+              {...profile}
               quotes={hitokotoQuotes}
-              email={siteConfig.email}
+              email={email}
             />
           </MotionReveal>
         </div>

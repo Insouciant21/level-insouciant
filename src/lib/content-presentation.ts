@@ -18,13 +18,16 @@ import type { ArchiveItem } from "@/types/blog"
 export function toArchiveSlug(value: string) {
   return slugifySegment(decodeRouteSegment(value))
 }
+
+const displayDate = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai",
+  year: "numeric",
+  month: "long",
+  day: "numeric",
+})
+
 export function formatDisplayDate(date: string) {
-  return new Intl.DateTimeFormat("zh-CN", {
-    timeZone: "Asia/Shanghai",
-    year: "numeric",
-    month: "long",
-    day: "numeric",
-  }).format(new Date(date))
+  return displayDate.format(new Date(date))
 }
 
 export function getArchiveHref(

@@ -2,22 +2,22 @@ import Link from "@/lib/navigation"
 
 import { getArchiveSignal } from "@/lib/archive-presentation"
 import { formatDisplayDate } from "@/lib/content-presentation"
-import type { ArticleSummary } from "@/types/blog"
+import type { load } from "@/server/pages/tags-index"
 
+type TagPageData = Awaited<ReturnType<typeof load>>
 type TagAggregateSectionProps = {
-  tag: {
-    name: string
-    slug: string
-    count: number
-    articles: ArticleSummary[]
-  }
+  tag: TagPageData["tags"][number]
+  articlesBySlug: TagPageData["articlesBySlug"]
 }
 
 const tagPanelClass = "public-summary-panel"
 const tagEntryClass =
   "public-summary-card archive-card-interactive group px-4 py-4 hover:-translate-y-0.5 hover:border-foreground/28 hover:bg-[#d9d1ad]/56 hover:shadow-[inset_0_1px_0_rgba(255,252,225,0.18),0_18px_36px_-30px_rgba(0,0,0,0.4)]"
 
-function TagAggregateSection({ tag }: TagAggregateSectionProps) {
+function TagAggregateSection({
+  tag,
+  articlesBySlug,
+}: TagAggregateSectionProps) {
   return (
     <section
       id={tag.slug}
@@ -41,7 +41,8 @@ function TagAggregateSection({ tag }: TagAggregateSectionProps) {
       </header>
 
       <div className="mt-5 grid gap-3">
-        {tag.articles.map((article) => {
+        {tag.articleSlugs.map((slug) => {
+          const article = articlesBySlug[slug]
           const signal = getArchiveSignal(article)
 
           return (
