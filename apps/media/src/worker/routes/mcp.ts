@@ -1,0 +1,444 @@
+import { Hono } from "hono"
+import type { MediaAssetDto, MediaScope } from "@level-insouciant/media-client"
+
+import {
+  createUploadSessionInDb,
+  getAssetFromDb,
+  isPlainObject,
+  listAssetsFromDb,
+  MediaAppError,
+  renameAssetInDb,
+  restoreAssetInDb,
+  saveBufferedImageWithSession,
+  trashAssetInDb,
+} from "../asset-service"
+import {
+  authenticateBearerToken,
+  type AppVariables,
+  type TokenPrincipal,
+} from "../auth"
+import {
+  toAssetDto,
+  toUploadSessionDto,
+  type AssetRow,
+  type UploadSessionRow,
+} from "../db"
+import type { Env } from "../env"
+
+const MAX_MCP_INLINE_BYTES = 512 * 1024
+const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-03-26", "2024-11-05"]
+
+type JsonRpcRequest = {
+  jsonrpc?: string
+  id?: string | number | null
+  method?: string
+  params?: Record<string, unknown>
+}
+
+const MCP_TOOLS = [
+  {
+    name: "list_assets",
+    description: "List uploaded media assets with optional search query and status filter.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        status: { type: "string", enum: ["active", "trashed", "all"] },
+        page: { type: "integer", minimum: 1 },
+        pageSize: { type: "integer", minimum: 1, maximum: 100 },
+      },
+    },
+  },
+  {
+    name: "get_asset",
+    description: "Get metadata and public URL of a media asset by ID.",
+    inputSchema: {
+      type: "object",
+      required: ["id"],
+      properties: {
+        id: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "create_upload",
+    description:
+      "Create a short-lived direct binary upload session (supports up to 50 MiB via HTTP PUT).",
+    inputSchema: {
+      type: "object",
+      required: ["filename", "mimeType", "sizeBytes"],
+      properties: {
+        filename: { type: "string" },
+        displayName: { type: "string" },
+        mimeType: {
+          type: "string",
+          enum: ["image/jpeg", "image/png", "image/webp", "image/gif"],
+        },
+        sizeBytes: { type: "integer", minimum: 1 },
+        idempotencyKey: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "get_upload_status",
+    description: "Check the status of an upload session and retrieve the created asset once completed.",
+    inputSchema: {
+      type: "object",
+      required: ["uploadId"],
+      properties: {
+        uploadId: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "upload_small_image",
+    description:
+      "Upload a small image (<= 512 KiB) inline via base64. For larger images, use create_upload.",
+    inputSchema: {
+      type: "object",
+      required: ["filename", "mimeType", "base64"],
+      properties: {
+        filename: { type: "string" },
+        displayName: { type: "string" },
+        mimeType: {
+          type: "string",
+          enum: ["image/jpeg", "image/png", "image/webp", "image/gif"],
+        },
+        base64: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "rename_asset",
+    description: "Update the display name of an asset.",
+    inputSchema: {
+      type: "object",
+      required: ["id", "displayName"],
+      properties: {
+        id: { type: "string" },
+        displayName: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "trash_asset",
+    description: "Move an active asset into the trash (reversible, public URL remains accessible).",
+    inputSchema: {
+      type: "object",
+      required: ["id"],
+      properties: {
+        id: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "restore_asset",
+    description: "Restore a trashed asset back to active status.",
+    inputSchema: {
+      type: "object",
+      required: ["id"],
+      properties: {
+        id: { type: "string" },
+      },
+    },
+  },
+] as const
+
+function requireToolScope(principal: TokenPrincipal, ...scopes: MediaScope[]) {
+  if (!scopes.some((s) => principal.scopes.has(s))) {
+    throw new MediaAppError("FORBIDDEN", 403)
+  }
+}
+
+function decodeBase64(base64: string): Uint8Array {
+  const cleaned = base64.replace(/^data:[^;]+;base64,/, "").replace(/\s+/g, "")
+  const binary = atob(cleaned)
+  const out = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i += 1) {
+    out[i] = binary.charCodeAt(i)
+  }
+  return out
+}
+
+async function runTool(
+  env: Env,
+  principal: TokenPrincipal,
+  originUrl: string,
+  name: string,
+  args: Record<string, unknown>
+): Promise<unknown> {
+  switch (name) {
+    case "list_assets": {
+      requireToolScope(principal, "assets:read")
+      return listAssetsFromDb(env, {
+        query: typeof args.query === "string" ? args.query : undefined,
+        status: typeof args.status === "string" ? args.status : undefined,
+        page: typeof args.page === "number" ? args.page : undefined,
+        pageSize: typeof args.pageSize === "number" ? args.pageSize : undefined,
+      })
+    }
+
+    case "get_asset": {
+      requireToolScope(principal, "assets:read")
+      const id = typeof args.id === "string" ? args.id.trim() : ""
+      if (!id) throw new MediaAppError("MEDIA_ASSET_NOT_FOUND", 404)
+      return getAssetFromDb(env, id)
+    }
+
+    case "create_upload": {
+      requireToolScope(principal, "uploads:delegate", "assets:upload")
+      const { session } = await createUploadSessionInDb(env, {
+        filename: typeof args.filename === "string" ? args.filename : "",
+        displayName:
+          typeof args.displayName === "string" ? args.displayName : undefined,
+        mimeType: typeof args.mimeType === "string" ? args.mimeType : "",
+        sizeBytes:
+          typeof args.sizeBytes === "number" ? args.sizeBytes : Number.NaN,
+        createdBy: principal.tokenId,
+        originUrl,
+        idempotencyKey:
+          typeof args.idempotencyKey === "string" ? args.idempotencyKey : null,
+      })
+      return session
+    }
+
+    case "get_upload_status": {
+      requireToolScope(principal, "uploads:delegate", "assets:read")
+      const uploadId =
+        typeof args.uploadId === "string" ? args.uploadId.trim() : ""
+      const row = await env.DB.prepare(
+        `SELECT * FROM upload_sessions WHERE id = ?`
+      )
+        .bind(uploadId)
+        .first<UploadSessionRow>()
+      if (!row) throw new MediaAppError("MEDIA_UPLOAD_NOT_FOUND", 404)
+
+      let asset: MediaAssetDto | null = null
+      if (row.status === "COMPLETED") {
+        const assetRow = await env.DB.prepare(
+          `SELECT * FROM assets WHERE id = ?`
+        )
+          .bind(row.asset_id)
+          .first<AssetRow>()
+        asset = assetRow ? toAssetDto(assetRow) : null
+      }
+      return toUploadSessionDto(row, originUrl, { asset })
+    }
+
+    case "upload_small_image": {
+      requireToolScope(principal, "assets:upload")
+      const filename =
+        typeof args.filename === "string" ? args.filename.trim() : ""
+      const mimeTypeRaw =
+        typeof args.mimeType === "string" ? args.mimeType.trim() : ""
+      const base64 = typeof args.base64 === "string" ? args.base64 : ""
+      if (!filename || !base64) {
+        throw new MediaAppError("INVALID_MEDIA_FILE", 400)
+      }
+
+      let bytes: Uint8Array
+      try {
+        bytes = decodeBase64(base64)
+      } catch {
+        throw new MediaAppError("INVALID_MEDIA_FILE", 400)
+      }
+
+      const asset = await saveBufferedImageWithSession(env, {
+        filename,
+        displayName:
+          typeof args.displayName === "string" ? args.displayName : undefined,
+        mimeType: mimeTypeRaw,
+        bytes,
+        maxBytes: MAX_MCP_INLINE_BYTES,
+        createdBy: principal.tokenId,
+      })
+
+      return {
+        ...asset,
+        markdown: `![${asset.displayName}](${asset.publicUrl})`,
+      }
+    }
+
+    case "rename_asset": {
+      requireToolScope(principal, "assets:rename")
+      const id = typeof args.id === "string" ? args.id.trim() : ""
+      const displayName =
+        typeof args.displayName === "string" ? args.displayName : ""
+      return renameAssetInDb(env, id, displayName)
+    }
+
+    case "trash_asset": {
+      requireToolScope(principal, "assets:trash")
+      const id = typeof args.id === "string" ? args.id.trim() : ""
+      return trashAssetInDb(env, id)
+    }
+
+    case "restore_asset": {
+      requireToolScope(principal, "assets:restore")
+      const id = typeof args.id === "string" ? args.id.trim() : ""
+      return restoreAssetInDb(env, id)
+    }
+
+    default:
+      throw new MediaAppError("UNKNOWN_TOOL", 404)
+  }
+}
+
+export function createMcpRoutes() {
+  const router = new Hono<{ Bindings: Env; Variables: AppVariables }>()
+
+  router.post("/mcp", async (c) => {
+    const principal = await authenticateBearerToken(c)
+    if (!principal) {
+      return c.json(
+        {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32001, message: "AUTH_REQUIRED" },
+        },
+        401
+      )
+    }
+
+    let rawReq: unknown
+    try {
+      rawReq = await c.req.json()
+    } catch {
+      return c.json(
+        {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32700, message: "Parse error" },
+        },
+        400
+      )
+    }
+
+    if (!isPlainObject(rawReq)) {
+      return c.json(
+        {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32600, message: "Invalid Request" },
+        },
+        400
+      )
+    }
+
+    const req = rawReq as JsonRpcRequest
+
+    if (req.jsonrpc !== "2.0" || typeof req.method !== "string") {
+      return c.json(
+        {
+          jsonrpc: "2.0",
+          id: req.id ?? null,
+          error: { code: -32600, message: "Invalid Request" },
+        },
+        400
+      )
+    }
+
+    // Notifications without id return 202 Accepted.
+    if (req.id === undefined) {
+      return c.body(null, 202)
+    }
+
+    const id = req.id
+
+    if (req.method === "initialize") {
+      const requestedVersion =
+        typeof req.params?.protocolVersion === "string"
+          ? req.params.protocolVersion
+          : SUPPORTED_PROTOCOL_VERSIONS[0]!
+      const negotiated = SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion)
+        ? requestedVersion
+        : SUPPORTED_PROTOCOL_VERSIONS[0]!
+
+      return c.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          protocolVersion: negotiated,
+          capabilities: { tools: {} },
+          serverInfo: {
+            name: "moeblue-media",
+            version: "1.0.0",
+          },
+        },
+      })
+    }
+
+    if (req.method === "ping") {
+      return c.json({ jsonrpc: "2.0", id, result: {} })
+    }
+
+    if (req.method === "tools/list") {
+      return c.json({
+        jsonrpc: "2.0",
+        id,
+        result: { tools: MCP_TOOLS },
+      })
+    }
+
+    if (req.method === "tools/call") {
+      const toolName =
+        typeof req.params?.name === "string" ? req.params.name : ""
+      const toolArgs =
+        typeof req.params?.arguments === "object" &&
+        req.params.arguments !== null
+          ? (req.params.arguments as Record<string, unknown>)
+          : {}
+
+      try {
+        const originUrl = new URL(c.req.url).origin
+        const output = await runTool(
+          c.env,
+          principal,
+          originUrl,
+          toolName,
+          toolArgs
+        )
+        return c.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [{ type: "text", text: JSON.stringify(output) }],
+            structuredContent:
+              typeof output === "object" && output !== null ? output : undefined,
+          },
+        })
+      } catch (error) {
+        const code =
+          error instanceof MediaAppError ? error.code : "MEDIA_REQUEST_FAILED"
+        if (code === "UNKNOWN_TOOL") {
+          return c.json({
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32601, message: `Unknown tool: ${toolName}` },
+          })
+        }
+        return c.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            isError: true,
+            content: [{ type: "text", text: code }],
+          },
+        })
+      }
+    }
+
+    return c.json({
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32601, message: `Method not found: ${req.method}` },
+    })
+  })
+
+  router.all("/mcp", (c) => {
+    c.header("Allow", "POST")
+    return c.json({ error: "METHOD_NOT_ALLOWED" }, 405)
+  })
+
+  return router
+}

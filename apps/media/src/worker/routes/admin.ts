@@ -1,0 +1,272 @@
+import { Hono, type Context } from "hono"
+import {
+  isValidMediaScope,
+  MAX_MEDIA_FILE_SIZE,
+  MAX_MULTIPART_FILE_SIZE,
+  type MediaScope,
+} from "@level-insouciant/media-client"
+
+import type { AdminIdentity, AdminIdentityProvider } from "../access"
+import {
+  createUploadSessionInDb,
+  isPlainObject,
+  listAssetsFromDb,
+  MediaAppError,
+  purgeAssetInDb,
+  renameAssetInDb,
+  restoreAssetInDb,
+  trashAssetInDb,
+} from "../asset-service"
+import type { AppVariables } from "../auth"
+import { createId, generateToken, sha256Hex } from "../crypto"
+import { toTokenDto, type TokenRow } from "../db"
+import { getPurgePolicy, type Env } from "../env"
+
+type AdminVariables = AppVariables & {
+  adminIdentity: AdminIdentity | null
+}
+
+function handleError(c: Context<{ Bindings: Env; Variables: AdminVariables }>, error: unknown) {
+  if (error instanceof MediaAppError) {
+    return c.json({ error: error.code }, error.status)
+  }
+  return c.json({ error: "MEDIA_REQUEST_FAILED" }, 500)
+}
+
+export function createAdminRoutes(identityProvider: AdminIdentityProvider) {
+  const router = new Hono<{ Bindings: Env; Variables: AdminVariables }>()
+
+  router.use("/admin-api/*", async (c, next) => {
+    const identity = await identityProvider.authenticate(c.req.raw, c.env)
+    if (!identity) {
+      return c.json({ error: "AUTH_REQUIRED" }, 401)
+    }
+    c.set("adminIdentity", identity)
+    await next()
+  })
+
+  router.get("/admin-api/me", (c) => {
+    const identity = c.get("adminIdentity")!
+    return c.json({
+      email: identity.email,
+      publicBaseUrl: c.env.PUBLIC_BASE_URL.replace(/\/+$/, ""),
+      purgePolicy: getPurgePolicy(c.env),
+      maxFileSize: MAX_MEDIA_FILE_SIZE,
+      maxMultipartSize: MAX_MULTIPART_FILE_SIZE,
+    })
+  })
+
+  router.get("/admin-api/assets", async (c) => {
+    const pageRaw = Number(c.req.query("page") ?? "1")
+    const pageSizeRaw = Number(c.req.query("pageSize") ?? "24")
+    const result = await listAssetsFromDb(c.env, {
+      query: c.req.query("query"),
+      status: c.req.query("status"),
+      page: Number.isFinite(pageRaw) ? pageRaw : 1,
+      pageSize: Number.isFinite(pageSizeRaw) ? pageSizeRaw : 24,
+    })
+    return c.json(result)
+  })
+
+  router.post("/admin-api/uploads", async (c) => {
+    const identity = c.get("adminIdentity")!
+    let rawBody: unknown
+    try {
+      rawBody = await c.req.json()
+    } catch {
+      return c.json({ error: "INVALID_MEDIA_FILE" }, 400)
+    }
+    if (!isPlainObject(rawBody)) {
+      return c.json({ error: "INVALID_MEDIA_FILE" }, 400)
+    }
+
+    try {
+      const { session, created } = await createUploadSessionInDb(c.env, {
+        filename: typeof rawBody.filename === "string" ? rawBody.filename : "",
+        displayName:
+          typeof rawBody.displayName === "string"
+            ? rawBody.displayName
+            : undefined,
+        mimeType: typeof rawBody.mimeType === "string" ? rawBody.mimeType : "",
+        sizeBytes:
+          typeof rawBody.sizeBytes === "number"
+            ? rawBody.sizeBytes
+            : Number.NaN,
+        createdBy: `admin:${identity.email}`,
+        originUrl: new URL(c.req.url).origin,
+        idempotencyKey: c.req.header("Idempotency-Key"),
+      })
+      return c.json({ data: session }, created ? 201 : 200)
+    } catch (error) {
+      return handleError(c, error)
+    }
+  })
+
+  router.patch("/admin-api/assets/:id", async (c) => {
+    const id = c.req.param("id") ?? ""
+    let rawBody: unknown
+    try {
+      rawBody = await c.req.json()
+    } catch {
+      return c.json({ error: "INVALID_MEDIA_DISPLAY_NAME" }, 400)
+    }
+    if (!isPlainObject(rawBody) || typeof rawBody.displayName !== "string") {
+      return c.json({ error: "INVALID_MEDIA_DISPLAY_NAME" }, 400)
+    }
+
+    try {
+      const asset = await renameAssetInDb(c.env, id, rawBody.displayName)
+      return c.json({ data: asset })
+    } catch (error) {
+      return handleError(c, error)
+    }
+  })
+
+  router.post("/admin-api/assets/:id/trash", async (c) => {
+    const id = c.req.param("id") ?? ""
+    try {
+      const asset = await trashAssetInDb(c.env, id)
+      return c.json({ data: asset })
+    } catch (error) {
+      return handleError(c, error)
+    }
+  })
+
+  router.post("/admin-api/assets/:id/restore", async (c) => {
+    const id = c.req.param("id") ?? ""
+    try {
+      const asset = await restoreAssetInDb(c.env, id)
+      return c.json({ data: asset })
+    } catch (error) {
+      return handleError(c, error)
+    }
+  })
+
+  router.post("/admin-api/assets/:id/purge", async (c) => {
+    if (getPurgePolicy(c.env) !== "standalone") {
+      return c.json({ error: "MEDIA_PURGE_FORBIDDEN" }, 403)
+    }
+    const id = c.req.param("id") ?? ""
+    let rawBody: unknown
+    try {
+      rawBody = await c.req.json()
+    } catch {
+      return c.json({ error: "MEDIA_ASSET_VERSION_CONFLICT" }, 400)
+    }
+    if (!isPlainObject(rawBody) || typeof rawBody.expectedVersion !== "number") {
+      return c.json({ error: "MEDIA_ASSET_VERSION_CONFLICT" }, 400)
+    }
+
+    try {
+      const result = await purgeAssetInDb(c.env, id, rawBody.expectedVersion)
+      return c.json(result)
+    } catch (error) {
+      return handleError(c, error)
+    }
+  })
+
+  router.get("/admin-api/tokens", async (c) => {
+    const { results } = await c.env.DB.prepare(
+      `SELECT id, name, prefix, digest, scopes, expires_at, revoked_at, last_used_at, created_at
+       FROM api_tokens
+       ORDER BY created_at DESC`
+    ).all<TokenRow>()
+
+    return c.json({ items: results.map(toTokenDto) })
+  })
+
+  router.post("/admin-api/tokens", async (c) => {
+    let rawBody: unknown
+    try {
+      rawBody = await c.req.json()
+    } catch {
+      return c.json({ error: "MEDIA_REQUEST_FAILED" }, 400)
+    }
+    if (!isPlainObject(rawBody)) {
+      return c.json({ error: "MEDIA_REQUEST_FAILED" }, 400)
+    }
+    const body = rawBody
+
+    const name = typeof body.name === "string" ? body.name.trim() : ""
+    if (!name || name.length > 80) {
+      return c.json({ error: "MEDIA_REQUEST_FAILED" }, 400)
+    }
+
+    const rawScopes = Array.isArray(body.scopes) ? body.scopes : []
+    const scopes = [
+      ...new Set(
+        rawScopes.filter(
+          (item): item is MediaScope =>
+            typeof item === "string" && isValidMediaScope(item)
+        )
+      ),
+    ]
+    if (scopes.length === 0) {
+      return c.json({ error: "MEDIA_REQUEST_FAILED" }, 400)
+    }
+
+    let expiresAt: string | null = null
+    if (body.expiresInDays !== null && body.expiresInDays !== undefined) {
+      const days = Number(body.expiresInDays)
+      if (!Number.isInteger(days) || days < 1 || days > 365) {
+        return c.json({ error: "MEDIA_REQUEST_FAILED" }, 400)
+      }
+      expiresAt = new Date(Date.now() + days * 86_400_000).toISOString()
+    }
+
+    const id = createId()
+    const { secret, displayPrefix } = generateToken("im")
+    const digest = await sha256Hex(secret)
+    const createdAt = new Date().toISOString()
+
+    await c.env.DB.prepare(
+      `INSERT INTO api_tokens (id, name, prefix, digest, scopes, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    )
+      .bind(id, name, displayPrefix, digest, scopes.join(","), expiresAt, createdAt)
+      .run()
+
+    const row: TokenRow = {
+      id,
+      name,
+      prefix: displayPrefix,
+      digest,
+      scopes: scopes.join(","),
+      expires_at: expiresAt,
+      revoked_at: null,
+      last_used_at: null,
+      created_at: createdAt,
+    }
+
+    return c.json({ token: toTokenDto(row), secret }, 201)
+  })
+
+  router.post("/admin-api/tokens/:id/revoke", async (c) => {
+    const id = c.req.param("id") ?? ""
+    const nowIso = new Date().toISOString()
+    const result = await c.env.DB.prepare(
+      `UPDATE api_tokens
+       SET revoked_at = ?
+       WHERE id = ? AND revoked_at IS NULL`
+    )
+      .bind(nowIso, id)
+      .run()
+
+    if ((result.meta?.changes ?? 0) === 0) {
+      const exists = await c.env.DB.prepare(
+        `SELECT id, revoked_at FROM api_tokens WHERE id = ?`
+      )
+        .bind(id)
+        .first<{ id: string; revoked_at: string | null }>()
+      if (!exists) {
+        return c.json({ error: "MEDIA_ASSET_NOT_FOUND" }, 404)
+      }
+    }
+
+    return c.json({ id, revoked: true })
+  })
+
+  router.all("/admin-api/*", (c) => c.json({ error: "NOT_FOUND" }, 404))
+
+  return router
+}

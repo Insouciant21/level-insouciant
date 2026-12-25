@@ -4,6 +4,17 @@
   "main": "src/worker/index.ts",
   "compatibility_date": "2026-04-01",
   "workers_dev": false,
+  "assets": {
+    "directory": "./dist/web",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": [
+      "/api/*",
+      "/admin-api/*",
+      "/mcp",
+      "/mcp/*"
+    ]
+  },
   "triggers": {
     "crons": ["*/30 * * * *"]
   },
@@ -11,7 +22,9 @@
     "PUBLIC_BASE_URL": "https://pic.moeblue.top",
     "PURGE_POLICY": "protected",
     "ALLOWED_ORIGINS": "https://blog.moeblue.top,https://media.moeblue.top",
-    "CACHE_CONTROL": "public, max-age=86400, s-maxage=31536000"
+    "CACHE_CONTROL": "public, max-age=86400, s-maxage=31536000",
+    "CF_ACCESS_TEAM_DOMAIN": "insouciant21.cloudflareaccess.com",
+    "ADMIN_EMAILS": "insouciant21@outlook.com,tom2964318290@gmail.com"
   },
   "r2_buckets": [
     {
@@ -35,7 +48,9 @@
         "PUBLIC_BASE_URL": "https://pic-staging.moeblue.top",
         "PURGE_POLICY": "standalone",
         "ALLOWED_ORIGINS": "http://localhost:4321,http://127.0.0.1:4321",
-        "CACHE_CONTROL": "public, max-age=86400, s-maxage=31536000"
+        "CACHE_CONTROL": "public, max-age=86400, s-maxage=31536000",
+        "CF_ACCESS_TEAM_DOMAIN": "insouciant21.cloudflareaccess.com",
+        "ADMIN_EMAILS": "insouciant21@outlook.com,tom2964318290@gmail.com"
       },
       "r2_buckets": [
         {
