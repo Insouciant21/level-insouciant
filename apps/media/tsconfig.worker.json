@@ -10,5 +10,5 @@
     "isolatedModules": true,
     "noEmit": true
   },
-  "include": ["src/worker/**/*.ts", "tests/**/*.ts"]
+  "include": ["cloudflare.config.ts", "src/worker/**/*.ts", "tests/**/*.ts"]
 }

@@ -5,7 +5,7 @@ import { createMediaApp } from "./app"
 import type { Env } from "./env"
 import { reconcileStaleUploadSessions } from "./reconcile"
 
-// Local development entry point only — never bundled into production wrangler.jsonc.
+// Local development entry point only — selected only in `development` mode of cloudflare.config.ts.
 const devApp = new Hono<{ Bindings: Env }>()
 
 // Serve local Miniflare R2 objects under /local-r2/* so PUBLIC_BASE_URL previews work in dev.

@@ -9,10 +9,7 @@ const migrations = await readD1Migrations(path.join(root, "migrations"))
 export default defineConfig({
   plugins: [
     cloudflareTest({
-      wrangler: {
-        configPath: "./wrangler.jsonc",
-        environment: "staging",
-      },
+      config: true,
       miniflare: {
         bindings: {
           TEST_MIGRATIONS: migrations,

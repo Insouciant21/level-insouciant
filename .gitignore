@@ -33,6 +33,7 @@ pnpm-debug.log*
 .env
 apps/*/.dev.vars
 apps/*/.dev.vars.*
+apps/*/.cloudflare/
 apps/*/.wrangler/
 
 # typescript
