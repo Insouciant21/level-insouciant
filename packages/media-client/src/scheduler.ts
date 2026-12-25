@@ -27,8 +27,8 @@ export function createUploadScheduler() {
       const token = Symbol("upload")
       activeSizes.set(token, next.sizeBytes)
 
-      void next
-        .run()
+      void Promise.resolve()
+        .then(() => next.run())
         .then(next.resolve, next.reject)
         .finally(() => {
           activeSizes.delete(token)

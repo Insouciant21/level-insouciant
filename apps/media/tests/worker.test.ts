@@ -12,6 +12,10 @@ import {
 
 import { generateToken, sha256Hex } from "../src/worker/crypto"
 import { reconcileStaleUploadSessions } from "../src/worker/reconcile"
+import {
+  streamValidatedImageToR2,
+  UploadStreamError,
+} from "../src/worker/upload-stream"
 
 const VALID_PNG_HEADER = new Uint8Array([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
@@ -465,12 +469,23 @@ describe("media worker core", () => {
     expect(changes.nextSeq).toBe(changes.events[changes.events.length - 1]!.seq)
   })
 
-  it("reconciles stuck UPLOADING sessions from R2 and expires untouched PENDING sessions", async () => {
+  it("reconciles stuck UPLOADING sessions (verifying metadata & magic bytes), expires PENDING, and finalizes stale PURGING", async () => {
     const pastIso = new Date(Date.now() - 10 * 60 * 1000).toISOString()
     const payload = makePngBytes(128)
     const recoveredKey = "images/2026/12/recovered.png"
+    const rogueKey = "images/2026/12/rogue.png"
+    const purgingKey = "images/2026/12/purging.png"
 
     await env.BUCKET.put(recoveredKey, payload, {
+      httpMetadata: { contentType: "image/png" },
+      customMetadata: { sessionId: "sess-recover", assetId: "asset-recover" },
+    })
+    // Rogue object with wrong signature & missing ownership metadata should NOT be recovered.
+    await env.BUCKET.put(rogueKey, new Uint8Array(128), {
+      httpMetadata: { contentType: "image/png" },
+      customMetadata: { sessionId: "sess-rogue", assetId: "asset-rogue" },
+    })
+    await env.BUCKET.put(purgingKey, payload, {
       httpMetadata: { contentType: "image/png" },
     })
 
@@ -487,21 +502,178 @@ describe("media worker core", () => {
           id, token_digest, asset_id, object_key, original_filename,
           display_name, mime_type, expected_size, created_by,
           status, expires_at, created_at, updated_at
+        ) VALUES ('sess-rogue', 'd3', 'asset-rogue', ?, 'rogue.png', 'rogue.png', 'image/png', 128, 'tok-1', 'UPLOADING', ?, ?, ?)`
+      ).bind(rogueKey, pastIso, pastIso, pastIso),
+      env.DB.prepare(
+        `INSERT INTO upload_sessions (
+          id, token_digest, asset_id, object_key, original_filename,
+          display_name, mime_type, expected_size, created_by,
+          status, expires_at, created_at, updated_at
         ) VALUES ('sess-expire', 'd2', 'asset-expire', 'images/2026/12/never.png', 'never.png', 'never.png', 'image/png', 128, 'tok-1', 'PENDING', ?, ?, ?)`
       ).bind(pastIso, pastIso, pastIso),
+      env.DB.prepare(
+        `INSERT INTO assets (
+          id, display_name, object_key, public_url, original_filename,
+          mime_type, size_bytes, status, version, search_text, created_at, updated_at, trashed_at
+        ) VALUES ('asset-purging', 'purging.png', ?, 'https://pic-staging.moeblue.top/images/2026/12/purging.png', 'purging.png', 'image/png', 128, 'PURGING', 2, 'purging.png', ?, ?, ?)`
+      ).bind(purgingKey, pastIso, pastIso, pastIso),
     ])
 
     const summary = await reconcileStaleUploadSessions(env)
-    expect(summary).toEqual({ recovered: 1, expired: 1, failed: 0 })
+    expect(summary).toEqual({ recovered: 1, expired: 1, failed: 1, purged: 1 })
 
     const recoveredAsset = await env.DB.prepare(
       `SELECT status, size_bytes FROM assets WHERE id = 'asset-recover'`
     ).first<{ status: string; size_bytes: number }>()
     expect(recoveredAsset).toEqual({ status: "ACTIVE", size_bytes: 128 })
 
+    expect(await env.BUCKET.head(rogueKey)).toBeNull()
+    expect(await env.BUCKET.head(purgingKey)).toBeNull()
+
+    const purgedAsset = await env.DB.prepare(
+      `SELECT status, version FROM assets WHERE id = 'asset-purging'`
+    ).first<{ status: string; version: number }>()
+    expect(purgedAsset).toEqual({ status: "DELETED", version: 3 })
+
     const expiredSession = await env.DB.prepare(
       `SELECT status FROM upload_sessions WHERE id = 'sess-expire'`
     ).first<{ status: string }>()
     expect(expiredSession?.status).toBe("EXPIRED")
+  })
+
+  it("handles concurrent idempotency creation, expired token reads, stuck PURGING retry, JSON null, and stream abort", async () => {
+    const blog = await seedToken("blog", MEDIA_TOKEN_PRESETS.blog)
+
+    // 4-way concurrent idempotent session creation -> zero 500s, single uploadId
+    const responses = await Promise.all(
+      Array.from({ length: 4 }, () =>
+        SELF.fetch("https://media.test/api/v1/uploads", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${blog.secret}`,
+            "Content-Type": "application/json",
+            "Idempotency-Key": "concurrent-key-1",
+          },
+          body: JSON.stringify({
+            filename: "race.png",
+            mimeType: "image/png",
+            sizeBytes: 128,
+          }),
+        })
+      )
+    )
+    expect(responses.every((r) => r.status === 200 || r.status === 201)).toBe(true)
+    const ids = new Set(
+      (
+        await Promise.all(
+          responses.map((r) => r.json() as Promise<{ data: UploadSessionDto }>)
+        )
+      ).map((b) => b.data.uploadId)
+    )
+    expect(ids.size).toBe(1)
+    const [onlyUploadId] = [...ids]
+
+    // Expire that session and verify both idempotent replay and uploadToken GET return 410
+    const pastIso = new Date(Date.now() - 60_000).toISOString()
+    const freshToken = generateToken("up")
+    await env.DB.prepare(
+      `UPDATE upload_sessions SET expires_at = ?, token_digest = ? WHERE id = ?`
+    )
+      .bind(pastIso, await sha256Hex(freshToken.secret), onlyUploadId)
+      .run()
+
+    const expiredReplay = await SELF.fetch("https://media.test/api/v1/uploads", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${blog.secret}`,
+        "Content-Type": "application/json",
+        "Idempotency-Key": "concurrent-key-1",
+      },
+      body: JSON.stringify({
+        filename: "race.png",
+        mimeType: "image/png",
+        sizeBytes: 128,
+      }),
+    })
+    expect(expiredReplay.status).toBe(410)
+
+    const expiredRead = await SELF.fetch(
+      `https://media.test/api/v1/uploads/${onlyUploadId}`,
+      { headers: { Authorization: `Bearer ${freshToken.secret}` } }
+    )
+    expect(expiredRead.status).toBe(410)
+
+    // JSON null rejected cleanly with 400 (not 500)
+    const nullBody = await SELF.fetch("https://media.test/api/v1/uploads", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${blog.secret}`,
+        "Content-Type": "application/json",
+      },
+      body: "null",
+    })
+    expect(nullBody.status).toBe(400)
+
+    // Retry purge from PURGING completes cleanly with single PURGED event
+    const nowIso = new Date().toISOString()
+    await env.DB.prepare(
+      `INSERT INTO assets (
+        id, display_name, object_key, public_url, original_filename,
+        mime_type, size_bytes, status, version, search_text, created_at, updated_at, trashed_at
+      ) VALUES ('asset-stuck', 'stuck.png', 'images/2026/12/stuck.png', 'https://pic-staging.moeblue.top/images/2026/12/stuck.png', 'stuck.png', 'image/png', 128, 'PURGING', 2, 'stuck.png', ?, ?, ?)`
+    )
+      .bind(nowIso, nowIso, nowIso)
+      .run()
+
+    const retryPurge = await SELF.fetch(
+      "https://media.test/api/v1/assets/asset-stuck/purge",
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${blog.secret}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ expectedVersion: 2 }),
+      }
+    )
+    expect(retryPurge.status).toBe(200)
+    const events = await env.DB.prepare(
+      `SELECT event_type FROM asset_events WHERE asset_id = 'asset-stuck'`
+    ).all<{ event_type: string }>()
+    expect(events.results.map((r) => r.event_type)).toEqual(["PURGED"])
+
+    // Early R2 rejection cancels upstream stream without hanging & flags ambiguousR2State
+    let canceled = false
+    const source = new ReadableStream({
+      type: "bytes",
+      start(controller) {
+        controller.enqueue(makePngBytes(128))
+      },
+      cancel() {
+        canceled = true
+      },
+    })
+    const failingBucket = {
+      async put() {
+        throw new Error("simulated r2 failure")
+      },
+    } as unknown as R2Bucket
+
+    await expect(
+      streamValidatedImageToR2({
+        body: source,
+        bucket: failingBucket,
+        objectKey: "images/2026/12/fail.png",
+        assetId: "a-fail",
+        sessionId: "s-fail",
+        expectedSize: 1024,
+        expectedMime: "image/png",
+        cacheControl: "public, max-age=86400",
+      })
+    ).rejects.toMatchObject({
+      name: "UploadStreamError",
+      ambiguousR2State: true,
+    } satisfies Partial<UploadStreamError>)
+    expect(canceled).toBe(true)
   })
 })
