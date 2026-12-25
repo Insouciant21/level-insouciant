@@ -1,0 +1,34 @@
+import type { PurgePolicy } from "@level-insouciant/media-client"
+
+export interface Env {
+  DB: D1Database
+  BUCKET: R2Bucket
+  PUBLIC_BASE_URL: string
+  PURGE_POLICY?: string
+  ALLOWED_ORIGINS?: string
+  CACHE_CONTROL?: string
+  MAX_MULTIPART_BYTES?: string
+}
+
+export function getPurgePolicy(env: Env): PurgePolicy {
+  return env.PURGE_POLICY?.trim().toLowerCase() === "standalone"
+    ? "standalone"
+    : "protected"
+}
+
+export function getCacheControl(env: Env): string {
+  return (
+    env.CACHE_CONTROL?.trim() || "public, max-age=86400, s-maxage=31536000"
+  )
+}
+
+export function getAllowedOrigins(env: Env): Set<string> {
+  const raw = env.ALLOWED_ORIGINS?.trim()
+  if (!raw) return new Set()
+  return new Set(
+    raw
+      .split(",")
+      .map((item) => item.trim().replace(/\/+$/, ""))
+      .filter(Boolean)
+  )
+}

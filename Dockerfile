@@ -9,17 +9,23 @@ WORKDIR /app
 
 FROM base AS deps
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
-RUN pnpm install --frozen-lockfile
+COPY packages/media-client/package.json ./packages/media-client/package.json
+COPY apps/media/package.json ./apps/media/package.json
+RUN pnpm --filter 'level-insouciant...' --fail-if-no-match install --frozen-lockfile
 
 FROM base AS prod-deps
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
-RUN pnpm install --prod --frozen-lockfile
+COPY packages/media-client/package.json ./packages/media-client/package.json
+COPY apps/media/package.json ./apps/media/package.json
+RUN pnpm --filter 'level-insouciant...' --fail-if-no-match install --prod --frozen-lockfile
 
 FROM deps AS builder
 COPY . .
-RUN pnpm build \
+RUN pnpm --filter @level-insouciant/media-client build \
+  && pnpm build \
   && mkdir -p /app/.prisma-generated \
-  && cp -a node_modules/.pnpm/@prisma+client*/node_modules/.prisma/client /app/.prisma-generated/client
+  && PRISMA_CLIENT_DIR="$(node -e 'const path = require("node:path"); console.log(path.resolve(path.dirname(require.resolve("@prisma/client/package.json")), "../../.prisma/client"))')" \
+  && cp -a "$PRISMA_CLIENT_DIR" /app/.prisma-generated/client
 
 FROM deps AS migrate
 ENV NODE_ENV=production
@@ -36,6 +42,8 @@ ENV PORT=3000
 RUN groupadd --system --gid 1001 nodejs \
   && useradd --system --uid 1001 --gid nodejs astro
 COPY --from=prod-deps --chown=astro:nodejs /app/node_modules ./node_modules
+COPY --from=builder --chown=astro:nodejs /app/packages/media-client/package.json ./packages/media-client/package.json
+COPY --from=builder --chown=astro:nodejs /app/packages/media-client/dist ./packages/media-client/dist
 COPY --from=builder --chown=astro:nodejs /app/.prisma-generated/client ./node_modules/.prisma/client
 COPY --from=builder --chown=astro:nodejs /app/dist ./dist
 COPY --from=builder --chown=astro:nodejs /app/package.json ./package.json

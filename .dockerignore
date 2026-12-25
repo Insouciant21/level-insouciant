@@ -1,16 +1,24 @@
 .git
 node_modules
+**/node_modules
 coverage
 .env*
 !.env.example
+**/.dev.vars*
+**/.wrangler
 .codex
 .superpowers
 .worktrees
+apps/*
+!apps/media/
+apps/media/*
+!apps/media/package.json
 docs/
 *.log
 *.tsbuildinfo
 
 dist
+packages/*/dist
 .astro
 
 **/*.test.*
