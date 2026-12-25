@@ -6,6 +6,7 @@ import {
   type MediaAssetDto,
 } from "@level-insouciant/media-client"
 
+import { purgeCdnCacheUrl } from "./cdn-purge"
 import { createId } from "./crypto"
 import {
   buildInsertEventStmt,
@@ -480,6 +481,7 @@ export async function reconcileStaleUploadSessions(
     ])
 
     if ((finalizeRes?.meta?.changes ?? 0) > 0) {
+      await purgeCdnCacheUrl(env, row.public_url)
       purged += 1
     }
   }

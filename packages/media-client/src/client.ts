@@ -200,15 +200,20 @@ export function createMediaServiceClient(options: MediaServiceClientOptions) {
     async purgeAsset(
       id: string,
       expectedVersion: number
-    ): Promise<{ assetId: string; status: "DELETED" }> {
-      return request<{ assetId: string; status: "DELETED" }>(
-        `/api/v1/assets/${encodeURIComponent(id)}/purge`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ expectedVersion }),
-        }
-      )
+    ): Promise<{
+      assetId: string
+      status: "DELETED"
+      cachePurged?: boolean | null
+    }> {
+      return request<{
+        assetId: string
+        status: "DELETED"
+        cachePurged?: boolean | null
+      }>(`/api/v1/assets/${encodeURIComponent(id)}/purge`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ expectedVersion }),
+      })
     },
 
     async listChanges(

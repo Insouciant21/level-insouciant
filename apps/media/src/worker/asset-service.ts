@@ -11,6 +11,7 @@ import {
 } from "@level-insouciant/media-client"
 
 import type { TokenPrincipal } from "./auth"
+import { purgeCdnCacheUrl } from "./cdn-purge"
 import { createId, createObjectKey, generateToken, sha256Hex } from "./crypto"
 import {
   buildInsertEventStmt,
@@ -754,7 +755,7 @@ export async function purgeAssetInDb(
   env: Env,
   id: string,
   expectedVersion: number
-): Promise<{ assetId: string; status: "DELETED" }> {
+): Promise<{ assetId: string; status: "DELETED"; cachePurged: boolean | null }> {
   if (!Number.isInteger(expectedVersion) || expectedVersion < 1) {
     throw new MediaAppError("MEDIA_ASSET_VERSION_CONFLICT", 400)
   }
@@ -766,7 +767,7 @@ export async function purgeAssetInDb(
     throw new MediaAppError("MEDIA_ASSET_NOT_FOUND", 404)
   }
   if (existing.status === "DELETED") {
-    return { assetId: id, status: "DELETED" }
+    return { assetId: id, status: "DELETED", cachePurged: null }
   }
   if (
     existing.status !== "TRASHED" &&
@@ -846,7 +847,8 @@ export async function purgeAssetInDb(
     ])
 
     if ((finalizeRes?.meta?.changes ?? 0) === 1) {
-      return { assetId: id, status: "DELETED" }
+      const cachePurged = await purgeCdnCacheUrl(env, existing.public_url)
+      return { assetId: id, status: "DELETED", cachePurged }
     }
 
     // Never report DELETED unless database actually confirms DELETED.
@@ -854,7 +856,8 @@ export async function purgeAssetInDb(
       .bind(id)
       .first<{ status: string }>()
     if (latest?.status === "DELETED") {
-      return { assetId: id, status: "DELETED" }
+      const cachePurged = await purgeCdnCacheUrl(env, existing.public_url)
+      return { assetId: id, status: "DELETED", cachePurged }
     }
     throw new MediaAppError("MEDIA_REQUEST_FAILED", 500)
   } catch (error) {
@@ -866,7 +869,8 @@ export async function purgeAssetInDb(
         .bind(id)
         .first<{ status: string }>()
       if (check?.status === "DELETED") {
-        return { assetId: id, status: "DELETED" }
+        const cachePurged = await purgeCdnCacheUrl(env, existing.public_url)
+        return { assetId: id, status: "DELETED", cachePurged }
       }
       // Keep status = 'PURGING' with expired lease so cron and retries both finalize it cleanly.
       await env.DB.prepare(
