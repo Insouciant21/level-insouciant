@@ -84,18 +84,21 @@ const storageProvider = {
 const tx = {
   mediaAsset: {
     findUnique: vi.fn(),
+    findMany: vi.fn(),
     create: vi.fn(),
     update: vi.fn(),
     updateMany: vi.fn(),
   },
   articleMediaReference: {
     deleteMany: vi.fn(),
+    createMany: vi.fn(),
     upsert: vi.fn(),
     count: vi.fn(),
   },
   unresolvedMediaReference: {
     findMany: vi.fn(),
     deleteMany: vi.fn(),
+    createMany: vi.fn(),
     count: vi.fn(),
   },
   article: {
@@ -121,9 +124,12 @@ function resetMocks() {
   )
   tx.mediaAsset.update.mockResolvedValue({ ...asset, status: "DELETING" })
   tx.mediaAsset.updateMany.mockResolvedValue({ count: 1 })
+  tx.mediaAsset.findMany.mockResolvedValue([])
   tx.articleMediaReference.deleteMany.mockResolvedValue({ count: 0 })
+  tx.articleMediaReference.createMany.mockResolvedValue({ count: 0 })
   tx.articleMediaReference.count.mockResolvedValue(0)
   tx.unresolvedMediaReference.findMany.mockResolvedValue([])
+  tx.unresolvedMediaReference.createMany.mockResolvedValue({ count: 0 })
   tx.unresolvedMediaReference.count.mockResolvedValue(0)
   tx.article.findMany.mockResolvedValue([])
   tx.article.update.mockResolvedValue({ ...article, content: "Intro\n" })
@@ -655,12 +661,28 @@ describe("media asset service", () => {
         affectedArticleCount: 0,
       })
 
-      // 7. Explicit Worker 403 MEDIA_PURGE_FORBIDDEN propagates to caller instead of being masked as HTTP 200 DELETE_FAILED
+      // 7. Explicit Worker 403 FORBIDDEN (missing assets:purge scope) maps to MEDIA_PURGE_FORBIDDEN
+      //    AND compensates rewritten articles via Article.version CAS!
       tx.mediaAsset.findUnique
         .mockResolvedValueOnce({ ...asset, remoteVersion: 3, status: "TRASHED" })
         .mockResolvedValueOnce({ ...asset, remoteVersion: 3, status: "TRASHED" })
-      vi.mocked(prisma.article.findMany).mockResolvedValueOnce([] as never)
-      vi.mocked(prisma.mediaAsset.updateMany).mockResolvedValueOnce({ count: 1 })
+      tx.mediaAsset.findMany.mockResolvedValueOnce([
+        { id: asset.id, publicUrl: asset.publicUrl, status: "TRASHED" },
+      ])
+      vi.mocked(prisma.article.findMany).mockResolvedValueOnce([
+        { ...article, version: "33333333-3333-4333-8333-333333333333" },
+      ] as never)
+      tx.article.update
+        .mockResolvedValueOnce({
+          ...article,
+          content: "Intro\n",
+          cover: null,
+          version: "44444444-4444-4444-8444-444444444444",
+        })
+        .mockResolvedValueOnce({
+          ...article,
+          version: "55555555-5555-4555-8555-555555555555",
+        })
       globalThis.fetch = vi
         .fn()
         .mockResolvedValueOnce(
@@ -669,7 +691,7 @@ describe("media asset service", () => {
           })
         )
         .mockResolvedValueOnce(
-          new Response(JSON.stringify({ error: "MEDIA_PURGE_FORBIDDEN" }), {
+          new Response(JSON.stringify({ error: "FORBIDDEN" }), {
             status: 403,
           })
         )
@@ -677,6 +699,45 @@ describe("media asset service", () => {
       await expect(
         deleteMediaAsset(asset.id, "admin-1", { purge: true })
       ).rejects.toThrow("MEDIA_PURGE_FORBIDDEN")
+
+      // Article was CAS-restored to original content & cover and references were re-synced
+      expect(tx.article.update).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          where: {
+            id: article.id,
+            version: "44444444-4444-4444-8444-444444444444",
+          },
+          data: expect.objectContaining({
+            content: article.content,
+            cover: article.cover,
+          }),
+        })
+      )
+      expect(tx.articleMediaReference.createMany).toHaveBeenCalled()
+
+      // 8. Lost claim when synced row is already ACTIVE v4 throws MEDIA_ASSET_VERSION_CONFLICT (not HTTP 200 DELETE_FAILED)
+      tx.mediaAsset.findUnique
+        .mockResolvedValueOnce({ ...asset, remoteVersion: 3, status: "TRASHED" })
+        .mockResolvedValueOnce({ ...asset, remoteVersion: 3, status: "TRASHED" })
+      vi.mocked(prisma.article.findMany).mockResolvedValueOnce([] as never)
+      vi.mocked(prisma.mediaAsset.updateMany).mockResolvedValueOnce({ count: 0 })
+      vi.mocked(prisma.mediaAsset.findUnique).mockResolvedValueOnce({
+        ...asset,
+        status: "ACTIVE",
+        remoteVersion: 4,
+      } as never)
+      globalThis.fetch = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ data: trashedRemoteDto }), {
+            status: 200,
+          })
+        )
+        .mockRejectedValueOnce(new Error("connection dropped"))
+
+      await expect(
+        deleteMediaAsset(asset.id, "admin-1", { purge: true })
+      ).rejects.toThrow("MEDIA_ASSET_VERSION_CONFLICT")
     } finally {
       process.env = originalEnv
       globalThis.fetch = originalFetch

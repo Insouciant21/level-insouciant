@@ -5,7 +5,10 @@ import type {
   MediaProvider,
   Prisma,
 } from "@prisma/client"
-import { uploadDirectBytes } from "@level-insouciant/media-client"
+import {
+  MediaServiceError,
+  uploadDirectBytes,
+} from "@level-insouciant/media-client"
 
 import {
   buildSearchDocument,
@@ -18,7 +21,10 @@ import {
 } from "@/lib/media/config"
 import { prisma } from "@/lib/prisma"
 import { invalidatePublicPages } from "@/server/public-page-cache"
-import { canonicalizeAssetUrl } from "@/lib/media/reference-sync"
+import {
+  canonicalizeAssetUrl,
+  syncArticleMediaReferences,
+} from "@/lib/media/reference-sync"
 import { removeImageReferences } from "@/lib/media/references"
 import {
   normalizeMediaServiceError,
@@ -538,6 +544,26 @@ function isPrismaRecordNotFound(error: unknown): boolean {
   )
 }
 
+function normalizePurgeWorkerError(error: unknown): Error {
+  if (
+    error instanceof MediaServiceError &&
+    (error.status === 403 ||
+      error.code === "FORBIDDEN" ||
+      error.code === "MEDIA_PURGE_FORBIDDEN")
+  ) {
+    return new Error("MEDIA_PURGE_FORBIDDEN")
+  }
+  return normalizeMediaServiceError(error)
+}
+
+function isExplicitPreR2PurgeRejection(code: string): boolean {
+  return (
+    code === "MEDIA_PURGE_FORBIDDEN" ||
+    code === "MEDIA_ASSET_VERSION_CONFLICT" ||
+    code === "MEDIA_ASSET_NOT_AVAILABLE"
+  )
+}
+
 export async function deleteMediaAsset(
   id: string,
   editorUserId: string,
@@ -655,6 +681,10 @@ export async function deleteMediaAsset(
     const claimStaleCutoff = new Date(
       claimTime.getTime() - REMOTE_DELETING_LEASE_MS
     )
+    const rewrittenSnapshots: Array<{
+      rewrite: ArticleRewrite
+      postRewriteVersion: string | undefined
+    }> = []
 
     await prisma.$transaction(async (tx) => {
       const txMedia = tx.mediaAsset as typeof tx.mediaAsset & {
@@ -767,6 +797,12 @@ export async function deleteMediaAsset(
           throw error
         }
 
+        rewrittenSnapshots.push({
+          rewrite,
+          postRewriteVersion:
+            typeof updated.version === "string" ? updated.version : undefined,
+        })
+
         await createArticleRevisionSnapshot(
           tx,
           updated,
@@ -789,7 +825,103 @@ export async function deleteMediaAsset(
     try {
       purgeRes = await client.purgeAsset(id, remoteAsset.version)
     } catch (error) {
-      const normalized = normalizeMediaServiceError(error)
+      const normalized = normalizePurgeWorkerError(error)
+      const preR2Rejected = isExplicitPreR2PurgeRejection(normalized.message)
+
+      // When Worker explicitly rejected BEFORE deleting R2 (403 forbidden or 409 state/version
+      // conflict — e.g. concurrently restored to ACTIVE before our GET was delivered),
+      // safely compensate any rewritten articles via Article.version CAS so original
+      // content, cover, and references are preserved without clobbering concurrent edits!
+      if (preR2Rejected) {
+        const revertTargetStatus: MediaAssetStatus =
+          projectedAsset.status === "DELETE_FAILED" ? "DELETE_FAILED" : "TRASHED"
+        let restoredArticleCount = 0
+        let alreadyDeleted = false
+
+        await prisma.$transaction(async (tx) => {
+          const txMedia = tx.mediaAsset as typeof tx.mediaAsset & {
+            updateMany?: typeof tx.mediaAsset.updateMany
+          }
+          const reverted =
+            typeof txMedia.updateMany === "function"
+              ? await txMedia.updateMany({
+                  where: {
+                    id,
+                    status: "DELETING",
+                    remoteVersion: remoteAsset.version,
+                    updatedAt: claimTime,
+                  },
+                  data: { status: revertTargetStatus },
+                })
+              : { count: 1 }
+
+          if (reverted.count === 0) {
+            const latest = await tx.mediaAsset.findUnique({ where: { id } })
+            if (latest?.status === "DELETED") {
+              alreadyDeleted = true
+              return
+            }
+          }
+
+          if (rewrittenSnapshots.length === 0) {
+            return
+          }
+
+          for (const snap of rewrittenSnapshots) {
+            let restored: Article
+            try {
+              restored = await tx.article.update({
+                where: snap.postRewriteVersion
+                  ? {
+                      id: snap.rewrite.article.id,
+                      version: snap.postRewriteVersion,
+                    }
+                  : { id: snap.rewrite.article.id },
+                data: {
+                  content: snap.rewrite.article.content,
+                  cover: snap.rewrite.article.cover,
+                  searchDocument: buildSearchDocument({
+                    title: snap.rewrite.article.title,
+                    desc: snap.rewrite.article.desc,
+                    category: snap.rewrite.article.category,
+                    tags: snap.rewrite.article.tags,
+                    content: snap.rewrite.article.content,
+                  }),
+                  lastEditedByUserId: editorUserId,
+                },
+              })
+            } catch (restoreErr) {
+              if (isPrismaRecordNotFound(restoreErr)) {
+                // Concurrent article edit happened after rewrite; never clobber it.
+                continue
+              }
+              throw restoreErr
+            }
+
+            restoredArticleCount += 1
+            await createArticleRevisionSnapshot(
+              tx,
+              restored,
+              editorUserId,
+              `Restored after remote media purge rejected: ${projectedAsset.displayName}`
+            )
+            await syncArticleMediaReferences(tx, restored)
+          }
+        })
+
+        if (restoredArticleCount > 0) invalidatePublicPages()
+
+        if (alreadyDeleted) {
+          return {
+            assetId: id,
+            status: "DELETED",
+            affectedArticleCount: rewrites.length,
+          }
+        }
+
+        throw normalized
+      }
+
       const reverted = await prisma.mediaAsset.updateMany({
         where: {
           id,
@@ -809,16 +941,13 @@ export async function deleteMediaAsset(
             affectedArticleCount: rewrites.length,
           }
         }
-      }
-
-      // Surface explicit policy/version rejections directly to admin UI instead of
-      // masking them as generic retryable storage failures.
-      if (
-        normalized.message === "MEDIA_PURGE_FORBIDDEN" ||
-        normalized.message === "MEDIA_ASSET_VERSION_CONFLICT" ||
-        normalized.message === "MEDIA_ASSET_NOT_AVAILABLE"
-      ) {
-        throw normalized
+        if (
+          latest &&
+          (latest.status === "ACTIVE" ||
+            latest.remoteVersion > remoteAsset.version)
+        ) {
+          throw new Error("MEDIA_ASSET_VERSION_CONFLICT")
+        }
       }
 
       return {
@@ -1151,7 +1280,7 @@ export async function retryMediaAssetDeletion(
     try {
       purgeRes = await client.purgeAsset(id, remoteAsset.version)
     } catch (error) {
-      const normalized = normalizeMediaServiceError(error)
+      const normalized = normalizePurgeWorkerError(error)
       const reverted = await prisma.mediaAsset.updateMany({
         where: {
           id,
@@ -1171,13 +1300,16 @@ export async function retryMediaAssetDeletion(
             affectedArticleCount: 0,
           }
         }
+        if (
+          latest &&
+          (latest.status === "ACTIVE" ||
+            latest.remoteVersion > remoteAsset.version)
+        ) {
+          throw new Error("MEDIA_ASSET_VERSION_CONFLICT")
+        }
       }
 
-      if (
-        normalized.message === "MEDIA_PURGE_FORBIDDEN" ||
-        normalized.message === "MEDIA_ASSET_VERSION_CONFLICT" ||
-        normalized.message === "MEDIA_ASSET_NOT_AVAILABLE"
-      ) {
+      if (isExplicitPreR2PurgeRejection(normalized.message)) {
         throw normalized
       }
 

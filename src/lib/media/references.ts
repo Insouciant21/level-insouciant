@@ -34,9 +34,8 @@ type MdxNode = {
 
 const HTML_IMG_SRC_RE =
   /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi
-const FALLBACK_MD_IMAGE_IN_HTML_RE =
-  /!\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^"']*["'])?\s*\)/g
-const FALLBACK_REF_IMAGE_IN_HTML_RE = /!\[([^\]]*)\](?:\[([^\]]*)\])?(?!\()/g
+const ANGLE_BRACKET_URL_RE = /<(https?:\/\/[^<>\r\n]+)>/gi
+const RAW_HTTP_URL_RE = /\bhttps?:\/\/[^\s"'<>()`]+/gi
 
 const commonMarkFallbackParser = unified().use(remarkParse).use(remarkGfm)
 
@@ -44,9 +43,10 @@ const commonMarkFallbackParser = unified().use(remarkParse).use(remarkGfm)
  * Fallback scanner used ONLY when full MDX parsing fails (e.g., non-self-closing
  * HTML `<img src="...">` tags or unclosed HTML blocks like `<div>\n![draft](url)`).
  * Uses CommonMark + GFM (`remark-parse`, without `remark-mdx`) so fenced/blockquote/
- * indented code blocks and inline code spans stay ignored, while HTML blocks are
- * additionally scanned for inline/reference Markdown images that CommonMark keeps
- * as raw HTML text inside unclosed tags.
+ * indented code blocks and inline code spans stay ignored, while raw HTML blocks are
+ * scanned for all HTTP(S) URLs (including angle-bracket destinations with spaces) so
+ * any managed image URL inside an unclosed HTML block still acquires `FOR SHARE` and
+ * stays symmetric with the delete-side incomplete-draft guard.
  */
 export function extractFallbackImageReferences(source: string): MediaReference[] {
   const tree = commonMarkFallbackParser.parse(source) as MdxNode
@@ -65,37 +65,35 @@ export function extractFallbackImageReferences(source: string): MediaReference[]
   }
 
   visitAllNodes(tree, (node) => {
-    for (const url of getNodeImageUrls(node, definitions)) {
+    const directUrls = getNodeImageUrls(node, definitions)
+    const recordedInThisNode = new Set<string>()
+    for (const url of directUrls) {
       recordUrl(url)
+      recordedInThisNode.add(url.trim())
     }
 
-    // CommonMark treats `<div>\n![img](url)` as a raw HTML block where Markdown
-    // image syntax is not parsed into `image` AST nodes. Scan raw HTML nodes so
-    // incomplete drafts still lock and protect referenced media URLs.
+    // CommonMark treats `<div>\n...` as a raw HTML block where Markdown images,
+    // quoted titles with apostrophes, nested brackets, or block-internal link
+    // definitions are kept as raw HTML text. Extract all HTTP(S) URLs inside the
+    // HTML node without double-counting URLs already captured by `<img src=...>`.
     if (node.type === "html" && typeof node.value === "string") {
-      FALLBACK_MD_IMAGE_IN_HTML_RE.lastIndex = 0
+      ANGLE_BRACKET_URL_RE.lastIndex = 0
       let match: RegExpExecArray | null
-      while ((match = FALLBACK_MD_IMAGE_IN_HTML_RE.exec(node.value)) !== null) {
-        recordUrl(match[1] ?? "")
+      while ((match = ANGLE_BRACKET_URL_RE.exec(node.value)) !== null) {
+        const candidate = (match[1] ?? "").trim()
+        if (candidate && !recordedInThisNode.has(candidate)) {
+          recordUrl(candidate)
+          recordedInThisNode.add(candidate)
+        }
       }
 
-      if (definitions.size > 0) {
-        FALLBACK_REF_IMAGE_IN_HTML_RE.lastIndex = 0
-        while (
-          (match = FALLBACK_REF_IMAGE_IN_HTML_RE.exec(node.value)) !== null
-        ) {
-          const alt = match[1] ?? ""
-          const label = match[2]
-          const refId = (
-            label !== undefined && label.trim() !== "" ? label : alt
-          )
-            .trim()
-            .replace(/\s+/g, " ")
-            .toLowerCase()
-          const resolved = refId ? definitions.get(refId) : undefined
-          if (resolved) {
-            recordUrl(resolved)
-          }
+      const strippedAngle = node.value.replace(ANGLE_BRACKET_URL_RE, " ")
+      RAW_HTTP_URL_RE.lastIndex = 0
+      while ((match = RAW_HTTP_URL_RE.exec(strippedAngle)) !== null) {
+        const candidate = (match[0] ?? "").trim()
+        if (candidate && !recordedInThisNode.has(candidate)) {
+          recordUrl(candidate)
+          recordedInThisNode.add(candidate)
         }
       }
     }

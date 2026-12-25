@@ -20,6 +20,7 @@ type MediaAssetCardProps = {
   onOpen: (asset: MediaAssetSummary) => void
   onChanged: (updatedAsset?: MediaAssetSummary) => void
   onDeleted: (assetId: string, options?: { cachePurged?: boolean | null }) => void
+  onOperationError?: (message: string | null) => void
 }
 
 const MediaAssetCard = memo(function MediaAssetCard({
@@ -29,6 +30,7 @@ const MediaAssetCard = memo(function MediaAssetCard({
   onOpen,
   onChanged,
   onDeleted,
+  onOperationError,
 }: MediaAssetCardProps) {
   const [isRenaming, setIsRenaming] = useState(false)
   const [displayName, setDisplayName] = useState(asset.displayName)
@@ -96,6 +98,7 @@ const MediaAssetCard = memo(function MediaAssetCard({
 
     setIsBusy(true)
     setError(null)
+    onOperationError?.(null)
 
     try {
       const result =
@@ -106,7 +109,12 @@ const MediaAssetCard = memo(function MediaAssetCard({
             : await deleteMediaAsset(asset.id)
 
       if (result.status === "DELETE_FAILED") {
-        setError("远端彻底删除失败，关联文章引用已清理，请排查后点击重试。")
+        const message =
+          result.affectedArticleCount > 0
+            ? `远端彻底删除失败（已清理 ${result.affectedArticleCount} 篇关联文章引用），请排查后点击重试。`
+            : "远端彻底删除失败，请排查后点击重试。"
+        setError(message)
+        onOperationError?.(message)
         onChanged()
       } else if (result.status === "TRASHED") {
         onChanged()
@@ -114,7 +122,10 @@ const MediaAssetCard = memo(function MediaAssetCard({
         onDeleted(asset.id, { cachePurged: result.cachePurged })
       }
     } catch (deleteError) {
-      setError(deleteError instanceof Error ? deleteError.message : "删除失败")
+      const message =
+        deleteError instanceof Error ? deleteError.message : "删除失败"
+      setError(message)
+      onOperationError?.(message)
       if (mode === "purge" || mode === "retry") {
         onChanged()
       }

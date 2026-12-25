@@ -419,94 +419,103 @@ export async function reconcileStaleUploadSessions(
 
   let purged = 0
   const urlsToPurgeCdn: string[] = []
-  for (const row of stalePurges) {
-    const itemNow = new Date()
-    const itemNowIso = itemNow.toISOString()
-    const claimToken = createId()
-    const leaseExpiresAt = new Date(
-      itemNow.getTime() + 2 * 60 * 1000
-    ).toISOString()
+  try {
+    for (const row of stalePurges) {
+      const itemNow = new Date()
+      const itemNowIso = itemNow.toISOString()
+      const claimToken = createId()
+      const leaseExpiresAt = new Date(
+        itemNow.getTime() + 2 * 60 * 1000
+      ).toISOString()
 
-    const claim = await env.DB.prepare(
-      `UPDATE assets
-       SET status = 'PURGING', claim_token = ?, purge_lease_expires_at = ?, updated_at = ?
-       WHERE id = ? AND version = ?
-         AND (
-           status = 'PURGE_FAILED'
-           OR (status = 'PURGING' AND (purge_lease_expires_at IS NULL OR purge_lease_expires_at <= ?))
-         )`
-    )
-      .bind(claimToken, leaseExpiresAt, itemNowIso, row.id, row.version, itemNowIso)
-      .run()
-
-    if ((claim.meta?.changes ?? 0) === 0) {
-      continue
-    }
-
-    try {
-      await env.BUCKET.delete(row.object_key)
-    } catch {
-      await env.DB.prepare(
+      const claim = await env.DB.prepare(
         `UPDATE assets
-         SET status = 'PURGE_FAILED', purge_lease_expires_at = NULL, updated_at = ?
-         WHERE id = ? AND claim_token = ? AND status = 'PURGING'`
+         SET status = 'PURGING', claim_token = ?, purge_lease_expires_at = ?, updated_at = ?
+         WHERE id = ? AND version = ?
+           AND (
+             status = 'PURGE_FAILED'
+             OR (status = 'PURGING' AND (purge_lease_expires_at IS NULL OR purge_lease_expires_at <= ?))
+           )`
       )
-        .bind(new Date().toISOString(), row.id, claimToken)
+        .bind(
+          claimToken,
+          leaseExpiresAt,
+          itemNowIso,
+          row.id,
+          row.version,
+          itemNowIso
+        )
         .run()
-        .catch(() => undefined)
-      continue
+
+      if ((claim.meta?.changes ?? 0) === 0) {
+        continue
+      }
+
+      try {
+        await env.BUCKET.delete(row.object_key)
+      } catch {
+        await env.DB.prepare(
+          `UPDATE assets
+           SET status = 'PURGE_FAILED', purge_lease_expires_at = NULL, updated_at = ?
+           WHERE id = ? AND claim_token = ? AND status = 'PURGING'`
+        )
+          .bind(new Date().toISOString(), row.id, claimToken)
+          .run()
+          .catch(() => undefined)
+        continue
+      }
+
+      const finalizedIso = new Date().toISOString()
+      const nextVersion = row.version + 1
+      const tombstone: MediaAssetDto = {
+        ...toAssetDto(row),
+        status: "DELETED",
+        version: nextVersion,
+        updatedAt: finalizedIso,
+        deletedAt: finalizedIso,
+      }
+
+      const [finalizeRes] = await env.DB.batch([
+        env.DB.prepare(
+          `UPDATE assets
+           SET status = 'DELETED', deleted_at = ?, claim_token = NULL, purge_lease_expires_at = NULL, version = ?, updated_at = ?
+           WHERE id = ? AND version = ? AND claim_token = ? AND status = 'PURGING'`
+        ).bind(
+          finalizedIso,
+          nextVersion,
+          finalizedIso,
+          row.id,
+          row.version,
+          claimToken
+        ),
+        buildInsertEventStmt(
+          env.DB,
+          {
+            assetId: row.id,
+            assetVersion: nextVersion,
+            eventType: "PURGED",
+            payload: tombstone,
+            createdAt: finalizedIso,
+          },
+          { onlyIfUpdated: true }
+        ),
+      ])
+
+      if ((finalizeRes?.meta?.changes ?? 0) > 0) {
+        urlsToPurgeCdn.push(row.public_url)
+        purged += 1
+      }
     }
-
-    const finalizedIso = new Date().toISOString()
-    const nextVersion = row.version + 1
-    const tombstone: MediaAssetDto = {
-      ...toAssetDto(row),
-      status: "DELETED",
-      version: nextVersion,
-      updatedAt: finalizedIso,
-      deletedAt: finalizedIso,
+  } finally {
+    // Always flush best-effort CDN cache purges for already-finalized tombstones
+    // even if a subsequent D1 write throws, without consuming earlier purge leases.
+    const CDN_PURGE_CONCURRENCY = 5
+    for (let i = 0; i < urlsToPurgeCdn.length; i += CDN_PURGE_CONCURRENCY) {
+      const slice = urlsToPurgeCdn.slice(i, i + CDN_PURGE_CONCURRENCY)
+      await Promise.allSettled(
+        slice.map((url) => purgeCdnCacheUrl(env, url))
+      )
     }
-
-    const [finalizeRes] = await env.DB.batch([
-      env.DB.prepare(
-        `UPDATE assets
-         SET status = 'DELETED', deleted_at = ?, claim_token = NULL, purge_lease_expires_at = NULL, version = ?, updated_at = ?
-         WHERE id = ? AND version = ? AND claim_token = ? AND status = 'PURGING'`
-      ).bind(
-        finalizedIso,
-        nextVersion,
-        finalizedIso,
-        row.id,
-        row.version,
-        claimToken
-      ),
-      buildInsertEventStmt(
-        env.DB,
-        {
-          assetId: row.id,
-          assetVersion: nextVersion,
-          eventType: "PURGED",
-          payload: tombstone,
-          createdAt: finalizedIso,
-        },
-        { onlyIfUpdated: true }
-      ),
-    ])
-
-    if ((finalizeRes?.meta?.changes ?? 0) > 0) {
-      urlsToPurgeCdn.push(row.public_url)
-      purged += 1
-    }
-  }
-
-  // Run best-effort CDN cache purges AFTER all R2/D1 lease work finishes, in bounded
-  // concurrency batches so external Cloudflare API latency never eats into purge leases.
-  const CDN_PURGE_CONCURRENCY = 5
-  for (let i = 0; i < urlsToPurgeCdn.length; i += CDN_PURGE_CONCURRENCY) {
-    const slice = urlsToPurgeCdn.slice(i, i + CDN_PURGE_CONCURRENCY)
-    await Promise.allSettled(
-      slice.map((url) => purgeCdnCacheUrl(env, url))
-    )
   }
 
   return { recovered, expired, failed, purged }

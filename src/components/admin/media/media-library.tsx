@@ -42,6 +42,7 @@ function MediaLibrary({ initialData }: MediaLibraryProps) {
   const [isSyncing, setIsSyncing] = useState(false)
   const [syncError, setSyncError] = useState<string | null>(null)
   const [cachePurgeWarning, setCachePurgeWarning] = useState<string | null>(null)
+  const [operationError, setOperationError] = useState<string | null>(null)
 
   useEffect(() => {
     const trimmed = searchInput.trim()
@@ -331,6 +332,15 @@ function MediaLibrary({ initialData }: MediaLibraryProps) {
         onQueueSettled={handleQueueSettled}
       />
 
+      {operationError ? (
+        <div
+          role="alert"
+          className="border border-[var(--admin-danger)]/30 bg-[var(--admin-danger)]/10 px-4 py-3 text-sm text-[var(--admin-danger)]"
+        >
+          {operationError}
+        </div>
+      ) : null}
+
       {cachePurgeWarning ? (
         <div className="border border-[var(--admin-warning)]/30 bg-[var(--admin-warning)]/10 px-4 py-3 text-sm text-[var(--admin-warning)]">
           {cachePurgeWarning}
@@ -366,6 +376,7 @@ function MediaLibrary({ initialData }: MediaLibraryProps) {
                   onOpen={handleOpenAsset}
                   onChanged={handleAssetChanged}
                   onDeleted={handleAssetDeleted}
+                  onOperationError={setOperationError}
                 />
               ))}
             </div>

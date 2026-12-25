@@ -140,6 +140,11 @@ describe("MDX image references", () => {
       "",
       "<div>",
       `![DraftInsideUnclosedDiv](https://cdn.example.com/images/in-div.png)`,
+      `![photo](https://cdn.example.com/images/quoted.png "John's photo")`,
+      `![alt [nested]](https://cdn.example.com/images/nested.png)`,
+      `[p]: https://cdn.example.com/images/inside-def.png`,
+      "",
+      `![photo][p]`,
     ].join("\n")
 
     expect(extractFallbackImageReferences(source)).toEqual([
@@ -148,6 +153,9 @@ describe("MDX image references", () => {
       { url: "https://cdn.example.com/images/hero.png", count: 2 },
       { url: "https://cdn.example.com/images/a b.png", count: 1 },
       { url: "https://cdn.example.com/images/in-div.png", count: 1 },
+      { url: "https://cdn.example.com/images/quoted.png", count: 1 },
+      { url: "https://cdn.example.com/images/nested.png", count: 1 },
+      { url: "https://cdn.example.com/images/inside-def.png", count: 1 },
     ])
   })
 })

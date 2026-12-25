@@ -15,9 +15,8 @@ const commonMarkFallbackParser = unified().use(remarkParse).use(remarkGfm)
 
 const HTML_IMG_SRC_RE =
   /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi
-const FALLBACK_MD_IMAGE_IN_HTML_RE =
-  /!\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^"']*["'])?\s*\)/g
-const FALLBACK_REF_IMAGE_IN_HTML_RE = /!\[([^\]]*)\](?:\[([^\]]*)\])?(?!\()/g
+const ANGLE_BRACKET_URL_RE = /<(https?:\/\/[^<>\r\n]+)>/gi
+const RAW_HTTP_URL_RE = /\bhttps?:\/\/[^\s"'<>()`]+/gi
 
 export function normalizeAssetUrl(url) {
   const trimmed = String(url ?? "").trim()
@@ -105,30 +104,32 @@ export function collectArticleMediaUrlReferences(content, cover) {
         return
       }
       if (node?.type === "html" && typeof node?.value === "string") {
+        const seenInNode = new Set()
         HTML_IMG_SRC_RE.lastIndex = 0
         let match
         while ((match = HTML_IMG_SRC_RE.exec(node.value)) !== null) {
           const src = (match[1] ?? match[2] ?? match[3] ?? "").trim()
-          if (src) addRef(src)
+          if (src) {
+            addRef(src)
+            seenInNode.add(src)
+          }
         }
         if (parseFailed) {
-          FALLBACK_MD_IMAGE_IN_HTML_RE.lastIndex = 0
-          while ((match = FALLBACK_MD_IMAGE_IN_HTML_RE.exec(node.value)) !== null) {
-            if (match[1]) addRef(match[1])
+          ANGLE_BRACKET_URL_RE.lastIndex = 0
+          while ((match = ANGLE_BRACKET_URL_RE.exec(node.value)) !== null) {
+            const candidate = (match[1] ?? "").trim()
+            if (candidate && !seenInNode.has(candidate)) {
+              addRef(candidate)
+              seenInNode.add(candidate)
+            }
           }
-          if (definitions.size > 0) {
-            FALLBACK_REF_IMAGE_IN_HTML_RE.lastIndex = 0
-            while ((match = FALLBACK_REF_IMAGE_IN_HTML_RE.exec(node.value)) !== null) {
-              const alt = match[1] ?? ""
-              const label = match[2]
-              const refId = (
-                label !== undefined && label.trim() !== "" ? label : alt
-              )
-                .trim()
-                .replace(/\s+/g, " ")
-                .toLowerCase()
-              const resolved = refId ? definitions.get(refId) : undefined
-              if (resolved) addRef(resolved)
+          const strippedAngle = node.value.replace(ANGLE_BRACKET_URL_RE, " ")
+          RAW_HTTP_URL_RE.lastIndex = 0
+          while ((match = RAW_HTTP_URL_RE.exec(strippedAngle)) !== null) {
+            const candidate = (match[0] ?? "").trim()
+            if (candidate && !seenInNode.has(candidate)) {
+              addRef(candidate)
+              seenInNode.add(candidate)
             }
           }
         }
