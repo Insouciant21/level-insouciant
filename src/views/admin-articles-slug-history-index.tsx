@@ -22,7 +22,7 @@ function View({
   message,
 }: Awaited<ReturnType<typeof load>>) {
   return (
-    <section className="admin-surface p-4 sm:p-6">
+    <section className="admin-surface p-4 wrap-anywhere sm:p-6">
       <div className="flex flex-col gap-4 border-b border-white/10 pb-5">
         <div className="flex flex-wrap items-center gap-3">
           <p className="admin-kicker-accent">Revision History</p>
@@ -66,7 +66,7 @@ function View({
         {message ? <p className="admin-copy">{message}</p> : null}
       </div>
 
-      <div className="mt-6 grid gap-4">
+      <div className="mt-6 grid grid-cols-1 gap-4">
         {revisions.length > 0 ? (
           revisions.map((revision) => (
             <article
