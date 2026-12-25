@@ -36,6 +36,103 @@ const HTML_IMG_SRC_RE =
   /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi
 const ANGLE_BRACKET_URL_RE = /<(https?:\/\/[^<>\r\n]+)>/gi
 const RAW_HTTP_URL_RE = /\bhttps?:\/\/[^\s"'<>()`]+/gi
+const CHAR_REF_RE = /&(?:#([0-9]+)|#[xX]([0-9a-fA-F]+)|([a-zA-Z][a-zA-Z0-9]+));/g
+const MARKDOWN_PUNCT_ESCAPE_RE = /\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g
+
+const NAMED_CHARACTER_REFERENCES: Record<string, string> = {
+  amp: "&",
+  AMP: "&",
+  apos: "'",
+  ast: "*",
+  bsol: "\\",
+  colon: ":",
+  comma: ",",
+  commat: "@",
+  dash: "-",
+  dollar: "$",
+  equals: "=",
+  excl: "!",
+  grave: "`",
+  gt: ">",
+  GT: ">",
+  Hat: "^",
+  hyphen: "-",
+  lcub: "{",
+  lowbar: "_",
+  lpar: "(",
+  lsqb: "[",
+  lt: "<",
+  LT: "<",
+  nbsp: " ",
+  NewLine: "\n",
+  num: "#",
+  percnt: "%",
+  period: ".",
+  plus: "+",
+  quest: "?",
+  quot: '"',
+  QUOT: '"',
+  rcub: "}",
+  rpar: ")",
+  rsqb: "]",
+  semi: ";",
+  sol: "/",
+  Tab: "\t",
+  tilde: "~",
+  vert: "|",
+}
+
+/**
+ * Decodes HTML/MDX character references (decimal `&#47;`, hex `&#x2f;`, and
+ * common named entities such as `&colon;`, `&sol;`, `&amp;`) plus CommonMark
+ * ASCII punctuation backslash escapes so fallback scanning and delete-side
+ * incomplete-draft checks recognize the same URLs as the MDX parser.
+ */
+export function decodeHtmlCharacterReferences(input: string): string {
+  if (!input.includes("&") && !input.includes("\\")) {
+    return input
+  }
+  const decodedRefs = input.replace(
+    CHAR_REF_RE,
+    (full, dec?: string, hex?: string, named?: string) => {
+      if (dec !== undefined) {
+        const codePoint = Number.parseInt(dec, 10)
+        if (
+          Number.isFinite(codePoint) &&
+          codePoint >= 0x01 &&
+          codePoint <= 0x10ffff
+        ) {
+          try {
+            return String.fromCodePoint(codePoint)
+          } catch {
+            return full
+          }
+        }
+        return full
+      }
+      if (hex !== undefined) {
+        const codePoint = Number.parseInt(hex, 16)
+        if (
+          Number.isFinite(codePoint) &&
+          codePoint >= 0x01 &&
+          codePoint <= 0x10ffff
+        ) {
+          try {
+            return String.fromCodePoint(codePoint)
+          } catch {
+            return full
+          }
+        }
+        return full
+      }
+      if (named !== undefined && Object.hasOwn(NAMED_CHARACTER_REFERENCES, named)) {
+        return NAMED_CHARACTER_REFERENCES[named]!
+      }
+      return full
+    }
+  )
+  return decodedRefs.replace(MARKDOWN_PUNCT_ESCAPE_RE, "$1")
+}
 
 const commonMarkFallbackParser = unified().use(remarkParse).use(remarkGfm)
 
@@ -59,8 +156,9 @@ function isFencedCodeNode(source: string, node: MdxNode): boolean {
  * Uses CommonMark + GFM (`remark-parse`, without `remark-mdx`) so fenced/blockquote
  * code blocks and inline code spans stay ignored, while raw HTML blocks and
  * 4-space-indented blocks (which are NOT code blocks in MDX) are scanned for all
- * HTTP(S) URLs so managed image URLs still acquire `FOR SHARE` and stay symmetric
- * with the delete-side incomplete-draft guard.
+ * HTTP(S) URLs (including HTML/MDX character-reference-encoded URLs) so managed
+ * image URLs still acquire `FOR SHARE` and stay symmetric with the delete-side
+ * incomplete-draft guard.
  */
 export function extractFallbackImageReferences(source: string): MediaReference[] {
   const tree = commonMarkFallbackParser.parse(source) as MdxNode
@@ -84,53 +182,68 @@ export function extractFallbackImageReferences(source: string): MediaReference[]
     const directUrls = getNodeImageUrls(node, definitions)
     const recordedInThisNode = new Set<string>()
     for (const url of directUrls) {
-      recordUrl(url)
-      recordedInThisNode.add(url.trim())
+      const normalized = decodeHtmlCharacterReferences(url).trim()
+      if (normalized && !recordedInThisNode.has(normalized)) {
+        recordUrl(normalized)
+        recordedInThisNode.add(normalized)
+      }
     }
 
     // CommonMark treats `<div>\n...` as a raw HTML block and 4-space-indented
     // lines after a blank line as an indented code block, whereas MDX disables
     // indented code blocks completely. Scan raw HTML nodes and non-fenced
-    // indented code nodes for `<img src=...>`, angle-bracket URLs, and raw
-    // HTTP(S) URLs without double-counting URLs already captured above.
+    // indented code nodes (both raw and character-reference-decoded) for
+    // `<img src=...>`, angle-bracket URLs, and raw HTTP(S) URLs without
+    // double-counting URLs already captured above.
     const isIndentedCodeNode =
       node.type === "code" && !isFencedCodeNode(source, node)
     if (
       (node.type === "html" || isIndentedCodeNode) &&
       typeof node.value === "string"
     ) {
-      if (node.value.includes("![")) {
+      const decodedValue = decodeHtmlCharacterReferences(node.value)
+      if (node.value.includes("![") || decodedValue.includes("![")) {
         hasHtmlImageMarker = true
       }
-      if (isIndentedCodeNode) {
-        HTML_IMG_SRC_RE.lastIndex = 0
-        let imgMatch: RegExpExecArray | null
-        while ((imgMatch = HTML_IMG_SRC_RE.exec(node.value)) !== null) {
-          const src = (imgMatch[1] ?? imgMatch[2] ?? imgMatch[3] ?? "").trim()
-          if (src && !recordedInThisNode.has(src)) {
-            recordUrl(src)
-            recordedInThisNode.add(src)
+
+      const scanText = (text: string, includeHtmlImg: boolean) => {
+        if (includeHtmlImg) {
+          HTML_IMG_SRC_RE.lastIndex = 0
+          let imgMatch: RegExpExecArray | null
+          while ((imgMatch = HTML_IMG_SRC_RE.exec(text)) !== null) {
+            const src = decodeHtmlCharacterReferences(
+              imgMatch[1] ?? imgMatch[2] ?? imgMatch[3] ?? ""
+            ).trim()
+            if (src && !recordedInThisNode.has(src)) {
+              recordUrl(src)
+              recordedInThisNode.add(src)
+            }
+          }
+        }
+        ANGLE_BRACKET_URL_RE.lastIndex = 0
+        let match: RegExpExecArray | null
+        while ((match = ANGLE_BRACKET_URL_RE.exec(text)) !== null) {
+          const candidate = decodeHtmlCharacterReferences(match[1] ?? "").trim()
+          if (candidate && !recordedInThisNode.has(candidate)) {
+            recordUrl(candidate)
+            recordedInThisNode.add(candidate)
+          }
+        }
+
+        const strippedAngle = text.replace(ANGLE_BRACKET_URL_RE, " ")
+        RAW_HTTP_URL_RE.lastIndex = 0
+        while ((match = RAW_HTTP_URL_RE.exec(strippedAngle)) !== null) {
+          const candidate = decodeHtmlCharacterReferences(match[0] ?? "").trim()
+          if (candidate && !recordedInThisNode.has(candidate)) {
+            recordUrl(candidate)
+            recordedInThisNode.add(candidate)
           }
         }
       }
-      ANGLE_BRACKET_URL_RE.lastIndex = 0
-      let match: RegExpExecArray | null
-      while ((match = ANGLE_BRACKET_URL_RE.exec(node.value)) !== null) {
-        const candidate = (match[1] ?? "").trim()
-        if (candidate && !recordedInThisNode.has(candidate)) {
-          recordUrl(candidate)
-          recordedInThisNode.add(candidate)
-        }
-      }
 
-      const strippedAngle = node.value.replace(ANGLE_BRACKET_URL_RE, " ")
-      RAW_HTTP_URL_RE.lastIndex = 0
-      while ((match = RAW_HTTP_URL_RE.exec(strippedAngle)) !== null) {
-        const candidate = (match[0] ?? "").trim()
-        if (candidate && !recordedInThisNode.has(candidate)) {
-          recordUrl(candidate)
-          recordedInThisNode.add(candidate)
-        }
+      scanText(node.value, isIndentedCodeNode)
+      if (decodedValue !== node.value) {
+        scanText(decodedValue, true)
       }
     }
   })

@@ -22,6 +22,7 @@ import {
 import { prisma } from "@/lib/prisma"
 import { invalidatePublicPages } from "@/server/public-page-cache"
 import { canonicalizeAssetUrl } from "@/lib/media/reference-sync"
+import { decodeHtmlCharacterReferences } from "@/lib/media/references"
 import {
   articleForMediaSelect,
   buildArticleRewrites,
@@ -734,8 +735,13 @@ export async function deleteMediaAsset(
         for (const incomplete of incompleteArticles) {
           if (
             incomplete.content.includes(canonicalUrl) ||
+            decodeHtmlCharacterReferences(incomplete.content).includes(
+              canonicalUrl
+            ) ||
             (incomplete.cover !== null &&
-              canonicalizeAssetUrl(incomplete.cover) === canonicalUrl)
+              canonicalizeAssetUrl(
+                decodeHtmlCharacterReferences(incomplete.cover)
+              ) === canonicalUrl)
           ) {
             throw new Error("MEDIA_REFERENCE_REWRITE_FAILED")
           }
@@ -1166,8 +1172,13 @@ export async function retryMediaAssetDeletion(
         for (const incomplete of incompleteArticles ?? []) {
           if (
             incomplete.content.includes(canonicalUrl) ||
+            decodeHtmlCharacterReferences(incomplete.content).includes(
+              canonicalUrl
+            ) ||
             (incomplete.cover !== null &&
-              canonicalizeAssetUrl(incomplete.cover) === canonicalUrl)
+              canonicalizeAssetUrl(
+                decodeHtmlCharacterReferences(incomplete.cover)
+              ) === canonicalUrl)
           ) {
             throw new Error("MEDIA_ASSET_IN_USE")
           }

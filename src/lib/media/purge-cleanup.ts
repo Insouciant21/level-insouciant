@@ -1,7 +1,7 @@
-import type {
-  Article,
-  MediaAsset as MediaAssetRecord,
+import {
   Prisma,
+  type Article,
+  type MediaAsset as MediaAssetRecord,
 } from "@prisma/client"
 
 import {
@@ -58,6 +58,22 @@ export function isPrismaRecordNotFound(error: unknown): boolean {
   )
 }
 
+function isRetryableTransactionConflict(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false
+  const record = error as { code?: unknown; cause?: unknown }
+  if (
+    record.code === "P2034" ||
+    record.code === "40P01" ||
+    record.code === "40001"
+  ) {
+    return true
+  }
+  if (record.cause && record.cause !== error) {
+    return isRetryableTransactionConflict(record.cause)
+  }
+  return false
+}
+
 export async function buildArticleRewrites(
   asset: MediaAssetRecord,
   articles: ArticleForMedia[]
@@ -100,15 +116,16 @@ function buildCanonicalUrlCandidates(publicUrl: string): string[] {
 }
 
 /**
- * After Worker has authoritatively confirmed `DELETED`, rewrite all linked articles
+ * After Worker has authoritatively confirmed `DELETED`, discover ALL linked articles
  * (both resolved `ArticleMediaReference` and any matching `UnresolvedMediaReference`
- * rows) with `Article.version` CAS retries, remove cleaned references, and mark the
- * local MediaAsset tombstone as `DELETED`.
+ * rows) inside a single locked transaction snapshot, rewrite them with `Article.version`
+ * CAS retries, delete ONLY the specific reference rows verified in that transaction,
+ * and mark the local MediaAsset tombstone as `DELETED`.
  *
- * If any linked article cannot be rewritten (e.g. broken MDX), rewritable articles
- * and the `DELETED` tombstone are still persisted while the unrewritable article's
- * `ArticleMediaReference` is preserved and `MEDIA_REFERENCE_REWRITE_FAILED` is
- * thrown so the asset stays visible & retryable instead of silently succeeding.
+ * Locking `MediaAsset FOR UPDATE` + advisory URL lock inside the transaction serializes
+ * cleanly with `scripts/sync-media-references.mjs` so an `UnresolvedMediaReference` ->
+ * `ArticleMediaReference` conversion can NEVER slip between two reads or get bulk-deleted
+ * without rewriting the article.
  */
 export async function finalizeRemotePurgedAsset(input: {
   id: string
@@ -126,74 +143,101 @@ export async function finalizeRemotePurgedAsset(input: {
   const { id, asset, expectedVersion, claimTime, editorUserId, cachePurged } =
     input
   const maxAttempts = 4
+  const canonicalUrl = canonicalizeAssetUrl(asset.publicUrl)
   const urlCandidates = buildCanonicalUrlCandidates(asset.publicUrl)
   let rewrittenCount = 0
   let finalUnrewritableIds = new Set<string>()
 
-  const prismaWithOptional = prisma as typeof prisma & {
-    unresolvedMediaReference?: typeof prisma.unresolvedMediaReference
-  }
-
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    const linkedArticles = await prisma.article.findMany({
-      where: {
-        mediaReferences: {
-          some: {
-            mediaAssetId: id,
-          },
-        },
-      },
-      select: articleForMediaSelect,
-    })
+    let shouldRetry = false
+    let attemptRewrittenCount = 0
+    let attemptUnrewritableIds = new Set<string>()
 
-    const articleById = new Map<string, ArticleForMedia>(
-      linkedArticles.map((article) => [article.id, article])
-    )
-    const unresolvedArticleIds = new Set<string>()
-
-    if (
-      urlCandidates.length > 0 &&
-      typeof prismaWithOptional.unresolvedMediaReference?.findMany === "function"
-    ) {
-      const unresolvedRefs =
-        await prismaWithOptional.unresolvedMediaReference.findMany({
-          where: { publicUrl: { in: urlCandidates } },
-          select: { articleId: true },
-        })
-      const missingArticleIds: string[] = []
-      for (const ref of unresolvedRefs ?? []) {
-        unresolvedArticleIds.add(ref.articleId)
-        if (!articleById.has(ref.articleId)) {
-          missingArticleIds.push(ref.articleId)
-        }
-      }
-      if (missingArticleIds.length > 0) {
-        const extraArticles = await prisma.article.findMany({
-          where: { id: { in: missingArticleIds } },
-          select: articleForMediaSelect,
-        })
-        for (const extra of extraArticles ?? []) {
-          articleById.set(extra.id, extra)
-        }
-      }
-    }
-
-    const rewritable: ArticleRewrite[] = []
-    const unrewritableArticleIds = new Set<string>()
-    for (const candidate of articleById.values()) {
-      try {
-        const [rewrite] = await buildArticleRewrites(asset, [candidate])
-        if (rewrite) {
-          rewritable.push(rewrite)
-        }
-      } catch {
-        unrewritableArticleIds.add(candidate.id)
-      }
-    }
-
-    let versionConflict = false
     await prisma
       .$transaction(async (tx) => {
+        const txWithOptional = tx as Prisma.TransactionClient & {
+          unresolvedMediaReference?: Prisma.TransactionClient["unresolvedMediaReference"]
+          $queryRaw?: Prisma.TransactionClient["$queryRaw"]
+          $executeRaw?: Prisma.TransactionClient["$executeRaw"]
+        }
+
+        // Acquire the same locks used by reference-sync / sync-media-references
+        // BEFORE reading either reference table so no concurrent conversion can
+        // cross between the two queries.
+        if (typeof txWithOptional.$queryRaw === "function") {
+          await txWithOptional.$queryRaw(
+            Prisma.sql`SELECT "id" FROM "MediaAsset" WHERE "id" = ${id} FOR UPDATE`
+          )
+        }
+        if (canonicalUrl && typeof txWithOptional.$executeRaw === "function") {
+          await txWithOptional.$executeRaw(
+            Prisma.sql`SELECT pg_advisory_xact_lock(hashtext('media-url:' || ${canonicalUrl}))`
+          )
+        }
+
+        const linkedArticles = await tx.article.findMany({
+          where: {
+            mediaReferences: {
+              some: {
+                mediaAssetId: id,
+              },
+            },
+          },
+          select: articleForMediaSelect,
+        })
+
+        const articleById = new Map<string, ArticleForMedia>(
+          (linkedArticles ?? []).map((article) => [article.id, article])
+        )
+        const unresolvedArticleIds = new Set<string>()
+        const discoveredUnresolvedIds = new Set<string>()
+
+        if (
+          urlCandidates.length > 0 &&
+          typeof txWithOptional.unresolvedMediaReference?.findMany === "function"
+        ) {
+          const unresolvedRefs =
+            await txWithOptional.unresolvedMediaReference.findMany({
+              where: { publicUrl: { in: urlCandidates } },
+              select: { id: true, articleId: true },
+            })
+          const missingArticleIds: string[] = []
+          for (const ref of unresolvedRefs ?? []) {
+            if (typeof ref.id === "string") {
+              discoveredUnresolvedIds.add(ref.id)
+            }
+            unresolvedArticleIds.add(ref.articleId)
+            if (!articleById.has(ref.articleId)) {
+              missingArticleIds.push(ref.articleId)
+            }
+          }
+          if (missingArticleIds.length > 0) {
+            const extraArticles = await tx.article.findMany({
+              where: { id: { in: missingArticleIds } },
+              select: articleForMediaSelect,
+            })
+            for (const extra of extraArticles ?? []) {
+              articleById.set(extra.id, extra)
+            }
+          }
+        }
+
+        const rewritable: ArticleRewrite[] = []
+        const cleanableArticleIds = new Set<string>()
+        const unrewritableArticleIds = new Set<string>()
+
+        for (const candidate of articleById.values()) {
+          try {
+            const [rewrite] = await buildArticleRewrites(asset, [candidate])
+            if (rewrite) {
+              rewritable.push(rewrite)
+            }
+            cleanableArticleIds.add(candidate.id)
+          } catch {
+            unrewritableArticleIds.add(candidate.id)
+          }
+        }
+
         for (const rewrite of rewritable) {
           const hasVersion = typeof rewrite.article.version === "string"
           let updated: Article
@@ -217,7 +261,7 @@ export async function finalizeRemotePurgedAsset(input: {
             })
           } catch (error) {
             if (isPrismaRecordNotFound(error)) {
-              versionConflict = true
+              shouldRetry = true
               throw new Error("RETRY_FINALIZE_ARTICLE_VERSION", {
                 cause: error,
               })
@@ -233,17 +277,16 @@ export async function finalizeRemotePurgedAsset(input: {
           )
         }
 
-        const txWithOptional = tx as Prisma.TransactionClient & {
-          unresolvedMediaReference?: Prisma.TransactionClient["unresolvedMediaReference"]
-        }
-
         // Preserve any unrewritable article discovered via UnresolvedMediaReference
         // as an ArticleMediaReference so listMediaAssets keeps surfacing this DELETED
         // asset with a visible retry/cleanup entry.
         const txRef = tx.articleMediaReference as typeof tx.articleMediaReference & {
           upsert?: typeof tx.articleMediaReference.upsert
         }
-        if (unrewritableArticleIds.size > 0 && typeof txRef.upsert === "function") {
+        if (
+          unrewritableArticleIds.size > 0 &&
+          typeof txRef.upsert === "function"
+        ) {
           for (const articleId of unrewritableArticleIds) {
             if (unresolvedArticleIds.has(articleId)) {
               await txRef.upsert({
@@ -265,26 +308,24 @@ export async function finalizeRemotePurgedAsset(input: {
           }
         }
 
-        if (unrewritableArticleIds.size > 0) {
+        // ONLY consume references for the exact articles verified/rewritten in this
+        // transaction — never bulk-delete refs that were not inspected!
+        if (cleanableArticleIds.size > 0) {
           await tx.articleMediaReference.deleteMany({
             where: {
               mediaAssetId: id,
-              articleId: { notIn: [...unrewritableArticleIds] },
+              articleId: { in: [...cleanableArticleIds] },
             },
-          })
-        } else {
-          await tx.articleMediaReference.deleteMany({
-            where: { mediaAssetId: id },
           })
         }
 
         if (
-          urlCandidates.length > 0 &&
+          discoveredUnresolvedIds.size > 0 &&
           typeof txWithOptional.unresolvedMediaReference?.deleteMany ===
             "function"
         ) {
           await txWithOptional.unresolvedMediaReference.deleteMany({
-            where: { publicUrl: { in: urlCandidates } },
+            where: { id: { in: [...discoveredUnresolvedIds] } },
           })
         }
 
@@ -320,29 +361,29 @@ export async function finalizeRemotePurgedAsset(input: {
             },
           })
         }
+
+        attemptRewrittenCount = rewritable.length
+        attemptUnrewritableIds = unrewritableArticleIds
       })
       .catch((error: unknown) => {
         if (
-          versionConflict &&
-          error instanceof Error &&
-          error.message === "RETRY_FINALIZE_ARTICLE_VERSION" &&
-          attempt < maxAttempts - 1
+          (shouldRetry &&
+            error instanceof Error &&
+            error.message === "RETRY_FINALIZE_ARTICLE_VERSION") ||
+          isRetryableTransactionConflict(error)
         ) {
-          return
-        }
-        if (
-          versionConflict &&
-          error instanceof Error &&
-          error.message === "RETRY_FINALIZE_ARTICLE_VERSION"
-        ) {
+          shouldRetry = true
+          if (attempt < maxAttempts - 1) {
+            return
+          }
           throw new Error("ARTICLE_VERSION_CONFLICT", { cause: error })
         }
         throw error
       })
 
-    if (!versionConflict) {
-      rewrittenCount = rewritable.length
-      finalUnrewritableIds = unrewritableArticleIds
+    if (!shouldRetry) {
+      rewrittenCount = attemptRewrittenCount
+      finalUnrewritableIds = attemptUnrewritableIds
       break
     }
   }

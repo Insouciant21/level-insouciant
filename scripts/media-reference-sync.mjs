@@ -32,6 +32,87 @@ const HTML_IMG_SRC_RE =
   /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi
 const ANGLE_BRACKET_URL_RE = /<(https?:\/\/[^<>\r\n]+)>/gi
 const RAW_HTTP_URL_RE = /\bhttps?:\/\/[^\s"'<>()`]+/gi
+const CHAR_REF_RE = /&(?:#([0-9]+)|#[xX]([0-9a-fA-F]+)|([a-zA-Z][a-zA-Z0-9]+));/g
+const MARKDOWN_PUNCT_ESCAPE_RE = /\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g
+
+const NAMED_CHARACTER_REFERENCES = {
+  amp: "&",
+  AMP: "&",
+  apos: "'",
+  ast: "*",
+  bsol: "\\",
+  colon: ":",
+  comma: ",",
+  commat: "@",
+  dash: "-",
+  dollar: "$",
+  equals: "=",
+  excl: "!",
+  grave: "`",
+  gt: ">",
+  GT: ">",
+  Hat: "^",
+  hyphen: "-",
+  lcub: "{",
+  lowbar: "_",
+  lpar: "(",
+  lsqb: "[",
+  lt: "<",
+  LT: "<",
+  nbsp: " ",
+  NewLine: "\n",
+  num: "#",
+  percnt: "%",
+  period: ".",
+  plus: "+",
+  quest: "?",
+  quot: '"',
+  QUOT: '"',
+  rcub: "}",
+  rpar: ")",
+  rsqb: "]",
+  semi: ";",
+  sol: "/",
+  Tab: "\t",
+  tilde: "~",
+  vert: "|",
+}
+
+function decodeHtmlCharacterReferences(input) {
+  const str = String(input ?? "")
+  if (!str.includes("&") && !str.includes("\\")) {
+    return str
+  }
+  const decodedRefs = str.replace(CHAR_REF_RE, (full, dec, hex, named) => {
+    if (dec !== undefined) {
+      const codePoint = Number.parseInt(dec, 10)
+      if (Number.isFinite(codePoint) && codePoint >= 0x01 && codePoint <= 0x10ffff) {
+        try {
+          return String.fromCodePoint(codePoint)
+        } catch {
+          return full
+        }
+      }
+      return full
+    }
+    if (hex !== undefined) {
+      const codePoint = Number.parseInt(hex, 16)
+      if (Number.isFinite(codePoint) && codePoint >= 0x01 && codePoint <= 0x10ffff) {
+        try {
+          return String.fromCodePoint(codePoint)
+        } catch {
+          return full
+        }
+      }
+      return full
+    }
+    if (named !== undefined && Object.hasOwn(NAMED_CHARACTER_REFERENCES, named)) {
+      return NAMED_CHARACTER_REFERENCES[named]
+    }
+    return full
+  })
+  return decodedRefs.replace(MARKDOWN_PUNCT_ESCAPE_RE, "$1")
+}
 
 export function normalizeAssetUrl(url) {
   const trimmed = String(url ?? "").trim()
@@ -128,37 +209,50 @@ export function collectArticleMediaUrlReferences(content, cover) {
         (node?.type === "html" || isIndentedCodeNode) &&
         typeof node?.value === "string"
       ) {
-        if (node.value.includes("![")) {
+        const decodedValue = decodeHtmlCharacterReferences(node.value)
+        if (node.value.includes("![") || decodedValue.includes("![")) {
           hasHtmlImageMarker = true
         }
         const seenInNode = new Set()
-        HTML_IMG_SRC_RE.lastIndex = 0
-        let match
-        while ((match = HTML_IMG_SRC_RE.exec(node.value)) !== null) {
-          const src = (match[1] ?? match[2] ?? match[3] ?? "").trim()
-          if (src) {
-            addRef(src)
-            seenInNode.add(src)
+        const scanText = (text) => {
+          HTML_IMG_SRC_RE.lastIndex = 0
+          let match
+          while ((match = HTML_IMG_SRC_RE.exec(text)) !== null) {
+            const src = decodeHtmlCharacterReferences(
+              match[1] ?? match[2] ?? match[3] ?? ""
+            ).trim()
+            if (src && !seenInNode.has(src)) {
+              addRef(src)
+              seenInNode.add(src)
+            }
+          }
+          if (parseFailed) {
+            ANGLE_BRACKET_URL_RE.lastIndex = 0
+            while ((match = ANGLE_BRACKET_URL_RE.exec(text)) !== null) {
+              const candidate = decodeHtmlCharacterReferences(
+                match[1] ?? ""
+              ).trim()
+              if (candidate && !seenInNode.has(candidate)) {
+                addRef(candidate)
+                seenInNode.add(candidate)
+              }
+            }
+            const strippedAngle = text.replace(ANGLE_BRACKET_URL_RE, " ")
+            RAW_HTTP_URL_RE.lastIndex = 0
+            while ((match = RAW_HTTP_URL_RE.exec(strippedAngle)) !== null) {
+              const candidate = decodeHtmlCharacterReferences(
+                match[0] ?? ""
+              ).trim()
+              if (candidate && !seenInNode.has(candidate)) {
+                addRef(candidate)
+                seenInNode.add(candidate)
+              }
+            }
           }
         }
-        if (parseFailed) {
-          ANGLE_BRACKET_URL_RE.lastIndex = 0
-          while ((match = ANGLE_BRACKET_URL_RE.exec(node.value)) !== null) {
-            const candidate = (match[1] ?? "").trim()
-            if (candidate && !seenInNode.has(candidate)) {
-              addRef(candidate)
-              seenInNode.add(candidate)
-            }
-          }
-          const strippedAngle = node.value.replace(ANGLE_BRACKET_URL_RE, " ")
-          RAW_HTTP_URL_RE.lastIndex = 0
-          while ((match = RAW_HTTP_URL_RE.exec(strippedAngle)) !== null) {
-            const candidate = (match[0] ?? "").trim()
-            if (candidate && !seenInNode.has(candidate)) {
-              addRef(candidate)
-              seenInNode.add(candidate)
-            }
-          }
+        scanText(node.value)
+        if (parseFailed && decodedValue !== node.value) {
+          scanText(decodedValue)
         }
       }
     })
@@ -227,12 +321,16 @@ export async function syncArticleMediaReferences(client, article, assetIdByNorma
   await client.$transaction(async (tx) => {
     let currentArticle = article
     if (typeof tx.$queryRaw === "function") {
+      // Acquire FOR NO KEY UPDATE upfront so two concurrent maintenance rebuilds
+      // serialize cleanly instead of upgrading FOR SHARE -> FOR NO KEY UPDATE and
+      // deadlocking (40P01), while reading mediaReferencesIncomplete so unchanged
+      // articles never trigger an UPDATE or rotate Article.version.
       const freshRows = await tx.$queryRaw(
         Prisma.sql`
-          SELECT "id", "content", "cover"
+          SELECT "id", "content", "cover", "mediaReferencesIncomplete"
           FROM "Article"
           WHERE "id" = ${article.id}
-          FOR SHARE
+          FOR NO KEY UPDATE
         `
       )
       if (!Array.isArray(freshRows) || freshRows.length === 0) {
@@ -245,6 +343,11 @@ export async function syncArticleMediaReferences(client, article, assetIdByNorma
       currentArticle.content,
       currentArticle.cover
     )
+    const desiredIncomplete = Boolean(refsByUrl.parseFailed)
+    const needsIncompleteUpdate =
+      typeof currentArticle.mediaReferencesIncomplete === "boolean"
+        ? currentArticle.mediaReferencesIncomplete !== desiredIncomplete
+        : desiredIncomplete
     let lookupMap = assetIdByNormalizedUrl
 
     if (!lookupMap && refsByUrl.size > 0) {
@@ -309,7 +412,7 @@ export async function syncArticleMediaReferences(client, article, assetIdByNorma
     }
 
     if (refsByUrl.parseFailed) {
-      if (tx.article?.update) {
+      if (needsIncompleteUpdate && tx.article?.update) {
         await tx.article.update({
           where: { id: currentArticle.id },
           data: { mediaReferencesIncomplete: true },
@@ -350,7 +453,7 @@ export async function syncArticleMediaReferences(client, article, assetIdByNorma
       return
     }
 
-    if (tx.article?.update) {
+    if (needsIncompleteUpdate && tx.article?.update) {
       await tx.article.update({
         where: { id: currentArticle.id },
         data: { mediaReferencesIncomplete: false },

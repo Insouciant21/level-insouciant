@@ -123,6 +123,7 @@ describe("MDX image references", () => {
       "",
       "```md",
       `![IgnoredInFence](https://cdn.example.com/in-fence.png)`,
+      `![IgnoredEncodedInFence](https:&#47;&#47;cdn.example.com/in-fence-encoded.png)`,
       "````",
       "",
       "> ~~~",
@@ -154,11 +155,11 @@ describe("MDX image references", () => {
       "<div>",
       `![indented-ref][ind-pic]`,
       "",
-      `    [ind-pic]: https://cdn.example.com/images/indented-def.png`,
+      `    [ind-pic]: https:&#47;&#47;cdn.example.com/images/indented-def.png`,
       "",
-      `    ![indented-md](https://cdn.example.com/images/indented-md.png)`,
+      `    ![indented-md](https&#x3a;&#x2f;&#x2f;cdn.example.com/images/indented-md.png)`,
       "",
-      `    <img src="https://cdn.example.com/images/indented-jsx.png" />`,
+      `    <img src="https&colon;&sol;&sol;cdn.example.com/images/indented-jsx.png" />`,
     ].join("\n")
 
     expect(extractFallbackImageReferences(source)).toEqual([

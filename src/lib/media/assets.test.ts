@@ -505,13 +505,14 @@ describe("media asset service", () => {
       tx.mediaAsset.findUnique
         .mockResolvedValueOnce({ ...asset, remoteVersion: 2, status: "ACTIVE" })
         .mockResolvedValueOnce({ ...asset, remoteVersion: 3, status: "TRASHED" })
-      vi.mocked(prisma.article.findMany)
+      vi.mocked(prisma.article.findMany).mockResolvedValueOnce([
+        { ...article, version: "22222222-2222-4222-8222-222222222222" },
+      ] as never)
+      tx.article.findMany
+        .mockResolvedValueOnce([]) // incompleteArticles check in claim tx
         .mockResolvedValueOnce([
           { ...article, version: "22222222-2222-4222-8222-222222222222" },
-        ] as never)
-        .mockResolvedValueOnce([
-          { ...article, version: "22222222-2222-4222-8222-222222222222" },
-        ] as never)
+        ]) // finalizeRemotePurgedAsset locked tx read
 
       const fetchMock = vi
         .fn()
@@ -571,9 +572,10 @@ describe("media asset service", () => {
         remoteVersion: 3,
         updatedAt: new Date(Date.now() - 5 * 60_000),
       } as never)
-      vi.mocked(prisma.article.findMany)
-        .mockResolvedValueOnce([] as never)
-        .mockResolvedValueOnce([] as never)
+      vi.mocked(prisma.article.findMany).mockResolvedValueOnce([] as never)
+      tx.article.findMany
+        .mockResolvedValueOnce([]) // incompleteArticles check in claim tx
+        .mockResolvedValueOnce([]) // finalizeRemotePurgedAsset locked tx read
 
       globalThis.fetch = vi
         .fn()
@@ -797,14 +799,14 @@ describe("media asset service", () => {
         uploadedByUserId: "uploader-99",
       } as never)
       vi.mocked(prisma.articleMediaReference.count).mockResolvedValueOnce(1)
-      vi.mocked(prisma.article.findMany).mockResolvedValueOnce([
+      tx.article.findMany.mockResolvedValueOnce([
         {
           ...article,
           version: "99999999-9999-4999-8999-999999999999",
           content: `Body ![Hero](${asset.publicUrl})`,
           cover: asset.publicUrl,
         },
-      ] as never)
+      ])
       tx.article.update.mockResolvedValueOnce({
         ...article,
         content: "Body",

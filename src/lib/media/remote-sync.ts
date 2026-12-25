@@ -102,6 +102,8 @@ async function resolveUnresolvedReferencesForAsset(
     return
   }
 
+  if (!publicUrl) return
+
   const candidates = buildCanonicalUrlCandidates(publicUrl)
   if (candidates.length === 0) return
 
@@ -143,52 +145,103 @@ async function resolveUnresolvedReferencesForAsset(
 
 /**
  * Belt-and-suspenders sweep reconciling any UnresolvedMediaReference rows whose
- * canonical URL now matches an existing ACTIVE/TRASHED MediaAsset projection.
+ * canonical URL now matches an existing ACTIVE/TRASHED/DELETED MediaAsset projection.
+ * Uses an INNER JOIN on PostgreSQL so hundreds of unrelated external image URLs
+ * can never starve or clog pending managed-asset reconciliation.
  */
 export async function reconcilePendingUnresolvedReferences(
   tx: Prisma.TransactionClient
 ): Promise<number> {
-  const txWithUnresolved = tx as Prisma.TransactionClient & {
+  const txWithOptional = tx as Prisma.TransactionClient & {
     unresolvedMediaReference?: Prisma.TransactionClient["unresolvedMediaReference"]
+    $queryRaw?: Prisma.TransactionClient["$queryRaw"]
   }
-  if (!txWithUnresolved.unresolvedMediaReference?.findMany) {
+  if (!txWithOptional.unresolvedMediaReference?.findMany) {
     return 0
   }
 
-  const pending = await txWithUnresolved.unresolvedMediaReference.findMany({
-    take: 100,
-  })
-  if (!Array.isArray(pending) || pending.length === 0) return 0
+  let matchedRows: Array<{
+    id: string
+    articleId: string
+    publicUrl: string
+    contentReferenceCount: number
+    coverReference: boolean
+    assetId: string
+  }> = []
 
-  const candidateUrls = [
-    ...new Set(
-      pending.flatMap((row) => buildCanonicalUrlCandidates(row.publicUrl))
-    ),
-  ]
-  if (candidateUrls.length === 0) return 0
+  if (typeof txWithOptional.$queryRaw === "function") {
+    matchedRows = await txWithOptional.$queryRaw<
+      Array<{
+        id: string
+        articleId: string
+        publicUrl: string
+        contentReferenceCount: number
+        coverReference: boolean
+        assetId: string
+      }>
+    >(
+      Prisma.sql`
+        SELECT
+          u."id",
+          u."articleId",
+          u."publicUrl",
+          u."contentReferenceCount",
+          u."coverReference",
+          m."id" AS "assetId"
+        FROM "UnresolvedMediaReference" u
+        INNER JOIN "MediaAsset" m
+          ON m."status" IN ('ACTIVE', 'TRASHED', 'DELETED')
+         AND (
+           m."publicUrl" = u."publicUrl"
+           OR m."publicUrl" = u."publicUrl" || '/'
+           OR rtrim(split_part(split_part(m."publicUrl", '?', 1), '#', 1), '/') = rtrim(u."publicUrl", '/')
+         )
+        ORDER BY u."id" ASC
+        LIMIT 100
+      `
+    )
+  } else {
+    const pending = await txWithOptional.unresolvedMediaReference.findMany({
+      take: 100,
+    })
+    if (!Array.isArray(pending) || pending.length === 0) return 0
 
-  const matchedAssets = await tx.mediaAsset.findMany({
-    where: {
-      publicUrl: { in: candidateUrls },
-      status: { in: ["ACTIVE", "TRASHED", "DELETED"] },
-    },
-    select: {
-      id: true,
-      publicUrl: true,
-    },
-  })
-  if (matchedAssets.length === 0) return 0
+    const candidateUrls = [
+      ...new Set(
+        pending.flatMap((row) => buildCanonicalUrlCandidates(row.publicUrl))
+      ),
+    ]
+    if (candidateUrls.length === 0) return 0
 
-  const assetByCanonical = new Map(
-    matchedAssets.map((asset) => [canonicalizeAssetUrl(asset.publicUrl), asset])
-  )
+    const matchedAssets = await tx.mediaAsset.findMany({
+      where: {
+        publicUrl: { in: candidateUrls },
+        status: { in: ["ACTIVE", "TRASHED", "DELETED"] },
+      },
+      select: {
+        id: true,
+        publicUrl: true,
+      },
+    })
+    if (matchedAssets.length === 0) return 0
+
+    const assetByCanonical = new Map(
+      matchedAssets.map((asset) => [canonicalizeAssetUrl(asset.publicUrl), asset])
+    )
+    for (const ref of pending) {
+      const asset = assetByCanonical.get(canonicalizeAssetUrl(ref.publicUrl))
+      if (asset) {
+        matchedRows.push({
+          ...ref,
+          assetId: asset.id,
+        })
+      }
+    }
+  }
 
   let resolvedCount = 0
-  for (const ref of pending) {
-    const asset = assetByCanonical.get(canonicalizeAssetUrl(ref.publicUrl))
-    if (!asset) continue
-
-    const claimed = await txWithUnresolved.unresolvedMediaReference.deleteMany({
+  for (const ref of matchedRows) {
+    const claimed = await txWithOptional.unresolvedMediaReference.deleteMany({
       where: { id: ref.id },
     })
     if (claimed && typeof claimed.count === "number" && claimed.count === 0) {
@@ -199,12 +252,12 @@ export async function reconcilePendingUnresolvedReferences(
       where: {
         articleId_mediaAssetId: {
           articleId: ref.articleId,
-          mediaAssetId: asset.id,
+          mediaAssetId: ref.assetId,
         },
       },
       create: {
         articleId: ref.articleId,
-        mediaAssetId: asset.id,
+        mediaAssetId: ref.assetId,
         contentReferenceCount: ref.contentReferenceCount,
         coverReference: ref.coverReference,
       },
@@ -232,7 +285,11 @@ export async function upsertProjectedMediaAsset(
   }
 
   // Serialize against concurrent article saves inserting UnresolvedMediaReference for the same URL.
-  if (mappedStatus === "ACTIVE" || mappedStatus === "TRASHED") {
+  if (
+    mappedStatus === "ACTIVE" ||
+    mappedStatus === "TRASHED" ||
+    mappedStatus === "DELETED"
+  ) {
     await lockCanonicalUrlForProjection(tx, dto.publicUrl)
   }
 
@@ -396,9 +453,15 @@ export async function upsertProjectedMediaAsset(
 
   if (
     record &&
-    (record.status === "ACTIVE" || record.status === "TRASHED")
+    (record.status === "ACTIVE" ||
+      record.status === "TRASHED" ||
+      record.status === "DELETED")
   ) {
-    await resolveUnresolvedReferencesForAsset(tx, record.id, record.publicUrl)
+    await resolveUnresolvedReferencesForAsset(
+      tx,
+      record.id,
+      record.publicUrl ?? dto.publicUrl
+    )
   }
 
   return record
@@ -486,6 +549,18 @@ async function runIncrementalSync(maxPages: number): Promise<SyncRemoteMediaResu
                 syncedAt: now,
               },
             })
+            const deletedRow = await tx.mediaAsset.findUnique?.({
+              where: { id: event.assetId },
+              select: { id: true, publicUrl: true, status: true },
+            })
+            if (deletedRow?.status === "DELETED" && deletedRow.publicUrl) {
+              await lockCanonicalUrlForProjection(tx, deletedRow.publicUrl)
+              await resolveUnresolvedReferencesForAsset(
+                tx,
+                deletedRow.id,
+                deletedRow.publicUrl
+              )
+            }
           } else {
             const existing = await tx.mediaAsset.findUnique({
               where: { id: event.assetId },
@@ -500,6 +575,14 @@ async function runIncrementalSync(maxPages: number): Promise<SyncRemoteMediaResu
                   syncedAt: now,
                 },
               })
+              if (existing.publicUrl) {
+                await lockCanonicalUrlForProjection(tx, existing.publicUrl)
+                await resolveUnresolvedReferencesForAsset(
+                  tx,
+                  existing.id,
+                  existing.publicUrl
+                )
+              }
             }
           }
         }
