@@ -457,6 +457,8 @@ describe("MDX image references", () => {
       `![after-setext](${secondImageUrl})`,
       "`unclosed",
       "",
+      "| Col1 | Col2 | Col3 |",
+      "| --- | --- | --- |",
       "| `left | ![in-table](https://img.test/post/table.png) | `right |",
       "",
       "    <img alt={1 > 0 ? \"a\" : \"b\"}",
@@ -470,5 +472,100 @@ describe("MDX image references", () => {
     expect(r9Urls).toContain(secondImageUrl)
     expect(r9Urls).toContain("https://img.test/post/table.png")
     expect(r9Urls).toContain("https://img.test/post/concat.png")
+
+    // Round 10 P1: JSX prop & MDX export ESM img, template/concat conditional & numeric,
+    // conditional object spread, literal `> ~~~` inside top-level fence, nested list stack,
+    // borderless 2-column GFM table vs inline code pipe, list-prefixed / blank-line JSX tag,
+    // escaped backtick in template literal & JS comments in JSX expression
+    expect(
+      extractImageReferences(`<div children={<img src="${firstImageUrl}" />} />`)
+    ).toEqual([{ url: firstImageUrl, count: 1 }])
+    expect(
+      extractImageReferences(
+        `export const Photo = () => <img src="${firstImageUrl}" />\n\n<Photo />`
+      )
+    ).toEqual([{ url: firstImageUrl, count: 1 }])
+    expect(
+      extractImageReferences(
+        `<img src={\`https://cdn.example.com/images/\${true ? "first" : "second"}.png\`} />`
+      )
+        .map((r) => r.url)
+        .sort()
+    ).toEqual([firstImageUrl, secondImageUrl])
+    expect(
+      extractImageReferences(
+        `<img src={"https://cdn.example.com/images/" + (false || "first.png")} />`
+      )
+    ).toEqual([{ url: firstImageUrl, count: 1 }])
+    expect(
+      extractImageReferences(
+        `<img src={\`https://cdn.example.com/images/\${1}.png\`} />`
+      )
+    ).toEqual([{ url: "https://cdn.example.com/images/1.png", count: 1 }])
+    expect(
+      extractImageReferences(
+        `<img {...(true ? { src: "https://cdn.example.com/images/" + "first.png" } : {})} />`
+      )
+    ).toEqual([{ url: firstImageUrl, count: 1 }])
+
+    const quoteInsideFenceAndNestedList = [
+      "<div>",
+      "",
+      "~~~md",
+      "> ~~~",
+      "~~~",
+      "",
+      `![after-quote-fence](${firstImageUrl})`,
+      "",
+      "- first",
+      "  - second",
+      "",
+      "  ~~~js",
+      "  hi",
+      "",
+      `![after-nested-list](${secondImageUrl})`,
+    ].join("\n")
+    expect(
+      extractFallbackImageReferences(quoteInsideFenceAndNestedList).map(
+        (r) => r.url
+      )
+    ).toEqual([firstImageUrl, secondImageUrl])
+
+    const borderlessTableAndInlinePipe = [
+      "<div>",
+      "",
+      "A | B",
+      "--- | ---",
+      `\`left | ![in-2col](${firstImageUrl}) \`right`,
+      "",
+      "`| ![example-in-code](https://img.test/post/ignored-pipe.png) |`",
+    ].join("\n")
+    expect(
+      extractFallbackImageReferences(borderlessTableAndInlinePipe)
+    ).toEqual([{ url: firstImageUrl, count: 1 }])
+
+    const listAndBlankLineJsxTags = [
+      "<div>",
+      "",
+      "- <img",
+      `    data-a="\`" src="${firstImageUrl}" data-b="\`"`,
+      "  />",
+      "",
+      "<img",
+      "",
+      `  data-a="\`" src="${secondImageUrl}" data-b="\`"`,
+      "/>",
+      "",
+      '<img alt={`hi\\`there`} src={"https://img.test/post/" + "tpl-esc.png"} />',
+      "",
+      '<img alt={/* > } > */ "x"} src={"https://img.test/post/" + "comment.png"} />',
+    ].join("\n")
+    const r10TagUrls = extractFallbackImageReferences(listAndBlankLineJsxTags).map(
+      (r) => r.url
+    )
+    expect(r10TagUrls).toContain(firstImageUrl)
+    expect(r10TagUrls).toContain(secondImageUrl)
+    expect(r10TagUrls).toContain("https://img.test/post/tpl-esc.png")
+    expect(r10TagUrls).toContain("https://img.test/post/comment.png")
   })
 })

@@ -18,18 +18,13 @@ const CLEANUP_BATCH_TX_TIMEOUT_MS = 15_000
 const DEFAULT_MAX_CLEANUP_BATCHES = 200
 const FAILED_CLEANUP_BACKOFF_MS = 60_000
 const MAX_BACKOFF_ENTRIES = 500
+const INTERACTIVE_LOCK_TIMEOUT_MS = 150
 
 let cleanupCursorAssetId: string | null = null
 const failedCleanupBackoff = new Map<
   string,
   { nextRetryAt: number; versionSignature: string }
 >()
-/**
- * Per-asset map of known-unrewritable article IDs -> Article.version so 50 broken
- * drafts sharing an asset's cover can NEVER permanently starve the 51st clean
- * published article during bounded background cleanup! Automatically invalidated
- * if an article's version changes (i.e. admin edits & fixes the draft).
- */
 const failedArticlesByAsset = new Map<string, Map<string, string>>()
 
 export function resetCleanupSchedulerForTests(): void {
@@ -81,6 +76,27 @@ export function isPrismaRecordNotFound(error: unknown): boolean {
     "code" in error &&
     (error as { code?: unknown }).code === "P2025"
   )
+}
+
+export function isLockTimeoutError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false
+  const seen = new Set<unknown>()
+  const queue: unknown[] = [error]
+  while (queue.length > 0) {
+    const current = queue.shift()
+    if (!current || typeof current !== "object" || seen.has(current)) continue
+    seen.add(current)
+    const rec = current as Record<string, unknown>
+    if (rec.code === "55P03" || rec.originalCode === "55P03") {
+      return true
+    }
+    if (rec.meta && typeof rec.meta === "object") queue.push(rec.meta)
+    if (rec.driverAdapterError && typeof rec.driverAdapterError === "object") {
+      queue.push(rec.driverAdapterError)
+    }
+    if (rec.cause && typeof rec.cause === "object") queue.push(rec.cause)
+  }
+  return false
 }
 
 export function isRetryableTransactionConflict(error: unknown): boolean {
@@ -181,9 +197,6 @@ async function hasRemainingPendingReferences(
     unresolvedMediaReference?: typeof prisma.unresolvedMediaReference
   }
 
-  // Single SQL snapshot checks both tables atomically so a concurrent
-  // UnresolvedMediaReference -> ArticleMediaReference conversion cannot slip
-  // between two separate count() queries.
   if (typeof prismaWithRaw.$queryRaw === "function") {
     const rows =
       urlCandidates.length > 0
@@ -229,21 +242,15 @@ async function hasRemainingPendingReferences(
 }
 
 /**
- * After Worker has authoritatively confirmed `DELETED`, clean up all linked articles
- * (both resolved `ArticleMediaReference` and any matching `UnresolvedMediaReference`
- * rows) in bounded committed batches so even hundreds or thousands of articles make
- * durable forward progress without hitting transaction timeouts.
- *
- * - Invalidates public page cache immediately after every batch that commits rewrites
- *   (and in `finally`) so a failure on batch N+1 never leaves batch 1..N stale.
- * - Supports `deadlineMs`, `batchSize`, `nonBlockingLock` (`pg_try_advisory_xact_lock`
- *   + `FOR UPDATE SKIP LOCKED`), and `skipArticleVersions` so interactive background
- *   sync stays strictly within its latency budget and never gets starved by earlier
- *   broken drafts in the same asset.
- * - If `maxBatches` or `deadlineMs` is reached while references still remain (checked
- *   via a single atomic SQL snapshot), returns `status: "DELETED"` with
- *   `pendingReferenceCleanup: true` so the UI clearly distinguishes local cleanup
- *   progress from a remote delete failure and keeps CDN purge warnings intact.
+ * After Worker has authoritatively confirmed `DELETED`, clean up linked articles
+ * in bounded committed batches:
+ * - In interactive (`nonBlockingLock` / `deadlineMs`) mode: parses MDX rewrites
+ *   BEFORE opening the write transaction, checks `deadlineMs` after EACH article
+ *   (committing at least 1 article so heavy docs still advance!), and enforces
+ *   `SET LOCAL lock_timeout` + `pg_try_advisory_xact_lock` + `FOR UPDATE SKIP LOCKED`
+ *   so locked `Article`/`ArticleMediaReference` rows never block `listMediaAssets`.
+ * - Preserves `failedArticlesByAsset` and returns `pendingReferenceCleanup: true`
+ *   whenever skipped known-failed drafts still remain in DB.
  */
 export async function finalizeRemotePurgedAsset(input: {
   id: string
@@ -292,7 +299,6 @@ export async function finalizeRemotePurgedAsset(input: {
   const unrewritableArticleIds = new Set<string>()
   const newlyFailedVersions = new Map<string, string>()
 
-  // Filter out known-unrewritable articles ONLY when their Article.version hasn't changed.
   const preExcludedArticleIds = new Set<string>()
   if (skipArticleVersions && skipArticleVersions.size > 0) {
     const knownIds = [...skipArticleVersions.keys()]
@@ -305,36 +311,363 @@ export async function finalizeRemotePurgedAsset(input: {
       if (recordedVersion && row.version === recordedVersion) {
         preExcludedArticleIds.add(row.id)
       } else {
-        // Article was edited since failure -> re-attempt it now!
         skipArticleVersions.delete(row.id)
       }
     }
   }
 
+  // Interactive non-blocking mode parses MDX OUTSIDE the write transaction so
+  // CPU-heavy 57 KB Markdown articles never cause DB transaction timeouts (P2028)
+  // and `deadlineMs` stops parsing after every single article!
+  if (nonBlockingLock && deadlineMs !== undefined) {
+    const prismaWithOptional = prisma as typeof prisma & {
+      unresolvedMediaReference?: typeof prisma.unresolvedMediaReference
+    }
+    try {
+      for (let batchIndex = 0; batchIndex < maxBatches; batchIndex += 1) {
+        if (batchIndex > 0 && Date.now() >= deadlineMs) {
+          stoppedEarlyByCapOrBudget = true
+          break
+        }
+
+        const excludeIds = [
+          ...new Set([...preExcludedArticleIds, ...unrewritableArticleIds]),
+        ]
+        const linkedArticles = await prisma.article.findMany({
+          where: {
+            ...(excludeIds.length > 0 ? { id: { notIn: excludeIds } } : {}),
+            mediaReferences: {
+              some: { mediaAssetId: id },
+            },
+          },
+          orderBy: { id: "asc" },
+          take: batchSize,
+          select: articleForMediaSelect,
+        })
+
+        const articleById = new Map<string, ArticleForMedia>(
+          (linkedArticles ?? []).map((a) => [a.id, a])
+        )
+        const unresolvedArticleIds = new Set<string>()
+        const discoveredUnresolvedIdsByArticle = new Map<string, string[]>()
+
+        if (
+          urlCandidates.length > 0 &&
+          typeof prismaWithOptional.unresolvedMediaReference?.findMany ===
+            "function"
+        ) {
+          const unresolvedRefs =
+            await prismaWithOptional.unresolvedMediaReference.findMany({
+              where: {
+                publicUrl: { in: urlCandidates },
+                ...(excludeIds.length > 0
+                  ? { articleId: { notIn: excludeIds } }
+                  : {}),
+              },
+              orderBy: { id: "asc" },
+              take: batchSize,
+              select: { id: true, articleId: true },
+            })
+          const missingIds: string[] = []
+          for (const ref of unresolvedRefs ?? []) {
+            const already = articleById.has(ref.articleId)
+            if (!already && articleById.size + missingIds.length >= batchSize) {
+              continue
+            }
+            unresolvedArticleIds.add(ref.articleId)
+            if (typeof ref.id === "string") {
+              const list = discoveredUnresolvedIdsByArticle.get(ref.articleId) ?? []
+              list.push(ref.id)
+              discoveredUnresolvedIdsByArticle.set(ref.articleId, list)
+            }
+            if (!already && !missingIds.includes(ref.articleId)) {
+              missingIds.push(ref.articleId)
+            }
+          }
+          if (missingIds.length > 0) {
+            const extra = await prisma.article.findMany({
+              where: { id: { in: missingIds } },
+              select: articleForMediaSelect,
+            })
+            for (const row of extra ?? []) {
+              articleById.set(row.id, row)
+            }
+          }
+        }
+
+        if (articleById.size === 0) {
+          break
+        }
+
+        // Parse candidates OUTSIDE any DB transaction, checking deadlineMs after
+        // each article while guaranteeing at least 1 article is processed.
+        const preparedRewrites: Array<ArticleRewrite & { searchDocument: string }> = []
+        const cleanableArticleIds = new Set<string>()
+        const batchFailedVersions = new Map<string, string>()
+        let processedInBatch = 0
+
+        for (const candidate of articleById.values()) {
+          if (processedInBatch > 0 && Date.now() >= deadlineMs) {
+            stoppedEarlyByCapOrBudget = true
+            break
+          }
+          processedInBatch += 1
+          try {
+            const [rewrite] = await buildArticleRewrites(asset, [candidate], {
+              skipMdxWhenNoImageSyntax: true,
+            })
+            if (rewrite) {
+              preparedRewrites.push({
+                ...rewrite,
+                searchDocument: buildSearchDocument({
+                  title: rewrite.article.title,
+                  desc: rewrite.article.desc,
+                  category: rewrite.article.category,
+                  tags: rewrite.article.tags,
+                  content: rewrite.content,
+                }),
+              })
+            }
+            cleanableArticleIds.add(candidate.id)
+          } catch {
+            batchFailedVersions.set(candidate.id, candidate.version ?? "")
+          }
+        }
+
+        for (const [aid, ver] of batchFailedVersions.entries()) {
+          unrewritableArticleIds.add(aid)
+          newlyFailedVersions.set(aid, ver)
+        }
+
+        if (cleanableArticleIds.size === 0 && batchFailedVersions.size > 0) {
+          if (processedInBatch < articleById.size || articleById.size >= batchSize) {
+            stoppedEarlyByCapOrBudget = true
+          }
+          continue
+        }
+
+        // Fast, bounded write transaction with explicit PostgreSQL lock_timeout
+        // so locked Article or ArticleMediaReference rows abort in <= 150ms!
+        const lockTimeoutMs = Math.max(
+          50,
+          Math.min(INTERACTIVE_LOCK_TIMEOUT_MS, deadlineMs - Date.now())
+        )
+        let batchCommittedRewrites = 0
+
+        try {
+          await prisma.$transaction(
+            async (tx) => {
+              const txRaw = tx as Prisma.TransactionClient & {
+                unresolvedMediaReference?: Prisma.TransactionClient["unresolvedMediaReference"]
+                $queryRaw?: Prisma.TransactionClient["$queryRaw"]
+                $executeRaw?: Prisma.TransactionClient["$executeRaw"]
+              }
+              if (typeof txRaw.$executeRaw === "function") {
+                await txRaw.$executeRaw(
+                  Prisma.sql`SELECT set_config('lock_timeout', ${`${lockTimeoutMs}ms`}, true)`
+                )
+              }
+              if (canonicalUrl && typeof txRaw.$queryRaw === "function") {
+                const lockRows = await txRaw.$queryRaw<
+                  Array<{ acquired: boolean }>
+                >(
+                  Prisma.sql`SELECT pg_try_advisory_xact_lock(hashtext('media-url:' || ${canonicalUrl})) AS "acquired"`
+                )
+                if (!lockRows[0]?.acquired) {
+                  lockSkipped = true
+                  return
+                }
+              }
+              if (typeof txRaw.$queryRaw === "function") {
+                const assetRows = await txRaw.$queryRaw<Array<{ id: string }>>(
+                  Prisma.sql`SELECT "id" FROM "MediaAsset" WHERE "id" = ${id} FOR UPDATE SKIP LOCKED`
+                )
+                if (!Array.isArray(assetRows) || assetRows.length === 0) {
+                  lockSkipped = true
+                  return
+                }
+              }
+
+              const committedCleanIds: string[] = []
+              for (const rewrite of preparedRewrites) {
+                const hasVersion = typeof rewrite.article.version === "string"
+                try {
+                  const updated = await tx.article.update({
+                    where: hasVersion
+                      ? {
+                          id: rewrite.article.id,
+                          version: rewrite.article.version,
+                        }
+                      : { id: rewrite.article.id },
+                    data: {
+                      content: rewrite.content,
+                      cover: rewrite.cover,
+                      searchDocument: rewrite.searchDocument,
+                      ...(editorUserId
+                        ? { lastEditedByUserId: editorUserId }
+                        : {}),
+                    },
+                  })
+                  await createArticleRevisionSnapshot(
+                    tx,
+                    updated,
+                    editorUserId ?? null,
+                    `Media asset permanently deleted: ${asset.displayName}`
+                  )
+                  committedCleanIds.push(rewrite.article.id)
+                  batchCommittedRewrites += 1
+                } catch (error) {
+                  if (isPrismaRecordNotFound(error)) {
+                    // Article was edited concurrently; leave its ref for next pass.
+                    stoppedEarlyByCapOrBudget = true
+                    continue
+                  }
+                  throw error
+                }
+              }
+
+              // Include already-clean articles (no rewrite needed)
+              for (const cid of cleanableArticleIds) {
+                if (
+                  !preparedRewrites.some((r) => r.article.id === cid) &&
+                  !committedCleanIds.includes(cid)
+                ) {
+                  committedCleanIds.push(cid)
+                }
+              }
+
+              if (committedCleanIds.length > 0) {
+                await tx.articleMediaReference.deleteMany({
+                  where: {
+                    mediaAssetId: id,
+                    articleId: { in: committedCleanIds },
+                  },
+                })
+                const unresIdsToDelete = committedCleanIds.flatMap(
+                  (aid) => discoveredUnresolvedIdsByArticle.get(aid) ?? []
+                )
+                if (
+                  unresIdsToDelete.length > 0 &&
+                  typeof txRaw.unresolvedMediaReference?.deleteMany === "function"
+                ) {
+                  await txRaw.unresolvedMediaReference.deleteMany({
+                    where: { id: { in: unresIdsToDelete } },
+                  })
+                }
+              }
+
+              const txRef = tx.articleMediaReference as typeof tx.articleMediaReference & {
+                upsert?: typeof tx.articleMediaReference.upsert
+              }
+              if (batchFailedVersions.size > 0 && typeof txRef.upsert === "function") {
+                for (const aid of batchFailedVersions.keys()) {
+                  if (unresolvedArticleIds.has(aid)) {
+                    await txRef.upsert({
+                      where: {
+                        articleId_mediaAssetId: { articleId: aid, mediaAssetId: id },
+                      },
+                      create: {
+                        articleId: aid,
+                        mediaAssetId: id,
+                        contentReferenceCount: 1,
+                        coverReference: false,
+                      },
+                      update: {},
+                    })
+                  }
+                }
+                const failedUnresIds = [...batchFailedVersions.keys()].flatMap(
+                  (aid) => discoveredUnresolvedIdsByArticle.get(aid) ?? []
+                )
+                if (
+                  failedUnresIds.length > 0 &&
+                  typeof txRaw.unresolvedMediaReference?.deleteMany === "function"
+                ) {
+                  await txRaw.unresolvedMediaReference.deleteMany({
+                    where: { id: { in: failedUnresIds } },
+                  })
+                }
+              }
+            },
+            { timeout: Math.max(500, Math.min(5_000, lockTimeoutMs * 4)) }
+          )
+        } catch (error) {
+          if (isLockTimeoutError(error) || isRetryableTransactionConflict(error)) {
+            lockSkipped = true
+            stoppedEarlyByCapOrBudget = true
+            break
+          }
+          throw error
+        }
+
+        if (lockSkipped) {
+          stoppedEarlyByCapOrBudget = true
+          break
+        }
+
+        totalRewrittenCount += batchCommittedRewrites
+        if (batchCommittedRewrites > 0) {
+          invalidatePublicPages()
+        }
+
+        if (
+          processedInBatch < articleById.size ||
+          articleById.size >= batchSize ||
+          batchIndex === maxBatches - 1
+        ) {
+          stoppedEarlyByCapOrBudget = true
+        }
+      }
+    } finally {
+      if (totalRewrittenCount > 0) {
+        invalidatePublicPages()
+      }
+    }
+
+    const stillHasRefs =
+      lockSkipped ||
+      stoppedEarlyByCapOrBudget ||
+      preExcludedArticleIds.size > 0 ||
+      unrewritableArticleIds.size > 0
+        ? await hasRemainingPendingReferences(id, urlCandidates)
+        : false
+
+    if (stillHasRefs) {
+      return {
+        assetId: id,
+        status: "DELETED",
+        affectedArticleCount: totalRewrittenCount,
+        pendingReferenceCleanup: true,
+        ...(lockSkipped ? { lockSkipped: true } : {}),
+        ...(newlyFailedVersions.size > 0
+          ? { failedArticleVersions: newlyFailedVersions }
+          : {}),
+        ...(cachePurged !== undefined ? { cachePurged } : {}),
+      }
+    }
+
+    failedCleanupBackoff.delete(id)
+    failedArticlesByAsset.delete(id)
+    return {
+      assetId: id,
+      status: "DELETED",
+      affectedArticleCount: totalRewrittenCount,
+      ...(cachePurged !== undefined ? { cachePurged } : {}),
+    }
+  }
+
+  // Authoritative blocking mode (explicit admin ?purge=1 / ?retry=1)
   try {
     for (let batchIndex = 0; batchIndex < maxBatches; batchIndex += 1) {
-      if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
-        stoppedEarlyByCapOrBudget = true
-        break
-      }
-
       let batchRewrittenCount = 0
       let batchDiscoveredCount = 0
       let batchHadWork = false
-      let batchLockSkipped = false
       const batchUnrewritableVersions = new Map<string, string>()
-
-      const remainingBudgetMs =
-        deadlineMs !== undefined
-          ? Math.max(250, deadlineMs - Date.now())
-          : CLEANUP_BATCH_TX_TIMEOUT_MS
-      const txTimeoutMs = Math.min(CLEANUP_BATCH_TX_TIMEOUT_MS, remainingBudgetMs)
 
       for (let attempt = 0; attempt < maxAttemptsPerBatch; attempt += 1) {
         let shouldRetry = false
         let attemptRewrittenCount = 0
         let attemptDiscoveredCount = 0
-        let attemptLockSkipped = false
         const attemptUnrewritableVersions = new Map<string, string>()
 
         await prisma
@@ -346,45 +679,15 @@ export async function finalizeRemotePurgedAsset(input: {
                 $executeRaw?: Prisma.TransactionClient["$executeRaw"]
               }
 
-              // Acquire locks in the EXACT global order:
-              // (1) URL advisory lock FIRST -> (2) MediaAsset FOR UPDATE SECOND.
-              if (nonBlockingLock) {
-                if (canonicalUrl && typeof txWithOptional.$queryRaw === "function") {
-                  const lockRows = await txWithOptional.$queryRaw<
-                    Array<{ acquired: boolean }>
-                  >(
-                    Prisma.sql`SELECT pg_try_advisory_xact_lock(hashtext('media-url:' || ${canonicalUrl})) AS "acquired"`
-                  )
-                  if (!lockRows[0]?.acquired) {
-                    attemptLockSkipped = true
-                    return
-                  }
-                }
-                if (typeof txWithOptional.$queryRaw === "function") {
-                  const assetRows = await txWithOptional.$queryRaw<
-                    Array<{ id: string }>
-                  >(
-                    Prisma.sql`SELECT "id" FROM "MediaAsset" WHERE "id" = ${id} FOR UPDATE SKIP LOCKED`
-                  )
-                  if (!Array.isArray(assetRows) || assetRows.length === 0) {
-                    attemptLockSkipped = true
-                    return
-                  }
-                }
-              } else {
-                if (
-                  canonicalUrl &&
-                  typeof txWithOptional.$executeRaw === "function"
-                ) {
-                  await txWithOptional.$executeRaw(
-                    Prisma.sql`SELECT pg_advisory_xact_lock(hashtext('media-url:' || ${canonicalUrl}))`
-                  )
-                }
-                if (typeof txWithOptional.$queryRaw === "function") {
-                  await txWithOptional.$queryRaw(
-                    Prisma.sql`SELECT "id" FROM "MediaAsset" WHERE "id" = ${id} FOR UPDATE`
-                  )
-                }
+              if (canonicalUrl && typeof txWithOptional.$executeRaw === "function") {
+                await txWithOptional.$executeRaw(
+                  Prisma.sql`SELECT pg_advisory_xact_lock(hashtext('media-url:' || ${canonicalUrl}))`
+                )
+              }
+              if (typeof txWithOptional.$queryRaw === "function") {
+                await txWithOptional.$queryRaw(
+                  Prisma.sql`SELECT "id" FROM "MediaAsset" WHERE "id" = ${id} FOR UPDATE`
+                )
               }
 
               const excludeIds = [
@@ -626,7 +929,7 @@ export async function finalizeRemotePurgedAsset(input: {
               attemptDiscoveredCount =
                 articleById.size + discoveredUnresolvedIds.size
             },
-            { timeout: txTimeoutMs }
+            { timeout: CLEANUP_BATCH_TX_TIMEOUT_MS }
           )
           .catch((error: unknown) => {
             if (
@@ -645,10 +948,6 @@ export async function finalizeRemotePurgedAsset(input: {
           })
 
         if (!shouldRetry) {
-          if (attemptLockSkipped) {
-            batchLockSkipped = true
-            break
-          }
           tombstoneWritten = true
           batchRewrittenCount = attemptRewrittenCount
           batchDiscoveredCount = attemptDiscoveredCount
@@ -658,12 +957,6 @@ export async function finalizeRemotePurgedAsset(input: {
           }
           break
         }
-      }
-
-      if (batchLockSkipped) {
-        lockSkipped = true
-        stoppedEarlyByCapOrBudget = true
-        break
       }
 
       totalRewrittenCount += batchRewrittenCount
@@ -693,33 +986,23 @@ export async function finalizeRemotePurgedAsset(input: {
     throw new Error("MEDIA_REFERENCE_REWRITE_FAILED")
   }
 
-  if (stoppedEarlyByCapOrBudget) {
-    const remaining =
-      lockSkipped ||
-      (await hasRemainingPendingReferences(id, urlCandidates))
+  if (
+    stoppedEarlyByCapOrBudget ||
+    preExcludedArticleIds.size > 0 ||
+    unrewritableArticleIds.size > 0
+  ) {
+    const remaining = await hasRemainingPendingReferences(id, urlCandidates)
     if (remaining) {
       return {
         assetId: id,
         status: "DELETED",
         affectedArticleCount: totalRewrittenCount,
         pendingReferenceCleanup: true,
-        ...(lockSkipped ? { lockSkipped: true } : {}),
         ...(newlyFailedVersions.size > 0
           ? { failedArticleVersions: newlyFailedVersions }
           : {}),
         ...(cachePurged !== undefined ? { cachePurged } : {}),
       }
-    }
-  }
-
-  if (unrewritableArticleIds.size > 0) {
-    return {
-      assetId: id,
-      status: "DELETED",
-      affectedArticleCount: totalRewrittenCount,
-      pendingReferenceCleanup: true,
-      failedArticleVersions: newlyFailedVersions,
-      ...(cachePurged !== undefined ? { cachePurged } : {}),
     }
   }
 
@@ -754,16 +1037,6 @@ async function computePendingArticleVersionSignature(
     .join("|")
 }
 
-/**
- * Best-effort strictly time-bounded background cleanup for `DELETED` tombstones
- * with pending references:
- * - Enforces `deadlineMs` across every asset AND every batch, with non-blocking
- *   locks (`pg_try_advisory_xact_lock` + `FOR UPDATE SKIP LOCKED`) so an active
- *   URL lock or large article batch can NEVER stall `listMediaAssets`.
- * - Rotates across assets (`id > cleanupCursorAssetId`) AND skips known-failed
- *   articles within an asset (`failedArticlesByAsset`, version-invalidated) so
- *   50 broken drafts inside one asset can NEVER starve the 51st clean article!
- */
 export async function reconcilePendingDeletedAssetCleanups(options?: {
   maxAssets?: number
   maxDurationMs?: number
@@ -879,9 +1152,6 @@ export async function reconcilePendingDeletedAssetCleanups(options?: {
         !res.lockSkipped &&
         (res.failedArticleVersions?.size ?? 0) === 0
       ) {
-        // Zero new cleanable articles left (all remaining are known-unrewritable
-        // broken drafts) -> put asset into version-keyed backoff so repeated loads
-        // skip it in O(1) until one of its linked articles is edited.
         const sig = await computePendingArticleVersionSignature(asset.id)
         if (failedCleanupBackoff.size >= MAX_BACKOFF_ENTRIES) {
           const oldestKey = failedCleanupBackoff.keys().next().value

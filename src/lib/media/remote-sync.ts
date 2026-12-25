@@ -637,23 +637,73 @@ async function runIncrementalSync(maxPages: number): Promise<SyncRemoteMediaResu
         try {
           persistedSeq = await prisma.$transaction(
             async (tx) => {
+              // Pre-collect & sort ALL canonical URLs touched by this chunk
+              // (both payload events and payloadless PURGED events) and acquire
+              // URL advisory locks in canonical ascending order BEFORE projecting
+              // any event, matching syncArticleMediaReferences' exact lock order
+              // so multi-URL chunks can NEVER deadlock with concurrent edits!
+              const payloadlessPurgeIds: string[] = []
+              const chunkUrlsToLock: string[] = []
+              for (const event of chunk.events) {
+                if (event.payload?.publicUrl) {
+                  const canonical = canonicalizeAssetUrl(event.payload.publicUrl)
+                  if (canonical) chunkUrlsToLock.push(canonical)
+                } else if (event.eventType === "PURGED") {
+                  payloadlessPurgeIds.push(event.assetId)
+                }
+              }
+
+              const existingById = new Map<
+                string,
+                {
+                  id: string
+                  publicUrl: string
+                  remoteVersion: number
+                  status: MediaAssetStatus
+                }
+              >()
+              if (
+                payloadlessPurgeIds.length > 0 &&
+                typeof tx.mediaAsset.findMany === "function"
+              ) {
+                const rows = await tx.mediaAsset.findMany({
+                  where: { id: { in: [...new Set(payloadlessPurgeIds)] } },
+                  select: {
+                    id: true,
+                    publicUrl: true,
+                    remoteVersion: true,
+                    status: true,
+                  },
+                })
+                for (const row of rows ?? []) {
+                  existingById.set(row.id, row)
+                  if (row.publicUrl) {
+                    const canonical = canonicalizeAssetUrl(row.publicUrl)
+                    if (canonical) chunkUrlsToLock.push(canonical)
+                  }
+                }
+              }
+
+              for (const url of [...new Set(chunkUrlsToLock)].sort()) {
+                await lockCanonicalUrlForProjection(tx, url)
+              }
+
               for (const event of chunk.events) {
                 if (event.payload) {
                   await upsertProjectedMediaAsset(tx, event.payload)
                 } else if (event.eventType === "PURGED") {
-                  // Read publicUrl BEFORE locking so we acquire locks in the exact same
-                  // global order as upsertProjectedMediaAsset and finalizeRemotePurgedAsset:
-                  // (1) URL advisory lock FIRST, (2) MediaAsset row write SECOND.
-                  const existing = await tx.mediaAsset.findUnique?.({
-                    where: { id: event.assetId },
-                    select: {
-                      id: true,
-                      publicUrl: true,
-                      remoteVersion: true,
-                      status: true,
-                    },
-                  })
-                  if (existing?.publicUrl) {
+                  const existing =
+                    existingById.get(event.assetId) ??
+                    (await tx.mediaAsset.findUnique?.({
+                      where: { id: event.assetId },
+                      select: {
+                        id: true,
+                        publicUrl: true,
+                        remoteVersion: true,
+                        status: true,
+                      },
+                    }))
+                  if (existing?.publicUrl && !existingById.has(event.assetId)) {
                     await lockCanonicalUrlForProjection(tx, existing.publicUrl)
                   }
 
@@ -735,14 +785,23 @@ async function runIncrementalSync(maxPages: number): Promise<SyncRemoteMediaResu
     }
   }
 
-  // Step A: Best-effort global unresolved sweep in its own transaction (decoupled
-  // from both the sync cursor commit and stale DELETING lease recovery).
+  // Step A: Best-effort global unresolved sweep with a short lock_timeout (150ms)
+  // so a concurrent transaction holding a lock on UnresolvedMediaReference can
+  // never stall interactive listMediaAssets calls.
   try {
     await prisma.$transaction(
       async (tx) => {
+        const txRaw = tx as Prisma.TransactionClient & {
+          $executeRaw?: Prisma.TransactionClient["$executeRaw"]
+        }
+        if (typeof txRaw.$executeRaw === "function") {
+          await txRaw.$executeRaw(
+            Prisma.sql`SELECT set_config('lock_timeout', '150ms', true)`
+          )
+        }
         await reconcilePendingUnresolvedReferences(tx)
       },
-      { timeout: SYNC_TX_TIMEOUT_MS }
+      { timeout: 2_000 }
     )
   } catch {
     // Non-fatal: per-event URL resolution and sync cursor already committed.
