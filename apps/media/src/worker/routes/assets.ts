@@ -13,7 +13,12 @@ import {
   trashAssetInDb,
 } from "../asset-service"
 import { requireAnyScope, type AppVariables } from "../auth"
-import type { Env } from "../env"
+import {
+  getProtectedPurgeTokenIds,
+  getPurgePolicy,
+  type Env,
+} from "../env"
+import { readBoundedBody } from "../http-utils"
 
 const MULTIPART_OVERHEAD_BYTES = 64 * 1024
 
@@ -23,44 +28,6 @@ function getMultipartLimit(env: Env): number {
     return custom
   }
   return MAX_MULTIPART_FILE_SIZE
-}
-
-async function readBoundedBody(
-  request: Request,
-  maxBytes: number
-): Promise<Uint8Array> {
-  const body = request.body
-  if (!body) {
-    return new Uint8Array(0)
-  }
-
-  const reader = body.getReader()
-  const chunks: Uint8Array[] = []
-  let total = 0
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      if (!value) continue
-      total += value.byteLength
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => undefined)
-        throw new MediaAppError("MEDIA_FILE_TOO_LARGE", 400)
-      }
-      chunks.push(value)
-    }
-  } finally {
-    reader.releaseLock()
-  }
-
-  const out = new Uint8Array(total)
-  let offset = 0
-  for (const chunk of chunks) {
-    out.set(chunk, offset)
-    offset += chunk.byteLength
-  }
-  return out
 }
 
 function handleError(
@@ -94,17 +61,14 @@ export function createAssetRoutes() {
     const maxMultipartBytes = getMultipartLimit(c.env)
     const maxRawBodyBytes = maxMultipartBytes + MULTIPART_OVERHEAD_BYTES
 
-    const contentLengthHeader = c.req.header("Content-Length")
-    if (contentLengthHeader) {
-      const length = Number(contentLengthHeader)
-      if (Number.isFinite(length) && length > maxRawBodyBytes) {
-        return c.json({ error: "MEDIA_FILE_TOO_LARGE" }, 400)
-      }
-    }
-
     let rawBytes: Uint8Array
     try {
-      rawBytes = await readBoundedBody(c.req.raw, maxRawBodyBytes)
+      rawBytes = await readBoundedBody(
+        c.req.raw,
+        maxRawBodyBytes,
+        "MEDIA_FILE_TOO_LARGE",
+        400
+      )
     } catch (error) {
       return handleError(c, error)
     }
@@ -231,6 +195,15 @@ export function createAssetRoutes() {
     "/api/v1/assets/:id/purge",
     requireAnyScope("assets:purge"),
     async (c) => {
+      const principal = c.get("principal")!
+      // In protected mode, only explicitly configured blog server token IDs may execute purge.
+      if (getPurgePolicy(c.env) === "protected") {
+        const allowedTokenIds = getProtectedPurgeTokenIds(c.env)
+        if (!allowedTokenIds.has(principal.tokenId)) {
+          return c.json({ error: "MEDIA_PURGE_FORBIDDEN" }, 403)
+        }
+      }
+
       const id = c.req.param("id") ?? ""
       let rawBody: unknown
       try {

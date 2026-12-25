@@ -12,9 +12,11 @@ import path from "node:path"
 import {
   createMediaServiceClient,
   uploadDirectBytes,
-  type AcceptedImageMime,
 } from "@level-insouciant/media-client"
 
+/** @typedef {import("@level-insouciant/media-client").AcceptedImageMime} AcceptedImageMime */
+
+/** @type {Record<string, AcceptedImageMime>} */
 const EXT_TO_MIME = {
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
@@ -42,7 +44,9 @@ const urls = []
 
 for (const filePath of filePaths) {
   const ext = path.extname(filePath).toLowerCase()
-  const mimeType = EXT_TO_MIME[ext]
+  const mimeType = Object.prototype.hasOwnProperty.call(EXT_TO_MIME, ext)
+    ? EXT_TO_MIME[ext]
+    : undefined
   if (!mimeType) {
     console.error(`Unsupported file extension: ${filePath}`)
     process.exit(1)
@@ -54,7 +58,7 @@ for (const filePath of filePaths) {
 
   const session = await client.createUploadSession({
     filename,
-    mimeType: /** @type {AcceptedImageMime} */ (mimeType),
+    mimeType,
     sizeBytes: info.size,
   })
 
@@ -67,7 +71,7 @@ for (const filePath of filePaths) {
     uploadUrl: session.uploadUrl,
     uploadToken: session.uploadToken,
     body: new Uint8Array(bytes),
-    contentType: /** @type {AcceptedImageMime} */ (mimeType),
+    contentType: mimeType,
   })
 
   console.error(`Uploaded ${filename} -> ${asset.publicUrl}`)

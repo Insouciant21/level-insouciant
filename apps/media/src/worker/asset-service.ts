@@ -10,6 +10,7 @@ import {
   type UploadSessionDto,
 } from "@level-insouciant/media-client"
 
+import type { TokenPrincipal } from "./auth"
 import { createId, createObjectKey, generateToken, sha256Hex } from "./crypto"
 import {
   buildInsertEventStmt,
@@ -21,14 +22,16 @@ import {
 import { getCacheControl, type Env } from "./env"
 
 const UPLOAD_TTL_MS = 5 * 60 * 1000
+const BUFFERED_LEASE_MS = 5 * 60 * 1000
+const PURGE_LEASE_MS = 2 * 60 * 1000
 
 export class MediaAppError extends Error {
   readonly code: string
-  readonly status: 400 | 401 | 403 | 404 | 409 | 410 | 500
+  readonly status: 400 | 401 | 403 | 404 | 409 | 410 | 413 | 500
 
   constructor(
     code: string,
-    status: 400 | 401 | 403 | 404 | 409 | 410 | 500
+    status: 400 | 401 | 403 | 404 | 409 | 410 | 413 | 500
   ) {
     super(code)
     this.name = "MediaAppError"
@@ -39,6 +42,28 @@ export class MediaAppError extends Error {
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+/**
+ * Unified upload session read authorization used by both REST GET and MCP get_upload_status:
+ * - `assets:read` can inspect any upload session
+ * - `uploads:delegate` or `assets:upload` can inspect ONLY sessions created by the same token
+ */
+export function canReadUploadSession(
+  principal: TokenPrincipal,
+  session: Pick<UploadSessionRow, "created_by">
+): boolean {
+  if (principal.scopes.has("assets:read")) {
+    return true
+  }
+  if (
+    (principal.scopes.has("uploads:delegate") ||
+      principal.scopes.has("assets:upload")) &&
+    session.created_by === principal.tokenId
+  ) {
+    return true
+  }
+  return false
 }
 
 export async function listAssetsFromDb(
@@ -59,7 +84,7 @@ export async function listAssetsFromDb(
   const binds: unknown[] = []
 
   if (statusParam === "trashed") {
-    conditions.push("status = 'TRASHED'")
+    conditions.push("status IN ('TRASHED', 'PURGE_FAILED')")
   } else if (statusParam === "all") {
     conditions.push("status IN ('ACTIVE', 'TRASHED', 'PURGE_FAILED', 'PURGING')")
   } else {
@@ -120,6 +145,7 @@ async function resolveExistingIdempotentSession(
     mimeType: AcceptedImageMime
     sizeBytes: number
     originUrl: string
+    rotateToken: boolean
   }
 ): Promise<{ session: UploadSessionDto; created: false }> {
   if (
@@ -156,14 +182,20 @@ async function resolveExistingIdempotentSession(
       throw new MediaAppError("MEDIA_UPLOAD_EXPIRED", 410)
     }
 
+    // Do NOT silently rotate the winning session's token on concurrent/normal idempotent replay;
+    // return 409 so the original winner's uploadToken stays valid unless rotation is explicitly requested.
+    if (!input.rotateToken) {
+      throw new MediaAppError("MEDIA_UPLOAD_CONFLICT", 409)
+    }
+
     const freshToken = generateToken("up")
     const freshDigest = await sha256Hex(freshToken.secret)
     const rotated = await env.DB.prepare(
       `UPDATE upload_sessions
        SET token_digest = ?, updated_at = ?
-       WHERE id = ? AND status = 'PENDING' AND expires_at > ?`
+       WHERE id = ? AND token_digest = ? AND status = 'PENDING' AND expires_at > ?`
     )
-      .bind(freshDigest, nowIso, existing.id, nowIso)
+      .bind(freshDigest, nowIso, existing.id, existing.token_digest, nowIso)
       .run()
 
     if ((rotated.meta?.changes ?? 0) === 1) {
@@ -176,40 +208,14 @@ async function resolveExistingIdempotentSession(
       }
     }
 
-    // Session state changed concurrently (e.g. claimed by PUT or expired); re-read truth.
-    const latest = await env.DB.prepare(
-      `SELECT * FROM upload_sessions WHERE id = ?`
-    )
-      .bind(existing.id)
-      .first<UploadSessionRow>()
-
-    if (!latest) {
-      throw new MediaAppError("MEDIA_UPLOAD_NOT_FOUND", 404)
-    }
-    if (latest.status === "EXPIRED" || (latest.status === "PENDING" && latest.expires_at <= nowIso)) {
-      throw new MediaAppError("MEDIA_UPLOAD_EXPIRED", 410)
-    }
-    let asset: MediaAssetDto | null = null
-    if (latest.status === "COMPLETED") {
-      const assetRow = await env.DB.prepare(`SELECT * FROM assets WHERE id = ?`)
-        .bind(latest.asset_id)
-        .first<AssetRow>()
-      asset = assetRow ? toAssetDto(assetRow) : null
-    }
-    return {
-      session: toUploadSessionDto(latest, input.originUrl, { asset }),
-      created: false,
-    }
+    throw new MediaAppError("MEDIA_UPLOAD_CONFLICT", 409)
   }
 
   if (existing.status === "EXPIRED") {
     throw new MediaAppError("MEDIA_UPLOAD_EXPIRED", 410)
   }
 
-  return {
-    session: toUploadSessionDto(existing, input.originUrl, { asset: null }),
-    created: false,
-  }
+  throw new MediaAppError("MEDIA_UPLOAD_CONFLICT", 409)
 }
 
 export async function createUploadSessionInDb(
@@ -222,6 +228,7 @@ export async function createUploadSessionInDb(
     createdBy: string
     originUrl: string
     idempotencyKey?: string | null
+    rotateToken?: boolean
   }
 ): Promise<{ session: UploadSessionDto; created: boolean }> {
   const filename = input.filename.trim()
@@ -244,6 +251,7 @@ export async function createUploadSessionInDb(
 
   const displayName = (input.displayName?.trim() || filename).slice(0, 200)
   const idempotencyKey = input.idempotencyKey?.trim().slice(0, 128) || null
+  const rotateToken = Boolean(input.rotateToken)
 
   if (idempotencyKey) {
     const existing = await env.DB.prepare(
@@ -260,6 +268,7 @@ export async function createUploadSessionInDb(
         mimeType,
         sizeBytes: input.sizeBytes,
         originUrl: input.originUrl,
+        rotateToken,
       })
     }
   }
@@ -298,7 +307,6 @@ export async function createUploadSessionInDb(
       )
       .run()
   } catch (error) {
-    // Handle concurrent creation race on (created_by, idempotency_key).
     if (idempotencyKey) {
       const winner = await env.DB.prepare(
         `SELECT * FROM upload_sessions
@@ -309,11 +317,13 @@ export async function createUploadSessionInDb(
         .first<UploadSessionRow>()
 
       if (winner) {
+        // Concurrent initial creation loser: never rotate the winner's token!
         return resolveExistingIdempotentSession(env, winner, {
           filename,
           mimeType,
           sizeBytes: input.sizeBytes,
           originUrl: input.originUrl,
+          rotateToken: false,
         })
       }
     }
@@ -347,12 +357,6 @@ export async function createUploadSessionInDb(
   }
 }
 
-/**
- * Durable buffered upload used by multipart (PicGo) and MCP inline uploads.
- * Records an UPLOADING session before touching R2 so ambiguous D1 errors never
- * trigger blind R2 deletion of an already-committed asset, and orphans are
- * always reconciled by cron.
- */
 export async function saveBufferedImageWithSession(
   env: Env,
   input: {
@@ -372,7 +376,11 @@ export async function saveBufferedImageWithSession(
   let mimeType: AcceptedImageMime
   try {
     mimeType = validateImageFileMetadata(
-      { filename, mimeType: input.mimeType.trim(), sizeBytes: input.bytes.byteLength },
+      {
+        filename,
+        mimeType: input.mimeType.trim(),
+        sizeBytes: input.bytes.byteLength,
+      },
       input.maxBytes
     )
     validateImageSignature(input.bytes.subarray(0, 64), mimeType)
@@ -386,6 +394,9 @@ export async function saveBufferedImageWithSession(
   const now = new Date()
   const nowIso = now.toISOString()
   const expiresAt = new Date(now.getTime() + UPLOAD_TTL_MS).toISOString()
+  const leaseExpiresAt = new Date(
+    now.getTime() + BUFFERED_LEASE_MS
+  ).toISOString()
   const sessionId = createId()
   const assetId = createId()
   const objectKey = createObjectKey(filename, mimeType, now)
@@ -397,8 +408,8 @@ export async function saveBufferedImageWithSession(
     `INSERT INTO upload_sessions (
       id, token_digest, asset_id, object_key, original_filename,
       display_name, mime_type, expected_size, created_by,
-      status, expires_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'UPLOADING', ?, ?, ?)`
+      status, expires_at, lease_expires_at, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'UPLOADING', ?, ?, ?, ?)`
   )
     .bind(
       sessionId,
@@ -411,6 +422,7 @@ export async function saveBufferedImageWithSession(
       input.bytes.byteLength,
       input.createdBy,
       expiresAt,
+      leaseExpiresAt,
       nowIso,
       nowIso
     )
@@ -430,13 +442,12 @@ export async function saveBufferedImageWithSession(
       },
     })
   } catch {
-    // Leave session in UPLOADING so reconciliation can check whether R2 persisted it.
     throw new MediaAppError("MEDIA_REQUEST_FAILED", 500)
   }
 
   if (!putObject) {
     await env.DB.prepare(
-      `UPDATE upload_sessions SET status = 'FAILED', error_code = 'MEDIA_UPLOAD_CONFLICT', updated_at = ? WHERE id = ?`
+      `UPDATE upload_sessions SET status = 'FAILED', error_code = 'MEDIA_UPLOAD_CONFLICT', updated_at = ? WHERE id = ? AND status = 'UPLOADING'`
     )
       .bind(new Date().toISOString(), sessionId)
       .run()
@@ -466,13 +477,19 @@ export async function saveBufferedImageWithSession(
   }
 
   try {
-    await env.DB.batch([
+    const [sessionUpdateRes] = await env.DB.batch([
+      env.DB.prepare(
+        `UPDATE upload_sessions
+         SET status = 'COMPLETED', error_code = NULL, updated_at = ?
+         WHERE id = ? AND status = 'UPLOADING'`
+      ).bind(completedAt, sessionId),
       env.DB.prepare(
         `INSERT OR IGNORE INTO assets (
           id, display_name, object_key, public_url, original_filename,
           mime_type, size_bytes, etag, status, version, search_text,
           created_by, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1, ?, ?, ?, ?)`
+        ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1, ?, ?, ?, ?
+        WHERE changes() = 1`
       ).bind(
         asset.id,
         asset.displayName,
@@ -498,15 +515,36 @@ export async function saveBufferedImageWithSession(
         },
         { onlyIfUpdated: true }
       ),
-      env.DB.prepare(
-        `UPDATE upload_sessions
-         SET status = 'COMPLETED', error_code = NULL, updated_at = ?
-         WHERE id = ? AND status = 'UPLOADING'`
-      ).bind(completedAt, sessionId),
     ])
-    return asset
-  } catch {
-    // D1 may have committed despite a lost response — check before failing, and never blind-delete R2.
+
+    if ((sessionUpdateRes?.meta?.changes ?? 0) === 1) {
+      return asset
+    }
+
+    const latest = await env.DB.prepare(
+      `SELECT status FROM upload_sessions WHERE id = ?`
+    )
+      .bind(sessionId)
+      .first<{ status: string }>()
+    if (latest?.status === "COMPLETED") {
+      const committed = await env.DB.prepare(
+        `SELECT * FROM assets WHERE id = ?`
+      )
+        .bind(assetId)
+        .first<AssetRow>()
+      if (committed) return toAssetDto(committed)
+    }
+
+    // Session was expired/failed before commit: mark CLEANUP_PENDING so object cannot orphan.
+    await env.DB.prepare(
+      `UPDATE upload_sessions SET status = 'CLEANUP_PENDING', updated_at = ? WHERE id = ? AND status != 'COMPLETED'`
+    )
+      .bind(new Date().toISOString(), sessionId)
+      .run()
+      .catch(() => undefined)
+    throw new MediaAppError("MEDIA_UPLOAD_CONFLICT", 409)
+  } catch (error) {
+    if (error instanceof MediaAppError) throw error
     try {
       const committed = await env.DB.prepare(
         `SELECT * FROM assets WHERE id = ?`
@@ -517,7 +555,7 @@ export async function saveBufferedImageWithSession(
         return toAssetDto(committed)
       }
     } catch {
-      // Fall through: session remains in UPLOADING for scheduled reconciliation.
+      // Session remains UPLOADING for scheduled reconciliation.
     }
     throw new MediaAppError("MEDIA_REQUEST_FAILED", 500)
   }
@@ -717,13 +755,22 @@ export async function purgeAssetInDb(
     throw new MediaAppError("MEDIA_ASSET_VERSION_CONFLICT", 409)
   }
 
-  const startIso = new Date().toISOString()
+  const now = new Date()
+  const startIso = now.toISOString()
+  const claimToken = createId()
+  const leaseExpiresAt = new Date(now.getTime() + PURGE_LEASE_MS).toISOString()
+
+  // Exclusive claim: another concurrent purge with an active lease is rejected with 409.
   const claim = await env.DB.prepare(
     `UPDATE assets
-     SET status = 'PURGING', updated_at = ?
-     WHERE id = ? AND version = ? AND status IN ('TRASHED', 'PURGE_FAILED', 'PURGING')`
+     SET status = 'PURGING', claim_token = ?, purge_lease_expires_at = ?, updated_at = ?
+     WHERE id = ? AND version = ?
+       AND (
+         status IN ('TRASHED', 'PURGE_FAILED')
+         OR (status = 'PURGING' AND (purge_lease_expires_at IS NULL OR purge_lease_expires_at <= ?))
+       )`
   )
-    .bind(startIso, id, expectedVersion)
+    .bind(claimToken, leaseExpiresAt, startIso, id, expectedVersion, startIso)
     .run()
 
   if ((claim.meta?.changes ?? 0) === 0) {
@@ -734,9 +781,11 @@ export async function purgeAssetInDb(
     await env.BUCKET.delete(existing.object_key)
   } catch {
     await env.DB.prepare(
-      `UPDATE assets SET status = 'PURGE_FAILED', updated_at = ? WHERE id = ? AND status = 'PURGING'`
+      `UPDATE assets
+       SET status = 'PURGE_FAILED', purge_lease_expires_at = NULL, updated_at = ?
+       WHERE id = ? AND claim_token = ? AND status = 'PURGING'`
     )
-      .bind(new Date().toISOString(), id)
+      .bind(new Date().toISOString(), id, claimToken)
       .run()
       .catch(() => undefined)
     throw new MediaAppError("MEDIA_REQUEST_FAILED", 500)
@@ -753,12 +802,12 @@ export async function purgeAssetInDb(
   }
 
   try {
-    await env.DB.batch([
+    const [finalizeRes] = await env.DB.batch([
       env.DB.prepare(
         `UPDATE assets
-         SET status = 'DELETED', deleted_at = ?, version = ?, updated_at = ?
-         WHERE id = ? AND version = ? AND status = 'PURGING'`
-      ).bind(deletedAt, nextVersion, deletedAt, id, expectedVersion),
+         SET status = 'DELETED', deleted_at = ?, claim_token = NULL, purge_lease_expires_at = NULL, version = ?, updated_at = ?
+         WHERE id = ? AND version = ? AND claim_token = ? AND status = 'PURGING'`
+      ).bind(deletedAt, nextVersion, deletedAt, id, expectedVersion, claimToken),
       buildInsertEventStmt(
         env.DB,
         {
@@ -771,25 +820,41 @@ export async function purgeAssetInDb(
         { onlyIfUpdated: true }
       ),
     ])
-  } catch {
-    // Check whether D1 already finalized DELETED; otherwise mark PURGE_FAILED (and PURGING is also retryable).
+
+    if ((finalizeRes?.meta?.changes ?? 0) === 1) {
+      return { assetId: id, status: "DELETED" }
+    }
+
+    // Never report DELETED unless database actually confirms DELETED.
+    const latest = await env.DB.prepare(`SELECT status FROM assets WHERE id = ?`)
+      .bind(id)
+      .first<{ status: string }>()
+    if (latest?.status === "DELETED") {
+      return { assetId: id, status: "DELETED" }
+    }
+    throw new MediaAppError("MEDIA_REQUEST_FAILED", 500)
+  } catch (error) {
+    if (error instanceof MediaAppError) throw error
     try {
-      const check = await env.DB.prepare(`SELECT status FROM assets WHERE id = ?`)
+      const check = await env.DB.prepare(
+        `SELECT status FROM assets WHERE id = ?`
+      )
         .bind(id)
         .first<{ status: string }>()
       if (check?.status === "DELETED") {
         return { assetId: id, status: "DELETED" }
       }
+      // Keep status = 'PURGING' with expired lease so cron and retries both finalize it cleanly.
       await env.DB.prepare(
-        `UPDATE assets SET status = 'PURGE_FAILED', updated_at = ? WHERE id = ? AND status = 'PURGING'`
+        `UPDATE assets
+         SET purge_lease_expires_at = ?, updated_at = ?
+         WHERE id = ? AND claim_token = ? AND status = 'PURGING'`
       )
-        .bind(new Date().toISOString(), id)
+        .bind(deletedAt, deletedAt, id, claimToken)
         .run()
     } catch {
-      // Cron reconciliation will also complete stale PURGING assets.
+      // Cron reconciliation will finalize once lease expires.
     }
     throw new MediaAppError("MEDIA_REQUEST_FAILED", 500)
   }
-
-  return { assetId: id, status: "DELETED" }
 }

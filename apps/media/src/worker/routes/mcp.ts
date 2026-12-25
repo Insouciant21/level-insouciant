@@ -1,7 +1,8 @@
-import { Hono } from "hono"
+import { Hono, type Context } from "hono"
 import type { MediaAssetDto, MediaScope } from "@level-insouciant/media-client"
 
 import {
+  canReadUploadSession,
   createUploadSessionInDb,
   getAssetFromDb,
   isPlainObject,
@@ -23,22 +24,20 @@ import {
   type AssetRow,
   type UploadSessionRow,
 } from "../db"
-import type { Env } from "../env"
+import { getAllowedOrigins, type Env } from "../env"
+import { readBoundedBody } from "../http-utils"
 
 const MAX_MCP_INLINE_BYTES = 512 * 1024
+// Maximum base64 characters for 512 KiB = ceil(524288 / 3) * 4 = 699052
+const MAX_MCP_INLINE_BASE64_CHARS = Math.ceil(MAX_MCP_INLINE_BYTES / 3) * 4
+const MAX_MCP_REQUEST_BYTES = 768 * 1024
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-11-25", "2025-03-26", "2024-11-05"]
-
-type JsonRpcRequest = {
-  jsonrpc?: string
-  id?: string | number | null
-  method?: string
-  params?: Record<string, unknown>
-}
 
 const MCP_TOOLS = [
   {
     name: "list_assets",
-    description: "List uploaded media assets with optional search query and status filter.",
+    description:
+      "List uploaded media assets with optional search query and status filter.",
     inputSchema: {
       type: "object",
       properties: {
@@ -81,7 +80,8 @@ const MCP_TOOLS = [
   },
   {
     name: "get_upload_status",
-    description: "Check the status of an upload session and retrieve the created asset once completed.",
+    description:
+      "Check the status of an upload session and retrieve the created asset once completed.",
     inputSchema: {
       type: "object",
       required: ["uploadId"],
@@ -122,7 +122,8 @@ const MCP_TOOLS = [
   },
   {
     name: "trash_asset",
-    description: "Move an active asset into the trash (reversible, public URL remains accessible).",
+    description:
+      "Move an active asset into the trash (reversible, public URL remains accessible).",
     inputSchema: {
       type: "object",
       required: ["id"],
@@ -150,9 +151,24 @@ function requireToolScope(principal: TokenPrincipal, ...scopes: MediaScope[]) {
   }
 }
 
-function decodeBase64(base64: string): Uint8Array {
+function decodeBoundedBase64(base64: string): Uint8Array {
+  // Reject obviously oversized strings before regex/atob allocation.
+  if (base64.length > MAX_MCP_INLINE_BASE64_CHARS + 128) {
+    throw new MediaAppError("MEDIA_FILE_TOO_LARGE", 400)
+  }
   const cleaned = base64.replace(/^data:[^;]+;base64,/, "").replace(/\s+/g, "")
-  const binary = atob(cleaned)
+  if (cleaned.length > MAX_MCP_INLINE_BASE64_CHARS) {
+    throw new MediaAppError("MEDIA_FILE_TOO_LARGE", 400)
+  }
+  let binary: string
+  try {
+    binary = atob(cleaned)
+  } catch {
+    throw new MediaAppError("INVALID_MEDIA_FILE", 400)
+  }
+  if (binary.length > MAX_MCP_INLINE_BYTES) {
+    throw new MediaAppError("MEDIA_FILE_TOO_LARGE", 400)
+  }
   const out = new Uint8Array(binary.length)
   for (let i = 0; i < binary.length; i += 1) {
     out[i] = binary.charCodeAt(i)
@@ -203,15 +219,25 @@ async function runTool(
     }
 
     case "get_upload_status": {
-      requireToolScope(principal, "uploads:delegate", "assets:read")
+      requireToolScope(
+        principal,
+        "assets:read",
+        "uploads:delegate",
+        "assets:upload"
+      )
       const uploadId =
         typeof args.uploadId === "string" ? args.uploadId.trim() : ""
+      if (!uploadId) throw new MediaAppError("MEDIA_UPLOAD_NOT_FOUND", 404)
+
       const row = await env.DB.prepare(
         `SELECT * FROM upload_sessions WHERE id = ?`
       )
         .bind(uploadId)
         .first<UploadSessionRow>()
       if (!row) throw new MediaAppError("MEDIA_UPLOAD_NOT_FOUND", 404)
+      if (!canReadUploadSession(principal, row)) {
+        throw new MediaAppError("FORBIDDEN", 403)
+      }
 
       let asset: MediaAssetDto | null = null
       if (row.status === "COMPLETED") {
@@ -236,13 +262,7 @@ async function runTool(
         throw new MediaAppError("INVALID_MEDIA_FILE", 400)
       }
 
-      let bytes: Uint8Array
-      try {
-        bytes = decodeBase64(base64)
-      } catch {
-        throw new MediaAppError("INVALID_MEDIA_FILE", 400)
-      }
-
+      const bytes = decodeBoundedBase64(base64)
       const asset = await saveBufferedImageWithSession(env, {
         filename,
         displayName:
@@ -284,161 +304,258 @@ async function runTool(
   }
 }
 
-export function createMcpRoutes() {
-  const router = new Hono<{ Bindings: Env; Variables: AppVariables }>()
-
-  router.post("/mcp", async (c) => {
-    const principal = await authenticateBearerToken(c)
-    if (!principal) {
-      return c.json(
-        {
-          jsonrpc: "2.0",
-          id: null,
-          error: { code: -32001, message: "AUTH_REQUIRED" },
-        },
-        401
-      )
+async function handleMcpPost(
+  c: Context<{ Bindings: Env; Variables: AppVariables }>
+) {
+  // MCP 2025-11-25 Streamable HTTP transport checks:
+  // 1. Validate Origin if present (non-browser clients without Origin are allowed).
+  const origin = c.req.header("Origin")?.trim()
+  if (origin) {
+    const requestOrigin = new URL(c.req.url).origin
+    const allowed = getAllowedOrigins(c.env)
+    if (origin !== requestOrigin && !allowed.has(origin)) {
+      return c.json({ error: "FORBIDDEN" }, 403)
     }
+  }
 
-    let rawReq: unknown
-    try {
-      rawReq = await c.req.json()
-    } catch {
-      return c.json(
-        {
-          jsonrpc: "2.0",
-          id: null,
-          error: { code: -32700, message: "Parse error" },
-        },
-        400
-      )
-    }
+  // 2. Validate MCP-Protocol-Version header if present.
+  const protocolHeader = c.req.header("MCP-Protocol-Version")?.trim()
+  if (protocolHeader && !SUPPORTED_PROTOCOL_VERSIONS.includes(protocolHeader)) {
+    return c.json({ error: "UNSUPPORTED_PROTOCOL_VERSION" }, 400)
+  }
 
-    if (!isPlainObject(rawReq)) {
-      return c.json(
-        {
-          jsonrpc: "2.0",
-          id: null,
-          error: { code: -32600, message: "Invalid Request" },
-        },
-        400
-      )
-    }
+  // 3. Authenticate Bearer token.
+  const principal = await authenticateBearerToken(c)
+  if (!principal) {
+    return c.json(
+      {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32001, message: "AUTH_REQUIRED" },
+      },
+      401
+    )
+  }
 
-    const req = rawReq as JsonRpcRequest
+  // 4. Read bounded request body BEFORE JSON.parse to protect Worker memory.
+  let rawBytes: Uint8Array
+  try {
+    rawBytes = await readBoundedBody(
+      c.req.raw,
+      MAX_MCP_REQUEST_BYTES,
+      "MEDIA_FILE_TOO_LARGE",
+      413
+    )
+  } catch (error) {
+    const status = error instanceof MediaAppError ? error.status : 413
+    return c.json(
+      {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32600, message: "PAYLOAD_TOO_LARGE" },
+      },
+      status
+    )
+  }
 
-    if (req.jsonrpc !== "2.0" || typeof req.method !== "string") {
-      return c.json(
-        {
-          jsonrpc: "2.0",
-          id: req.id ?? null,
-          error: { code: -32600, message: "Invalid Request" },
-        },
-        400
-      )
-    }
+  let rawReq: unknown
+  try {
+    rawReq = JSON.parse(new TextDecoder().decode(rawBytes))
+  } catch {
+    return c.json(
+      {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32700, message: "Parse error" },
+      },
+      400
+    )
+  }
 
-    // Notifications without id return 202 Accepted.
-    if (req.id === undefined) {
-      return c.body(null, 202)
-    }
+  if (!isPlainObject(rawReq)) {
+    return c.json(
+      {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32600, message: "Invalid Request" },
+      },
+      400
+    )
+  }
 
-    const id = req.id
+  if (rawReq.jsonrpc !== "2.0" || typeof rawReq.method !== "string") {
+    return c.json(
+      {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32600, message: "Invalid Request" },
+      },
+      400
+    )
+  }
 
-    if (req.method === "initialize") {
-      const requestedVersion =
-        typeof req.params?.protocolVersion === "string"
-          ? req.params.protocolVersion
-          : SUPPORTED_PROTOCOL_VERSIONS[0]!
-      const negotiated = SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion)
-        ? requestedVersion
+  const hasId = Object.prototype.hasOwnProperty.call(rawReq, "id")
+  if (!hasId) {
+    return c.body(null, 202)
+  }
+
+  // MCP 2025-11-25: Request IDs MUST be a string or an integer (never null/object/float/boolean).
+  const rawId = rawReq.id
+  const validId =
+    typeof rawId === "string" ||
+    (typeof rawId === "number" && Number.isInteger(rawId))
+  if (!validId) {
+    return c.json(
+      {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32600, message: "Invalid Request ID" },
+      },
+      400
+    )
+  }
+
+  const id = rawId as string | number
+  const method = rawReq.method
+
+  if (
+    rawReq.params !== undefined &&
+    !isPlainObject(rawReq.params)
+  ) {
+    return c.json(
+      {
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32602, message: "Invalid params" },
+      },
+      400
+    )
+  }
+  const params = (rawReq.params as Record<string, unknown> | undefined) ?? {}
+
+  if (method === "initialize") {
+    const requestedVersion =
+      typeof params.protocolVersion === "string"
+        ? params.protocolVersion
         : SUPPORTED_PROTOCOL_VERSIONS[0]!
-
-      return c.json({
-        jsonrpc: "2.0",
-        id,
-        result: {
-          protocolVersion: negotiated,
-          capabilities: { tools: {} },
-          serverInfo: {
-            name: "moeblue-media",
-            version: "1.0.0",
-          },
-        },
-      })
-    }
-
-    if (req.method === "ping") {
-      return c.json({ jsonrpc: "2.0", id, result: {} })
-    }
-
-    if (req.method === "tools/list") {
-      return c.json({
-        jsonrpc: "2.0",
-        id,
-        result: { tools: MCP_TOOLS },
-      })
-    }
-
-    if (req.method === "tools/call") {
-      const toolName =
-        typeof req.params?.name === "string" ? req.params.name : ""
-      const toolArgs =
-        typeof req.params?.arguments === "object" &&
-        req.params.arguments !== null
-          ? (req.params.arguments as Record<string, unknown>)
-          : {}
-
-      try {
-        const originUrl = new URL(c.req.url).origin
-        const output = await runTool(
-          c.env,
-          principal,
-          originUrl,
-          toolName,
-          toolArgs
-        )
-        return c.json({
-          jsonrpc: "2.0",
-          id,
-          result: {
-            content: [{ type: "text", text: JSON.stringify(output) }],
-            structuredContent:
-              typeof output === "object" && output !== null ? output : undefined,
-          },
-        })
-      } catch (error) {
-        const code =
-          error instanceof MediaAppError ? error.code : "MEDIA_REQUEST_FAILED"
-        if (code === "UNKNOWN_TOOL") {
-          return c.json({
-            jsonrpc: "2.0",
-            id,
-            error: { code: -32601, message: `Unknown tool: ${toolName}` },
-          })
-        }
-        return c.json({
-          jsonrpc: "2.0",
-          id,
-          result: {
-            isError: true,
-            content: [{ type: "text", text: code }],
-          },
-        })
-      }
-    }
+    const negotiated = SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion)
+      ? requestedVersion
+      : SUPPORTED_PROTOCOL_VERSIONS[0]!
 
     return c.json({
       jsonrpc: "2.0",
       id,
-      error: { code: -32601, message: `Method not found: ${req.method}` },
+      result: {
+        protocolVersion: negotiated,
+        capabilities: { tools: {} },
+        serverInfo: {
+          name: "moeblue-media",
+          version: "1.0.0",
+        },
+      },
     })
-  })
+  }
 
-  router.all("/mcp", (c) => {
-    c.header("Allow", "POST")
-    return c.json({ error: "METHOD_NOT_ALLOWED" }, 405)
+  if (method === "ping") {
+    return c.json({ jsonrpc: "2.0", id, result: {} })
+  }
+
+  if (method === "tools/list") {
+    return c.json({
+      jsonrpc: "2.0",
+      id,
+      result: { tools: MCP_TOOLS },
+    })
+  }
+
+  if (method === "tools/call") {
+    if (typeof params.name !== "string" || !params.name.trim()) {
+      return c.json(
+        {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32602, message: "Invalid tool name" },
+        },
+        400
+      )
+    }
+
+    if (params.arguments !== undefined && !isPlainObject(params.arguments)) {
+      return c.json(
+        {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32602, message: "Invalid tool arguments" },
+        },
+        400
+      )
+    }
+
+    const toolName = params.name.trim()
+    const toolArgs =
+      (params.arguments as Record<string, unknown> | undefined) ?? {}
+
+    try {
+      const originUrl = new URL(c.req.url).origin
+      const output = await runTool(
+        c.env,
+        principal,
+        originUrl,
+        toolName,
+        toolArgs
+      )
+      return c.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [{ type: "text", text: JSON.stringify(output) }],
+          structuredContent:
+            typeof output === "object" && output !== null ? output : undefined,
+        },
+      })
+    } catch (error) {
+      const code =
+        error instanceof MediaAppError ? error.code : "MEDIA_REQUEST_FAILED"
+      if (code === "UNKNOWN_TOOL") {
+        return c.json({
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32601, message: `Unknown tool: ${toolName}` },
+        })
+      }
+      return c.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          isError: true,
+          content: [{ type: "text", text: code }],
+        },
+      })
+    }
+  }
+
+  return c.json({
+    jsonrpc: "2.0",
+    id,
+    error: { code: -32601, message: `Method not found: ${method}` },
   })
+}
+
+function handleMcpMethodNotAllowed(
+  c: Context<{ Bindings: Env; Variables: AppVariables }>
+) {
+  c.header("Allow", "POST")
+  return c.json({ error: "METHOD_NOT_ALLOWED" }, 405)
+}
+
+export function createMcpRoutes() {
+  const router = new Hono<{ Bindings: Env; Variables: AppVariables }>()
+
+  router.post("/mcp", handleMcpPost)
+  router.post("/mcp/", handleMcpPost)
+  router.all("/mcp", handleMcpMethodNotAllowed)
+  router.all("/mcp/", handleMcpMethodNotAllowed)
+  router.all("/mcp/*", (c) => c.json({ error: "NOT_FOUND" }, 404))
 
   return router
 }

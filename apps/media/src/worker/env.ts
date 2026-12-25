@@ -6,6 +6,7 @@ export interface Env {
   ASSETS?: Fetcher
   PUBLIC_BASE_URL: string
   PURGE_POLICY?: string
+  PROTECTED_PURGE_TOKEN_IDS?: string
   ALLOWED_ORIGINS?: string
   CACHE_CONTROL?: string
   MAX_MULTIPART_BYTES?: string
@@ -18,6 +19,17 @@ export function getPurgePolicy(env: Env): PurgePolicy {
   return env.PURGE_POLICY?.trim().toLowerCase() === "standalone"
     ? "standalone"
     : "protected"
+}
+
+export function getProtectedPurgeTokenIds(env: Env): Set<string> {
+  const raw = env.PROTECTED_PURGE_TOKEN_IDS?.trim()
+  if (!raw) return new Set()
+  return new Set(
+    raw
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean)
+  )
 }
 
 export function getCacheControl(env: Env): string {

@@ -1,17 +1,20 @@
-import { useEffect, useState, type FormEvent } from "react"
+import { useEffect, useRef, useState, type FormEvent } from "react"
 import {
   MEDIA_SCOPES,
   MEDIA_TOKEN_PRESETS,
   type MediaScope,
   type MediaTokenDto,
+  type PurgePolicy,
 } from "@level-insouciant/media-client"
 import { Copy, KeyRound, ShieldOff } from "lucide-react"
 
 import { createToken, fetchTokens, revokeToken } from "../api"
 
-export function TokenPanel() {
+export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
   const [tokens, setTokens] = useState<MediaTokenDto[]>([])
   const [loading, setLoading] = useState(true)
+  const [submitting, setSubmitting] = useState(false)
+  const submittingRef = useRef(false)
   const [name, setName] = useState("")
   const [scopes, setScopes] = useState<MediaScope[]>([
     ...MEDIA_TOKEN_PRESETS.picgo,
@@ -20,6 +23,11 @@ export function TokenPanel() {
   const [createdSecret, setCreatedSecret] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
+
+  const allowPurgeScope = purgePolicy === "standalone"
+  const availableScopes = allowPurgeScope
+    ? MEDIA_SCOPES
+    : MEDIA_SCOPES.filter((scope) => scope !== "assets:purge")
 
   async function reload() {
     setLoading(true)
@@ -36,7 +44,15 @@ export function TokenPanel() {
     void reload()
   }, [])
 
+  function applyPreset(preset: "picgo" | "agent" | "blog") {
+    const presetScopes = MEDIA_TOKEN_PRESETS[preset].filter(
+      (scope) => allowPurgeScope || scope !== "assets:purge"
+    )
+    setScopes([...presetScopes])
+  }
+
   function toggleScope(scope: MediaScope) {
+    if (!allowPurgeScope && scope === "assets:purge") return
     setScopes((curr) =>
       curr.includes(scope)
         ? curr.filter((s) => s !== scope)
@@ -46,20 +62,28 @@ export function TokenPanel() {
 
   async function handleCreate(event: FormEvent) {
     event.preventDefault()
+    if (submittingRef.current) return
+
     setError(null)
     setCreatedSecret(null)
 
-    if (!name.trim() || scopes.length === 0) {
+    const filteredScopes = allowPurgeScope
+      ? scopes
+      : scopes.filter((scope) => scope !== "assets:purge")
+
+    if (!name.trim() || filteredScopes.length === 0) {
       setError("请填写名称并至少勾选一个权限")
       return
     }
 
+    submittingRef.current = true
+    setSubmitting(true)
     try {
       const days =
         expiresInDays === "never" ? null : Number.parseInt(expiresInDays, 10)
       const res = await createToken({
         name: name.trim(),
-        scopes,
+        scopes: filteredScopes,
         expiresInDays: days,
       })
       setCreatedSecret(res.secret)
@@ -67,6 +91,9 @@ export function TokenPanel() {
       setTokens((curr) => [res.token, ...curr])
     } catch (err) {
       setError(err instanceof Error ? err.message : "创建失败")
+    } finally {
+      submittingRef.current = false
+      setSubmitting(false)
     }
   }
 
@@ -103,8 +130,9 @@ export function TokenPanel() {
             <input
               value={name}
               onChange={(e) => setName(e.target.value)}
+              disabled={submitting}
               placeholder="例如：picgo-mac / blog-server / claude-mcp"
-              className="rounded border border-white/15 bg-black/30 px-3 py-2 text-sm text-[#edf3e9] outline-none focus:border-emerald-400"
+              className="rounded border border-white/15 bg-black/30 px-3 py-2 text-sm text-[#edf3e9] outline-none focus:border-emerald-400 disabled:opacity-50"
             />
           </label>
           <label className="grid gap-1.5 text-xs text-[#9fb0a1]">
@@ -112,7 +140,8 @@ export function TokenPanel() {
             <select
               value={expiresInDays}
               onChange={(e) => setExpiresInDays(e.target.value)}
-              className="rounded border border-white/15 bg-black/30 px-3 py-2 text-sm text-[#edf3e9] outline-none focus:border-emerald-400"
+              disabled={submitting}
+              className="rounded border border-white/15 bg-black/30 px-3 py-2 text-sm text-[#edf3e9] outline-none focus:border-emerald-400 disabled:opacity-50"
             >
               <option value="30">30 天</option>
               <option value="90">90 天</option>
@@ -129,27 +158,31 @@ export function TokenPanel() {
               <button
                 key={preset}
                 type="button"
-                onClick={() => setScopes([...MEDIA_TOKEN_PRESETS[preset]])}
-                className="rounded border border-white/15 bg-white/5 px-2.5 py-1 text-[#d7e2d5] hover:border-emerald-400/50"
+                disabled={submitting}
+                onClick={() => applyPreset(preset)}
+                className="rounded border border-white/15 bg-white/5 px-2.5 py-1 text-[#d7e2d5] hover:border-emerald-400/50 disabled:opacity-50"
               >
                 {preset === "picgo"
                   ? "PicGo / Typora (仅上传)"
                   : preset === "agent"
                     ? "AI Agent / MCP"
-                    : "Blog 服务端 (全权限)"}
+                    : allowPurgeScope
+                      ? "Blog 服务端 (全权限)"
+                      : "Blog 服务端 (不含永久删除)"}
               </button>
             ))}
           </div>
 
           <div className="mt-3 flex flex-wrap gap-2">
-            {MEDIA_SCOPES.map((scope) => {
+            {availableScopes.map((scope) => {
               const checked = scopes.includes(scope)
               return (
                 <button
                   key={scope}
                   type="button"
+                  disabled={submitting}
                   onClick={() => toggleScope(scope)}
-                  className={`rounded border px-2.5 py-1 font-mono text-xs transition ${
+                  className={`rounded border px-2.5 py-1 font-mono text-xs transition disabled:opacity-50 ${
                     checked
                       ? "border-emerald-400/70 bg-emerald-500/15 text-emerald-200"
                       : "border-white/10 bg-black/20 text-[#8a998b]"
@@ -160,6 +193,12 @@ export function TokenPanel() {
               )
             })}
           </div>
+
+          {!allowPurgeScope ? (
+            <p className="mt-2 text-[11px] text-amber-300/90">
+              当前处于受保护模式（protected）：永久删除权限 `assets:purge` 仅限通过服务端配置授予博客专用 Token，无法从通用控制台签发。
+            </p>
+          ) : null}
         </div>
 
         {error ? <p className="mt-3 text-xs text-rose-400">{error}</p> : null}
@@ -167,9 +206,10 @@ export function TokenPanel() {
         <div className="mt-4">
           <button
             type="submit"
-            className="rounded-md bg-emerald-500 px-4 py-1.5 text-xs font-semibold text-[#0b120d] hover:bg-emerald-400"
+            disabled={submitting}
+            className="rounded-md bg-emerald-500 px-4 py-1.5 text-xs font-semibold text-[#0b120d] hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            生成 Token
+            {submitting ? "生成中..." : "生成 Token"}
           </button>
         </div>
 

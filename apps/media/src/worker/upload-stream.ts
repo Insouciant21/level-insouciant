@@ -21,16 +21,18 @@ export class UploadStreamError extends Error {
   }
 }
 
+function isLengthMismatchError(reason: unknown): boolean {
+  const msg = reason instanceof Error ? reason.message : String(reason ?? "")
+  return /length|expected|short|fixedlengthstream|more bytes|fewer bytes|truncated|did not receive/i.test(
+    msg
+  )
+}
+
 function classifyStreamForwardError(reason: unknown): {
   code: string
   status: 400 | 500
 } {
-  const msg = reason instanceof Error ? reason.message : String(reason ?? "")
-  if (
-    /length|expected|short|fixedlengthstream|more bytes|fewer bytes|truncated/i.test(
-      msg
-    )
-  ) {
+  if (isLengthMismatchError(reason)) {
     return { code: "MEDIA_UPLOAD_SIZE_MISMATCH", status: 400 }
   }
   return { code: "INVALID_MEDIA_FILE", status: 400 }
@@ -100,7 +102,6 @@ export async function streamValidatedImageToR2(input: {
     },
   }
 
-  // Tiny images (<= 64 bytes) do not need FixedLengthStream piping.
   if (expectedSize === header.byteLength) {
     const trailing = await reader.read(new Uint8Array(1))
     if (!trailing.done && trailing.value && trailing.value.byteLength > 0) {
@@ -176,6 +177,26 @@ export async function streamValidatedImageToR2(input: {
     putPromise,
     forward(),
   ])
+
+  // Check FixedLengthStream length mismatch BEFORE generic storage 500:
+  // a short/long body causes FixedLengthStream to error both readable (put) and writable (forward).
+  if (
+    (forwardResult.status === "rejected" &&
+      isLengthMismatchError(forwardResult.reason)) ||
+    (putResult.status === "rejected" && isLengthMismatchError(putResult.reason))
+  ) {
+    let cleanupFailed = false
+    if (putResult.status === "fulfilled" && putResult.value) {
+      try {
+        await bucket.delete(objectKey)
+      } catch {
+        cleanupFailed = true
+      }
+    }
+    throw new UploadStreamError("MEDIA_UPLOAD_SIZE_MISMATCH", 400, {
+      ambiguousR2State: cleanupFailed,
+    })
+  }
 
   if (putResult.status === "rejected" && putRejected) {
     throw new UploadStreamError("MEDIA_REQUEST_FAILED", 500, {

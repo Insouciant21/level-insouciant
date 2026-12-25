@@ -15,7 +15,8 @@
       "/api/*",
       "/admin-api/*",
       "/mcp",
-      "/mcp/*"
+      "/mcp/*",
+      "/local-r2/*"
     ]
   },
   "vars": {

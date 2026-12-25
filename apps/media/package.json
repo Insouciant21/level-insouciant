@@ -4,7 +4,7 @@
   "type": "module",
   "private": true,
   "scripts": {
-    "predev": "pnpm --filter @level-insouciant/media-client build",
+    "predev": "pnpm --filter @level-insouciant/media-client build && pnpm build:web",
     "dev": "wrangler dev --config wrangler.dev.jsonc",
     "dev:web": "vite",
     "prebuild:web": "pnpm --filter @level-insouciant/media-client build",
@@ -14,7 +14,7 @@
     "lint": "eslint src tests",
     "pretest": "pnpm --filter @level-insouciant/media-client build && pnpm build:web",
     "test": "vitest run",
-    "d1:migrate:local": "wrangler d1 migrations apply DB --local",
+    "d1:migrate:local": "wrangler d1 migrations apply DB --config wrangler.dev.jsonc --local",
     "d1:migrate:staging": "wrangler d1 migrations apply DB --env staging --remote",
     "d1:migrate:prod": "wrangler d1 migrations apply DB --remote",
     "predeploy:staging": "pnpm --filter @level-insouciant/media-client build && pnpm build:web",

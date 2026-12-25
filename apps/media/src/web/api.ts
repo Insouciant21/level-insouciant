@@ -39,12 +39,15 @@ export function fetchMe(): Promise<AdminMeResponse> {
   return apiJson<AdminMeResponse>("/admin-api/me")
 }
 
-export function fetchAdminAssets(params: {
-  query?: string
-  status?: "active" | "trashed"
-  page?: number
-  pageSize?: number
-}): Promise<MediaAssetListResponse> {
+export function fetchAdminAssets(
+  params: {
+    query?: string
+    status?: "active" | "trashed"
+    page?: number
+    pageSize?: number
+  },
+  options?: { signal?: AbortSignal }
+): Promise<MediaAssetListResponse> {
   const qs = new URLSearchParams()
   if (params.query?.trim()) qs.set("query", params.query.trim())
   if (params.status) qs.set("status", params.status)
@@ -52,7 +55,8 @@ export function fetchAdminAssets(params: {
   if (params.pageSize) qs.set("pageSize", String(params.pageSize))
   const suffix = qs.toString()
   return apiJson<MediaAssetListResponse>(
-    `/admin-api/assets${suffix ? `?${suffix}` : ""}`
+    `/admin-api/assets${suffix ? `?${suffix}` : ""}`,
+    { signal: options?.signal }
   )
 }
 

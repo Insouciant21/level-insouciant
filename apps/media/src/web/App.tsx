@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import type { MediaAssetDto } from "@level-insouciant/media-client"
 import {
   BookOpen,
@@ -45,6 +45,10 @@ export function App() {
   const [totalPages, setTotalPages] = useState(1)
   const [loading, setLoading] = useState(false)
   const [toast, setToast] = useState<string | null>(null)
+  const requestIdRef = useRef(0)
+  const abortControllerRef = useRef<AbortController | null>(null)
+  const activeTabRef = useRef<TabKey>(tab)
+  activeTabRef.current = tab
 
   const notify = useCallback((message: string) => {
     setToast(message)
@@ -62,28 +66,58 @@ export function App() {
   }, [])
 
   const loadAssets = useCallback(async () => {
-    if (tab !== "library" && tab !== "trash") return
+    if (tab !== "library" && tab !== "trash") {
+      abortControllerRef.current?.abort()
+      requestIdRef.current += 1
+      setLoading(false)
+      return
+    }
+    abortControllerRef.current?.abort()
+    const controller = new AbortController()
+    abortControllerRef.current = controller
+    const reqId = ++requestIdRef.current
+
     setLoading(true)
     try {
-      const res = await fetchAdminAssets({
-        query,
-        status: tab === "trash" ? "trashed" : "active",
-        page,
-        pageSize: 24,
-      })
+      const res = await fetchAdminAssets(
+        {
+          query,
+          status: tab === "trash" ? "trashed" : "active",
+          page,
+          pageSize: 24,
+        },
+        { signal: controller.signal }
+      )
+      if (reqId !== requestIdRef.current) return
       setItems(res.items)
       setTotal(res.total)
       setTotalPages(res.totalPages)
     } catch (err) {
+      if (controller.signal.aborted || reqId !== requestIdRef.current) return
       notify(err instanceof Error ? err.message : "加载图片失败")
     } finally {
-      setLoading(false)
+      if (reqId === requestIdRef.current) {
+        setLoading(false)
+      }
     }
   }, [notify, page, query, tab])
+
+  const loadAssetsRef = useRef(loadAssets)
+  loadAssetsRef.current = loadAssets
+
+  const handleUploaded = useCallback(() => {
+    notify("上传完成")
+    if (activeTabRef.current === "library") {
+      void loadAssetsRef.current()
+    }
+  }, [notify])
 
   useEffect(() => {
     if (me) {
       void loadAssets()
+    }
+    return () => {
+      abortControllerRef.current?.abort()
     }
   }, [loadAssets, me])
 
@@ -220,12 +254,7 @@ export function App() {
 
         {tab === "library" ? (
           <div className="grid gap-5">
-            <UploadZone
-              onUploaded={() => {
-                notify("上传完成")
-                void loadAssets()
-              }}
-            />
+            <UploadZone onUploaded={handleUploaded} />
 
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="relative flex-1 sm:max-w-sm">
@@ -385,7 +414,7 @@ export function App() {
           </section>
         ) : null}
 
-        {tab === "tokens" ? <TokenPanel /> : null}
+        {tab === "tokens" ? <TokenPanel purgePolicy={me.purgePolicy} /> : null}
         {tab === "guides" ? <GuidesPanel /> : null}
       </main>
     </div>

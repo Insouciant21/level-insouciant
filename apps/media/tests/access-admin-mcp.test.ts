@@ -14,6 +14,7 @@ import {
   type AccessJwk,
 } from "../src/worker/access"
 import { createMediaApp } from "../src/worker/app"
+import devWorker from "../src/worker/dev-index"
 import { generateToken, sha256Hex } from "../src/worker/crypto"
 
 const VALID_PNG_BYTES = new Uint8Array([
@@ -220,11 +221,106 @@ describe("Admin API & Token Lifecycle", () => {
       purgePolicy: "protected",
     })
 
-    // Create API token via admin API
+    // Cross-origin or missing-Origin mutating requests are rejected (CSRF protection)
+    const crossOriginCreate = await adminApp.fetch(
+      new Request("https://media.test/admin-api/tokens", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://blog.moeblue.top",
+        },
+        body: JSON.stringify({
+          name: "evil",
+          scopes: MEDIA_TOKEN_PRESETS.picgo,
+        }),
+      }),
+      env
+    )
+    expect(crossOriginCreate.status).toBe(403)
+
+    const missingOriginRevoke = await adminApp.fetch(
+      new Request("https://media.test/admin-api/tokens/t1/revoke", {
+        method: "POST",
+      }),
+      env
+    )
+    expect(missingOriginRevoke.status).toBe(403)
+
+    // Protected mode blocks minting assets:purge via Admin UI
+    const protectedMintPurge = await adminApp.fetch(
+      new Request("https://media.test/admin-api/tokens", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://media.test",
+        },
+        body: JSON.stringify({
+          name: "try-purge",
+          scopes: ["assets:purge"],
+        }),
+      }),
+      { ...env, PURGE_POLICY: "protected" }
+    )
+    expect(protectedMintPurge.status).toBe(403)
+    expect(await protectedMintPurge.json()).toEqual({
+      error: "MEDIA_PURGE_FORBIDDEN",
+    })
+
+    // Protected mode blocks non-whitelisted token from calling REST purge, allows configured blog token
+    const untrustedPurger = await seedToken("untrusted", ["assets:purge"])
+    const trustedBlog = await seedToken("trusted-blog", MEDIA_TOKEN_PRESETS.blog)
+    const nowIso = new Date().toISOString()
+    await env.DB.prepare(
+      `INSERT INTO assets (
+        id, display_name, object_key, public_url, original_filename,
+        mime_type, size_bytes, status, version, search_text, created_at, updated_at, trashed_at
+      ) VALUES ('asset-prot', 'p.png', 'images/2026/12/p.png', 'https://pic-staging.moeblue.top/images/2026/12/p.png', 'p.png', 'image/png', 33, 'TRASHED', 2, 'p.png', ?, ?, ?)`
+    )
+      .bind(nowIso, nowIso, nowIso)
+      .run()
+
+    const blockedPurge = await adminApp.fetch(
+      new Request("https://media.test/api/v1/assets/asset-prot/purge", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${untrustedPurger.secret}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ expectedVersion: 2 }),
+      }),
+      {
+        ...env,
+        PURGE_POLICY: "protected",
+        PROTECTED_PURGE_TOKEN_IDS: trustedBlog.id,
+      }
+    )
+    expect(blockedPurge.status).toBe(403)
+
+    const allowedPurge = await adminApp.fetch(
+      new Request("https://media.test/api/v1/assets/asset-prot/purge", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${trustedBlog.secret}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ expectedVersion: 2 }),
+      }),
+      {
+        ...env,
+        PURGE_POLICY: "protected",
+        PROTECTED_PURGE_TOKEN_IDS: trustedBlog.id,
+      }
+    )
+    expect(allowedPurge.status).toBe(200)
+
+    // Create API token via admin API with matching same-origin header
     const createTokRes = await adminApp.fetch(
       new Request("https://media.test/admin-api/tokens", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://media.test",
+        },
         body: JSON.stringify({
           name: "picgo-test",
           scopes: MEDIA_TOKEN_PRESETS.picgo,
@@ -244,13 +340,14 @@ describe("Admin API & Token Lifecycle", () => {
       env
     )
     const listed = (await listTokRes.json()) as { items: MediaTokenDto[] }
-    expect(listed.items).toHaveLength(1)
+    expect(listed.items.some((t) => t.id === token.id)).toBe(true)
     expect("digest" in (listed.items[0] as Record<string, unknown>)).toBe(false)
 
     // Revoke token immediately invalidates it on API
     const revokeRes = await adminApp.fetch(
       new Request(`https://media.test/admin-api/tokens/${token.id}/revoke`, {
         method: "POST",
+        headers: { Origin: "https://media.test" },
       }),
       env
     )
@@ -269,7 +366,10 @@ describe("Admin API & Token Lifecycle", () => {
     const protectedPurge = await adminApp.fetch(
       new Request("https://media.test/admin-api/assets/any/purge", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://media.test",
+        },
         body: JSON.stringify({ expectedVersion: 1 }),
       }),
       { ...env, PURGE_POLICY: "protected" }
@@ -278,6 +378,24 @@ describe("Admin API & Token Lifecycle", () => {
     expect(await protectedPurge.json()).toEqual({
       error: "MEDIA_PURGE_FORBIDDEN",
     })
+
+    // Dev entry /local-r2/* serves uploaded object bytes & blocks traversal
+    await env.BUCKET.put("images/2026/12/dev.png", VALID_PNG_BYTES, {
+      httpMetadata: { contentType: "image/png" },
+    })
+    const localObj = await devWorker.fetch(
+      new Request("http://127.0.0.1:8787/local-r2/images/2026/12/dev.png"),
+      env
+    )
+    expect(localObj.status).toBe(200)
+    expect(localObj.headers.get("Content-Type")).toBe("image/png")
+    expect(new Uint8Array(await localObj.arrayBuffer())).toEqual(VALID_PNG_BYTES)
+
+    const traversal = await devWorker.fetch(
+      new Request("http://127.0.0.1:8787/local-r2/images/../secret.txt"),
+      env
+    )
+    expect(traversal.status).toBe(404)
   })
 })
 
@@ -286,6 +404,13 @@ describe("MCP Streamable HTTP endpoint", () => {
     const getRes = await SELF.fetch("https://media.test/mcp")
     expect(getRes.status).toBe(405)
     expect(getRes.headers.get("Allow")).toBe("POST")
+
+    const slashRes = await SELF.fetch("https://media.test/mcp/")
+    expect(slashRes.status).toBe(405)
+
+    const unknownMcpSub = await SELF.fetch("https://media.test/mcp/unknown")
+    expect(unknownMcpSub.status).toBe(404)
+    expect(unknownMcpSub.headers.get("Content-Type")).toContain("application/json")
 
     const unauth = await SELF.fetch("https://media.test/mcp", {
       method: "POST",
@@ -296,6 +421,112 @@ describe("MCP Streamable HTTP endpoint", () => {
 
     const agent = await seedToken("agent", MEDIA_TOKEN_PRESETS.agent)
     const picgo = await seedToken("picgo", MEDIA_TOKEN_PRESETS.picgo)
+    const delegateOnly = await seedToken("delegate-only", ["uploads:delegate"])
+
+    // Disallowed Origin -> 403, unsupported MCP-Protocol-Version -> 400
+    const badOrigin = await SELF.fetch("https://media.test/mcp", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${agent.secret}`,
+        "Content-Type": "application/json",
+        Origin: "https://evil.example",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+    })
+    expect(badOrigin.status).toBe(403)
+
+    const badProtocol = await SELF.fetch("https://media.test/mcp", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${agent.secret}`,
+        "Content-Type": "application/json",
+        "MCP-Protocol-Version": "1999-01-01",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+    })
+    expect(badProtocol.status).toBe(400)
+
+    // Invalid JSON-RPC IDs (null, float, object) rejected before executing tools
+    for (const badId of [null, 1.5, { a: 1 }]) {
+      const badIdRes = await SELF.fetch("https://media.test/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${agent.secret}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: badId,
+          method: "tools/call",
+          params: {
+            name: "create_upload",
+            arguments: {
+              filename: "bad.png",
+              mimeType: "image/png",
+              sizeBytes: 100,
+            },
+          },
+        }),
+      })
+      expect(badIdRes.status).toBe(400)
+    }
+    const createdSessions = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM upload_sessions`
+    ).first<{ n: number }>()
+    expect(createdSessions?.n).toBe(0)
+
+    // Upload session read isolation: creator with assets:upload CAN read own session,
+    // while another uploads:delegate-only token gets 403 FORBIDDEN!
+    const picgoCreate = await SELF.fetch("https://media.test/api/v1/uploads", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${picgo.secret}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        filename: "mine.png",
+        mimeType: "image/png",
+        sizeBytes: 128,
+      }),
+    })
+    const { data: picgoSess } = (await picgoCreate.json()) as {
+      data: { uploadId: string; uploadUrl: string }
+    }
+    expect(
+      (
+        await SELF.fetch(picgoSess.uploadUrl, {
+          headers: { Authorization: `Bearer ${picgo.secret}` },
+        })
+      ).status
+    ).toBe(200)
+    expect(
+      (
+        await SELF.fetch(picgoSess.uploadUrl, {
+          headers: { Authorization: `Bearer ${delegateOnly.secret}` },
+        })
+      ).status
+    ).toBe(403)
+    const mcpCrossRead = await SELF.fetch("https://media.test/mcp", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${delegateOnly.secret}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 99,
+        method: "tools/call",
+        params: {
+          name: "get_upload_status",
+          arguments: { uploadId: picgoSess.uploadId },
+        },
+      }),
+    })
+    const mcpCrossJson = (await mcpCrossRead.json()) as {
+      result: { isError: boolean; content: Array<{ text: string }> }
+    }
+    expect(mcpCrossJson.result.isError).toBe(true)
+    expect(mcpCrossJson.result.content[0]?.text).toBe("FORBIDDEN")
 
     const mcpCall = async (token: string, body: Record<string, unknown>) =>
       SELF.fetch("https://media.test/mcp", {

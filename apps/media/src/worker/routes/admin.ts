@@ -26,7 +26,12 @@ type AdminVariables = AppVariables & {
   adminIdentity: AdminIdentity | null
 }
 
-function handleError(c: Context<{ Bindings: Env; Variables: AdminVariables }>, error: unknown) {
+const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"])
+
+function handleError(
+  c: Context<{ Bindings: Env; Variables: AdminVariables }>,
+  error: unknown
+) {
   if (error instanceof MediaAppError) {
     return c.json({ error: error.code }, error.status)
   }
@@ -41,6 +46,26 @@ export function createAdminRoutes(identityProvider: AdminIdentityProvider) {
     if (!identity) {
       return c.json({ error: "AUTH_REQUIRED" }, 401)
     }
+
+    // Strict same-origin CSRF protection for all mutating admin requests
+    // (covers Access cookie auth and Access-injected assertion headers on bodyless POSTs).
+    if (!SAFE_METHODS.has(c.req.method.toUpperCase())) {
+      const requestOrigin = new URL(c.req.url).origin
+      const origin = c.req.header("Origin")?.trim()
+      const secFetchSite = c.req.header("Sec-Fetch-Site")?.trim().toLowerCase()
+
+      if (!origin || origin !== requestOrigin) {
+        return c.json({ error: "FORBIDDEN" }, 403)
+      }
+      if (
+        secFetchSite &&
+        secFetchSite !== "same-origin" &&
+        secFetchSite !== "none"
+      ) {
+        return c.json({ error: "FORBIDDEN" }, 403)
+      }
+    }
+
     c.set("adminIdentity", identity)
     await next()
   })
@@ -81,6 +106,7 @@ export function createAdminRoutes(identityProvider: AdminIdentityProvider) {
     }
 
     try {
+      const rotateToken = c.req.header("X-Rotate-Upload-Token") === "1"
       const { session, created } = await createUploadSessionInDb(c.env, {
         filename: typeof rawBody.filename === "string" ? rawBody.filename : "",
         displayName:
@@ -95,6 +121,7 @@ export function createAdminRoutes(identityProvider: AdminIdentityProvider) {
         createdBy: `admin:${identity.email}`,
         originUrl: new URL(c.req.url).origin,
         idempotencyKey: c.req.header("Idempotency-Key"),
+        rotateToken,
       })
       return c.json({ data: session }, created ? 201 : 200)
     } catch (error) {
@@ -205,6 +232,11 @@ export function createAdminRoutes(identityProvider: AdminIdentityProvider) {
       return c.json({ error: "MEDIA_REQUEST_FAILED" }, 400)
     }
 
+    // In protected mode, never allow general admin UI token issuance to mint assets:purge.
+    if (getPurgePolicy(c.env) === "protected" && scopes.includes("assets:purge")) {
+      return c.json({ error: "MEDIA_PURGE_FORBIDDEN" }, 403)
+    }
+
     let expiresAt: string | null = null
     if (body.expiresInDays !== null && body.expiresInDays !== undefined) {
       const days = Number(body.expiresInDays)
@@ -223,7 +255,15 @@ export function createAdminRoutes(identityProvider: AdminIdentityProvider) {
       `INSERT INTO api_tokens (id, name, prefix, digest, scopes, expires_at, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`
     )
-      .bind(id, name, displayPrefix, digest, scopes.join(","), expiresAt, createdAt)
+      .bind(
+        id,
+        name,
+        displayPrefix,
+        digest,
+        scopes.join(","),
+        expiresAt,
+        createdAt
+      )
       .run()
 
     const row: TokenRow = {

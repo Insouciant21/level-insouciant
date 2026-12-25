@@ -6,6 +6,7 @@ import {
   type MediaAssetDto,
 } from "@level-insouciant/media-client"
 
+import { createId } from "./crypto"
 import {
   buildInsertEventStmt,
   toAssetDto,
@@ -55,11 +56,15 @@ export async function reconcileStaleUploadSessions(
   const { results } = await env.DB.prepare(
     `SELECT * FROM upload_sessions
      WHERE (status = 'PENDING' AND expires_at < ?)
-        OR (status = 'UPLOADING' AND expires_at < ?)
+        OR (status = 'UPLOADING' AND (
+              (lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
+              OR (lease_expires_at IS NULL AND expires_at < ?)
+            ))
+        OR status = 'CLEANUP_PENDING'
      ORDER BY expires_at ASC
      LIMIT 50`
   )
-    .bind(nowIso, graceCutoffIso)
+    .bind(nowIso, nowIso, graceCutoffIso)
     .all<UploadSessionRow>()
 
   let recovered = 0
@@ -77,6 +82,29 @@ export async function reconcileStaleUploadSessions(
         .run()
       if ((res.meta?.changes ?? 0) > 0) {
         expired += 1
+      }
+      continue
+    }
+
+    if (session.status === "CLEANUP_PENDING") {
+      const head = await env.BUCKET.head(session.object_key)
+      if (head && head.customMetadata?.sessionId === session.id) {
+        try {
+          await env.BUCKET.delete(session.object_key)
+        } catch {
+          // Keep status = 'CLEANUP_PENDING' so next scheduled run retries cleanup.
+          continue
+        }
+      }
+      const res = await env.DB.prepare(
+        `UPDATE upload_sessions
+         SET status = 'FAILED', error_code = COALESCE(error_code, 'MEDIA_UPLOAD_EXPIRED'), updated_at = ?
+         WHERE id = ? AND status = 'CLEANUP_PENDING'`
+      )
+        .bind(nowIso, session.id)
+        .run()
+      if ((res.meta?.changes ?? 0) > 0) {
+        failed += 1
       }
       continue
     }
@@ -110,13 +138,19 @@ export async function reconcileStaleUploadSessions(
         deletedAt: null,
       }
 
-      const [insertRes] = await env.DB.batch([
+      const [sessionClaimRes] = await env.DB.batch([
+        env.DB.prepare(
+          `UPDATE upload_sessions
+           SET status = 'COMPLETED', error_code = NULL, updated_at = ?
+           WHERE id = ? AND status = 'UPLOADING'`
+        ).bind(nowIso, session.id),
         env.DB.prepare(
           `INSERT OR IGNORE INTO assets (
             id, display_name, object_key, public_url, original_filename,
             mime_type, size_bytes, etag, status, version, search_text,
             created_by, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1, ?, ?, ?, ?)`
+          ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1, ?, ?, ?, ?
+          WHERE changes() = 1`
         ).bind(
           assetDto.id,
           assetDto.displayName,
@@ -142,20 +176,32 @@ export async function reconcileStaleUploadSessions(
           },
           { onlyIfUpdated: true }
         ),
-        env.DB.prepare(
-          `UPDATE upload_sessions
-           SET status = 'COMPLETED', error_code = NULL, updated_at = ?
-           WHERE id = ? AND status = 'UPLOADING'`
-        ).bind(nowIso, session.id),
       ])
 
-      if ((insertRes?.meta?.changes ?? 0) > 0) {
+      if ((sessionClaimRes?.meta?.changes ?? 0) > 0) {
         recovered += 1
       }
     } else {
+      let deleteFailed = false
       if (head && head.customMetadata?.sessionId === session.id) {
-        await env.BUCKET.delete(session.object_key).catch(() => undefined)
+        try {
+          await env.BUCKET.delete(session.object_key)
+        } catch {
+          deleteFailed = true
+        }
       }
+
+      if (deleteFailed) {
+        await env.DB.prepare(
+          `UPDATE upload_sessions
+           SET status = 'CLEANUP_PENDING', error_code = COALESCE(error_code, 'MEDIA_REQUEST_FAILED'), updated_at = ?
+           WHERE id = ? AND status = 'UPLOADING'`
+        )
+          .bind(nowIso, session.id)
+          .run()
+        continue
+      }
+
       const res = await env.DB.prepare(
         `UPDATE upload_sessions
          SET status = 'FAILED', error_code = COALESCE(error_code, 'MEDIA_UPLOAD_EXPIRED'), updated_at = ?
@@ -169,25 +215,50 @@ export async function reconcileStaleUploadSessions(
     }
   }
 
-  // Reconcile stale PURGING assets whose R2 delete succeeded but D1 commit was lost.
+  // Reconcile both expired PURGING leases and retryable PURGE_FAILED assets.
   const { results: stalePurges } = await env.DB.prepare(
     `SELECT * FROM assets
-     WHERE status = 'PURGING' AND updated_at < ?
+     WHERE (status = 'PURGING' AND (
+             (purge_lease_expires_at IS NOT NULL AND purge_lease_expires_at <= ?)
+             OR (purge_lease_expires_at IS NULL AND updated_at < ?)
+           ))
+        OR (status = 'PURGE_FAILED' AND updated_at < ?)
      ORDER BY updated_at ASC
      LIMIT 25`
   )
-    .bind(graceCutoffIso)
+    .bind(nowIso, graceCutoffIso, graceCutoffIso)
     .all<AssetRow>()
 
   let purged = 0
   for (const row of stalePurges) {
+    const claimToken = createId()
+    const leaseExpiresAt = new Date(now.getTime() + 2 * 60 * 1000).toISOString()
+
+    const claim = await env.DB.prepare(
+      `UPDATE assets
+       SET status = 'PURGING', claim_token = ?, purge_lease_expires_at = ?, updated_at = ?
+       WHERE id = ? AND version = ?
+         AND (
+           status = 'PURGE_FAILED'
+           OR (status = 'PURGING' AND (purge_lease_expires_at IS NULL OR purge_lease_expires_at <= ?))
+         )`
+    )
+      .bind(claimToken, leaseExpiresAt, nowIso, row.id, row.version, nowIso)
+      .run()
+
+    if ((claim.meta?.changes ?? 0) === 0) {
+      continue
+    }
+
     try {
       await env.BUCKET.delete(row.object_key)
     } catch {
       await env.DB.prepare(
-        `UPDATE assets SET status = 'PURGE_FAILED', updated_at = ? WHERE id = ? AND status = 'PURGING'`
+        `UPDATE assets
+         SET status = 'PURGE_FAILED', purge_lease_expires_at = NULL, updated_at = ?
+         WHERE id = ? AND claim_token = ? AND status = 'PURGING'`
       )
-        .bind(nowIso, row.id)
+        .bind(nowIso, row.id, claimToken)
         .run()
         .catch(() => undefined)
       continue
@@ -205,9 +276,9 @@ export async function reconcileStaleUploadSessions(
     const [finalizeRes] = await env.DB.batch([
       env.DB.prepare(
         `UPDATE assets
-         SET status = 'DELETED', deleted_at = ?, version = ?, updated_at = ?
-         WHERE id = ? AND version = ? AND status = 'PURGING'`
-      ).bind(nowIso, nextVersion, nowIso, row.id, row.version),
+         SET status = 'DELETED', deleted_at = ?, claim_token = NULL, purge_lease_expires_at = NULL, version = ?, updated_at = ?
+         WHERE id = ? AND version = ? AND claim_token = ? AND status = 'PURGING'`
+      ).bind(nowIso, nextVersion, nowIso, row.id, row.version, claimToken),
       buildInsertEventStmt(
         env.DB,
         {
