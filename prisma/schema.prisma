@@ -24,8 +24,10 @@ enum MediaProvider {
 
 enum MediaAssetStatus {
   ACTIVE
+  TRASHED
   DELETING
   DELETE_FAILED
+  DELETED
 }
 
 model User {
@@ -83,8 +85,10 @@ model Article {
   createdAt          DateTime          @default(now())
   updatedAt          DateTime          @updatedAt
   lastEditedBy       User?                   @relation("ArticleLastEditedBy", fields: [lastEditedByUserId], references: [id], onDelete: SetNull)
+  mediaReferencesIncomplete Boolean          @default(false)
   revisions          ArticleRevision[]
   mediaReferences    ArticleMediaReference[]
+  unresolvedMediaReferences UnresolvedMediaReference[]
 
   @@index([draft, publishedAt])
   @@index([category, publishedAt])
@@ -169,6 +173,10 @@ model MediaAsset {
   mimeType         String
   sizeBytes        Int
   status           MediaAssetStatus @default(ACTIVE)
+  remoteVersion    Int              @default(1)
+  syncedAt         DateTime?
+  trashedAt        DateTime?
+  deletedAt        DateTime?
   uploadedByUserId String?
   createdAt        DateTime         @default(now())
   updatedAt        DateTime         @updatedAt
@@ -193,4 +201,26 @@ model ArticleMediaReference {
   @@unique([articleId, mediaAssetId])
   @@index([mediaAssetId])
   @@index([articleId])
+}
+
+model UnresolvedMediaReference {
+  id                    String   @id @default(cuid())
+  articleId             String
+  publicUrl             String
+  contentReferenceCount Int      @default(0)
+  coverReference        Boolean  @default(false)
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+  article               Article  @relation(fields: [articleId], references: [id], onDelete: Cascade)
+
+  @@unique([articleId, publicUrl])
+  @@index([publicUrl])
+  @@index([articleId])
+}
+
+model MediaSyncState {
+  id           String    @id @default("default")
+  lastSeq      Int       @default(0)
+  lastSyncedAt DateTime?
+  updatedAt    DateTime  @updatedAt
 }
