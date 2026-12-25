@@ -396,6 +396,42 @@ describe("Admin API & Token Lifecycle", () => {
       env
     )
     expect(traversal.status).toBe(404)
+
+    // Vite dev proxy origin (5173) allowed ONLY on devWorker, rejected on prod adminApp
+    const devProxyPost = await devWorker.fetch(
+      new Request("http://127.0.0.1:8787/admin-api/uploads", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "http://127.0.0.1:5173",
+          "Sec-Fetch-Site": "same-origin",
+        },
+        body: JSON.stringify({
+          filename: "dev.png",
+          mimeType: "image/png",
+          sizeBytes: 33,
+        }),
+      }),
+      env
+    )
+    expect(devProxyPost.status).toBe(201)
+
+    const prodRejectsDevOrigin = await adminApp.fetch(
+      new Request("https://media.test/admin-api/uploads", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "http://127.0.0.1:5173",
+        },
+        body: JSON.stringify({
+          filename: "dev.png",
+          mimeType: "image/png",
+          sizeBytes: 33,
+        }),
+      }),
+      env
+    )
+    expect(prodRejectsDevOrigin.status).toBe(403)
   })
 })
 
@@ -474,6 +510,38 @@ describe("MCP Streamable HTTP endpoint", () => {
       `SELECT COUNT(*) AS n FROM upload_sessions`
     ).first<{ n: number }>()
     expect(createdSessions?.n).toBe(0)
+
+    // Invalid tool argument field types rejected with -32602 BEFORE writing to D1
+    const badArgType = await SELF.fetch("https://media.test/mcp", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${agent.secret}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 77,
+        method: "tools/call",
+        params: {
+          name: "create_upload",
+          arguments: {
+            filename: "ok.png",
+            mimeType: "image/png",
+            sizeBytes: 100,
+            idempotencyKey: { bad: true },
+          },
+        },
+      }),
+    })
+    expect(badArgType.status).toBe(400)
+    const badArgJson = (await badArgType.json()) as {
+      error: { code: number }
+    }
+    expect(badArgJson.error.code).toBe(-32602)
+    const afterBadArgs = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM upload_sessions`
+    ).first<{ n: number }>()
+    expect(afterBadArgs?.n).toBe(0)
 
     // Upload session read isolation: creator with assets:upload CAN read own session,
     // while another uploads:delegate-only token gets 403 FORBIDDEN!

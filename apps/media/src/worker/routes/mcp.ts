@@ -145,6 +145,129 @@ const MCP_TOOLS = [
   },
 ] as const
 
+class McpInvalidParamsError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = "McpInvalidParamsError"
+  }
+}
+
+const ACCEPTED_MIMES_SET = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+])
+const ASSET_STATUS_FILTER_SET = new Set(["active", "trashed", "all"])
+
+function assertOptionalString(
+  args: Record<string, unknown>,
+  key: string
+): void {
+  const val = args[key]
+  if (val !== undefined && typeof val !== "string") {
+    throw new McpInvalidParamsError(`Field "${key}" must be a string`)
+  }
+}
+
+function assertRequiredString(
+  args: Record<string, unknown>,
+  key: string
+): void {
+  const val = args[key]
+  if (typeof val !== "string") {
+    throw new McpInvalidParamsError(`Field "${key}" must be a string`)
+  }
+}
+
+function assertOptionalInt(
+  args: Record<string, unknown>,
+  key: string,
+  min: number,
+  max?: number
+): void {
+  const val = args[key]
+  if (val === undefined) return
+  if (
+    typeof val !== "number" ||
+    !Number.isInteger(val) ||
+    val < min ||
+    (max !== undefined && val > max)
+  ) {
+    throw new McpInvalidParamsError(`Field "${key}" must be a valid integer`)
+  }
+}
+
+function assertRequiredInt(
+  args: Record<string, unknown>,
+  key: string,
+  min: number
+): void {
+  const val = args[key]
+  if (typeof val !== "number" || !Number.isInteger(val) || val < min) {
+    throw new McpInvalidParamsError(`Field "${key}" must be a valid integer`)
+  }
+}
+
+function validateMcpToolArgs(
+  toolName: string,
+  args: Record<string, unknown>
+): void {
+  switch (toolName) {
+    case "list_assets":
+      assertOptionalString(args, "query")
+      assertOptionalString(args, "status")
+      if (
+        typeof args.status === "string" &&
+        !ASSET_STATUS_FILTER_SET.has(args.status)
+      ) {
+        throw new McpInvalidParamsError('Field "status" has invalid enum value')
+      }
+      assertOptionalInt(args, "page", 1)
+      assertOptionalInt(args, "pageSize", 1, 100)
+      return
+
+    case "get_asset":
+    case "trash_asset":
+    case "restore_asset":
+      assertRequiredString(args, "id")
+      return
+
+    case "rename_asset":
+      assertRequiredString(args, "id")
+      assertRequiredString(args, "displayName")
+      return
+
+    case "create_upload":
+      assertRequiredString(args, "filename")
+      assertOptionalString(args, "displayName")
+      assertRequiredString(args, "mimeType")
+      if (!ACCEPTED_MIMES_SET.has(args.mimeType as string)) {
+        throw new McpInvalidParamsError('Field "mimeType" has invalid enum value')
+      }
+      assertRequiredInt(args, "sizeBytes", 1)
+      assertOptionalString(args, "idempotencyKey")
+      return
+
+    case "get_upload_status":
+      assertRequiredString(args, "uploadId")
+      return
+
+    case "upload_small_image":
+      assertRequiredString(args, "filename")
+      assertOptionalString(args, "displayName")
+      assertRequiredString(args, "mimeType")
+      if (!ACCEPTED_MIMES_SET.has(args.mimeType as string)) {
+        throw new McpInvalidParamsError('Field "mimeType" has invalid enum value')
+      }
+      assertRequiredString(args, "base64")
+      return
+
+    default:
+      return
+  }
+}
+
 function requireToolScope(principal: TokenPrincipal, ...scopes: MediaScope[]) {
   if (!scopes.some((s) => principal.scopes.has(s))) {
     throw new MediaAppError("FORBIDDEN", 403)
@@ -494,6 +617,23 @@ async function handleMcpPost(
     const toolName = params.name.trim()
     const toolArgs =
       (params.arguments as Record<string, unknown> | undefined) ?? {}
+
+    try {
+      validateMcpToolArgs(toolName, toolArgs)
+    } catch (error) {
+      return c.json(
+        {
+          jsonrpc: "2.0",
+          id,
+          error: {
+            code: -32602,
+            message:
+              error instanceof Error ? error.message : "Invalid tool arguments",
+          },
+        },
+        400
+      )
+    }
 
     try {
       const originUrl = new URL(c.req.url).origin

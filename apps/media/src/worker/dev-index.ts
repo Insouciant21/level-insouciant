@@ -55,6 +55,10 @@ const mediaApp = createMediaApp({
     email: "admin@local.test",
     sub: "local-dev-admin",
   }),
+  trustedDevOrigins: new Set([
+    "http://127.0.0.1:5173",
+    "http://localhost:5173",
+  ]),
 })
 
 devApp.route("/", mediaApp)

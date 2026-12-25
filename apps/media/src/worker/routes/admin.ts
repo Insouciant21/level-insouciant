@@ -38,8 +38,16 @@ function handleError(
   return c.json({ error: "MEDIA_REQUEST_FAILED" }, 500)
 }
 
-export function createAdminRoutes(identityProvider: AdminIdentityProvider) {
+export type AdminRoutesOptions = {
+  trustedDevOrigins?: ReadonlySet<string>
+}
+
+export function createAdminRoutes(
+  identityProvider: AdminIdentityProvider,
+  options?: AdminRoutesOptions
+) {
   const router = new Hono<{ Bindings: Env; Variables: AdminVariables }>()
+  const trustedDevOrigins = options?.trustedDevOrigins ?? new Set<string>()
 
   router.use("/admin-api/*", async (c, next) => {
     const identity = await identityProvider.authenticate(c.req.raw, c.env)
@@ -54,7 +62,10 @@ export function createAdminRoutes(identityProvider: AdminIdentityProvider) {
       const origin = c.req.header("Origin")?.trim()
       const secFetchSite = c.req.header("Sec-Fetch-Site")?.trim().toLowerCase()
 
-      if (!origin || origin !== requestOrigin) {
+      const allowedOrigin =
+        Boolean(origin) &&
+        (origin === requestOrigin || trustedDevOrigins.has(origin!))
+      if (!allowedOrigin) {
         return c.json({ error: "FORBIDDEN" }, 403)
       }
       if (

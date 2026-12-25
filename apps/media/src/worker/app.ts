@@ -14,6 +14,7 @@ import { createUploadRoutes } from "./routes/uploads"
 
 export type CreateMediaAppOptions = {
   adminIdentityProvider?: AdminIdentityProvider
+  trustedDevOrigins?: ReadonlySet<string>
 }
 
 export function createMediaApp(options?: CreateMediaAppOptions) {
@@ -38,7 +39,12 @@ export function createMediaApp(options?: CreateMediaAppOptions) {
   app.route("/", createUploadRoutes())
   app.route("/", createAssetRoutes())
   app.route("/", createChangesRoutes())
-  app.route("/", createAdminRoutes(identityProvider))
+  app.route(
+    "/",
+    createAdminRoutes(identityProvider, {
+      trustedDevOrigins: options?.trustedDevOrigins,
+    })
+  )
   app.route("/", createMcpRoutes())
 
   app.all("/api/*", (c) => c.json({ error: "NOT_FOUND" }, 404))

@@ -746,9 +746,86 @@ describe("media worker core", () => {
     expect(cleanupRow?.status).toBe("CLEANUP_PENDING")
 
     // Second reconcile with healthy bucket finishes deleting rogue object and transitions to FAILED
-    const secondReconcile = await reconcileStaleUploadSessions(env)
+    const secondReconcile = await reconcileStaleUploadSessions(
+      env,
+      new Date(Date.now() + 20 * 60_000)
+    )
     expect(secondReconcile.failed).toBe(1)
     expect(await env.BUCKET.head(rogueRetryKey)).toBeNull()
+
+    // Ambiguous "Unexpected end of JSON input" AFTER full body forwarded MUST be 500 ambiguousR2State: true
+    // (never misclassified as 400 MEDIA_UPLOAD_SIZE_MISMATCH)
+    const fullPng = makePngBytes(128)
+    const fullBody = new ReadableStream({
+      type: "bytes",
+      start(controller) {
+        controller.enqueue(fullPng)
+        controller.close()
+      },
+    })
+    const lostAckBucket = {
+      async put(key: string, body: ReadableStream<Uint8Array>, opts: R2PutOptions) {
+        await env.BUCKET.put(key, body, opts)
+        throw new SyntaxError("Unexpected end of JSON input")
+      },
+    } as unknown as R2Bucket
+
+    await expect(
+      streamValidatedImageToR2({
+        body: fullBody,
+        bucket: lostAckBucket,
+        objectKey: "images/2026/12/lost-ack.png",
+        assetId: "a-lost",
+        sessionId: "s-lost",
+        expectedSize: 128,
+        expectedMime: "image/png",
+        cacheControl: "public, max-age=86400",
+      })
+    ).rejects.toMatchObject({
+      name: "UploadStreamError",
+      code: "MEDIA_REQUEST_FAILED",
+      status: 500,
+      ambiguousR2State: true,
+    } satisfies Partial<UploadStreamError>)
+    await env.BUCKET.delete("images/2026/12/lost-ack.png")
+
+    // Empty HEAD does not immediately mark UPLOADING as FAILED: late-landing R2 object is recovered on recheck!
+    const lateKey = "images/2026/12/late-land.png"
+    await env.DB.prepare(
+      `INSERT INTO upload_sessions (
+        id, token_digest, asset_id, object_key, original_filename,
+        display_name, mime_type, expected_size, created_by,
+        status, expires_at, lease_expires_at, created_at, updated_at
+      ) VALUES ('sess-late', 'd-late', 'asset-late', ?, 'late.png', 'late.png', 'image/png', 128, 'tok-1', 'UPLOADING', ?, ?, ?, ?)`
+    )
+      .bind(lateKey, pastIso, pastIso, pastIso, pastIso)
+      .run()
+
+    const missOnce = await reconcileStaleUploadSessions(env, new Date())
+    expect(missOnce.failed).toBe(0)
+    const afterFirstMiss = await env.DB.prepare(
+      `SELECT status, error_code FROM upload_sessions WHERE id = 'sess-late'`
+    ).first<{ status: string; error_code: string | null }>()
+    expect(afterFirstMiss).toEqual({
+      status: "UPLOADING",
+      error_code: "RECONCILE_HEAD_MISS_1",
+    })
+
+    // Object lands before the 15-min recheck window elapses -> next reconcile recovers it!
+    await env.BUCKET.put(lateKey, makePngBytes(128), {
+      httpMetadata: { contentType: "image/png" },
+      customMetadata: { sessionId: "sess-late", assetId: "asset-late" },
+    })
+    const afterLanding = await reconcileStaleUploadSessions(
+      env,
+      new Date(Date.now() + 20 * 60_000)
+    )
+    expect(afterLanding.recovered).toBe(1)
+    const recoveredLate = await env.DB.prepare(
+      `SELECT status FROM assets WHERE id = 'asset-late'`
+    ).first<{ status: string }>()
+    expect(recoveredLate?.status).toBe("ACTIVE")
+    await env.BUCKET.delete(lateKey)
 
     // Early R2 rejection cancels upstream stream without hanging & flags ambiguousR2State
     let canceled = false

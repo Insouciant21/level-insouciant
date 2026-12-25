@@ -272,14 +272,32 @@ export function createUploadRoutes() {
       const ambiguous = isStreamErr ? error.ambiguousR2State : true
 
       if (ambiguous) {
-        await c.env.DB.prepare(
+        const nowErr = new Date()
+        const nowErrIso = nowErr.toISOString()
+        const recheckLeaseIso = new Date(
+          nowErr.getTime() + 2 * 60 * 1000
+        ).toISOString()
+        // Preserve a 2-minute recheck grace window; if cron already marked FAILED while PUT was in flight,
+        // promote to CLEANUP_PENDING so late-landing R2 objects cannot orphan.
+        const updated = await c.env.DB.prepare(
           `UPDATE upload_sessions
            SET error_code = ?, lease_expires_at = ?, updated_at = ?
            WHERE id = ? AND status = 'UPLOADING'`
         )
-          .bind(code, new Date().toISOString(), new Date().toISOString(), session.id)
+          .bind(code, recheckLeaseIso, nowErrIso, session.id)
           .run()
-          .catch(() => undefined)
+          .catch(() => null)
+
+        if ((updated?.meta?.changes ?? 0) === 0) {
+          await c.env.DB.prepare(
+            `UPDATE upload_sessions
+             SET status = 'CLEANUP_PENDING', error_code = ?, lease_expires_at = ?, updated_at = ?
+             WHERE id = ? AND status = 'FAILED'`
+          )
+            .bind(code, recheckLeaseIso, nowErrIso, session.id)
+            .run()
+            .catch(() => undefined)
+        }
       } else {
         await c.env.DB.prepare(
           `UPDATE upload_sessions

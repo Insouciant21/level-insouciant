@@ -41,10 +41,14 @@ export function App() {
   const [query, setQuery] = useState("")
   const [page, setPage] = useState(1)
   const [items, setItems] = useState<MediaAssetDto[]>([])
+  const [loadedViewKey, setLoadedViewKey] = useState<string | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [total, setTotal] = useState(0)
   const [totalPages, setTotalPages] = useState(1)
   const [loading, setLoading] = useState(false)
   const [toast, setToast] = useState<string | null>(null)
+
+  const currentViewKey = `${tab}|${query}|${page}`
   const requestIdRef = useRef(0)
   const abortControllerRef = useRef<AbortController | null>(null)
   const activeTabRef = useRef<TabKey>(tab)
@@ -70,14 +74,17 @@ export function App() {
       abortControllerRef.current?.abort()
       requestIdRef.current += 1
       setLoading(false)
+      setLoadError(null)
       return
     }
     abortControllerRef.current?.abort()
     const controller = new AbortController()
     abortControllerRef.current = controller
     const reqId = ++requestIdRef.current
+    const viewKey = `${tab}|${query}|${page}`
 
     setLoading(true)
+    setLoadError(null)
     try {
       const res = await fetchAdminAssets(
         {
@@ -92,9 +99,12 @@ export function App() {
       setItems(res.items)
       setTotal(res.total)
       setTotalPages(res.totalPages)
+      setLoadedViewKey(viewKey)
     } catch (err) {
       if (controller.signal.aborted || reqId !== requestIdRef.current) return
-      notify(err instanceof Error ? err.message : "加载图片失败")
+      const msg = err instanceof Error ? err.message : "加载图片失败"
+      setLoadError(msg)
+      notify(msg)
     } finally {
       if (reqId === requestIdRef.current) {
         setLoading(false)
@@ -131,7 +141,9 @@ export function App() {
     if (!nextName || nextName.trim() === asset.displayName) return
     try {
       const updated = await renameAdminAsset(asset.id, nextName.trim())
-      setItems((curr) => curr.map((item) => (item.id === updated.id ? updated : item)))
+      setItems((curr) =>
+        curr.map((item) => (item.id === updated.id ? updated : item))
+      )
       notify("已更新名称")
     } catch (err) {
       notify(err instanceof Error ? err.message : "重命名失败")
@@ -142,7 +154,12 @@ export function App() {
     try {
       await trashAdminAsset(asset.id)
       notify("已移入回收站（原图链接仍可访问）")
-      await loadAssets()
+      if (
+        activeTabRef.current === "library" ||
+        activeTabRef.current === "trash"
+      ) {
+        void loadAssetsRef.current()
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : "操作失败")
     }
@@ -152,7 +169,12 @@ export function App() {
     try {
       await restoreAdminAsset(asset.id)
       notify("已从回收站恢复")
-      await loadAssets()
+      if (
+        activeTabRef.current === "library" ||
+        activeTabRef.current === "trash"
+      ) {
+        void loadAssetsRef.current()
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : "恢复失败")
     }
@@ -169,7 +191,12 @@ export function App() {
     try {
       await purgeAdminAsset(asset.id, asset.version)
       notify("已彻底删除")
-      await loadAssets()
+      if (
+        activeTabRef.current === "library" ||
+        activeTabRef.current === "trash"
+      ) {
+        void loadAssetsRef.current()
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : "彻底删除失败")
     }
@@ -198,6 +225,11 @@ export function App() {
       </main>
     )
   }
+
+  const viewMatchesLoaded = loadedViewKey === currentViewKey
+  const visibleItems = viewMatchesLoaded ? items : []
+  const visibleTotal = viewMatchesLoaded ? total : 0
+  const visibleTotalPages = viewMatchesLoaded ? totalPages : 1
 
   return (
     <div className="min-h-screen bg-[#0e1210] text-[#e7eee5]">
@@ -269,17 +301,17 @@ export function App() {
                   className="w-full rounded-md border border-white/15 bg-[#141a16] py-1.5 pr-3 pl-8 text-xs text-[#edf3e9] outline-none focus:border-emerald-400"
                 />
               </div>
-              <p className="text-xs text-[#8a998b]">共 {total} 张图片</p>
+              <p className="text-xs text-[#8a998b]">共 {visibleTotal} 张图片</p>
             </div>
           </div>
         ) : null}
 
         {tab === "trash" ? (
           <div className="mb-5 rounded-md border border-amber-400/30 bg-amber-500/10 p-3 text-xs text-amber-200">
-            回收站中的图片仍保留在 R2 中、原有外链不受影响，可随时恢复。
+            已移入回收站（TRASHED）的图片仍保留在 R2 中、原有外链不受影响且可随时恢复；标记为「永久删除待重试」的资产可能已失去原图，不可恢复，等待重试或定时任务完成清理。
             {me.purgePolicy === "protected"
               ? " 当前处于受博客保护模式（protected），永久删除请前往博客后台媒体库联动清理文章引用。"
-              : " 当前为独立模式（standalone），可直接彻底删除。"}
+              : " 当前为独立模式（standalone），可直接彻底删除或重试清理。"}
           </div>
         ) : null}
 
@@ -287,104 +319,139 @@ export function App() {
           <section className="mt-5">
             {loading ? (
               <p className="text-xs text-[#8a998b]">正在加载...</p>
-            ) : items.length === 0 ? (
+            ) : loadError && !viewMatchesLoaded ? (
+              <div className="rounded-lg border border-rose-400/30 bg-rose-500/10 p-6 text-center text-xs text-rose-200">
+                <p>加载失败：{loadError}</p>
+                <button
+                  type="button"
+                  onClick={() => void loadAssetsRef.current()}
+                  className="mt-3 rounded border border-rose-300/40 px-3 py-1 text-xs hover:bg-rose-500/20"
+                >
+                  重试
+                </button>
+              </div>
+            ) : visibleItems.length === 0 ? (
               <div className="rounded-lg border border-white/10 bg-[#141a16] p-10 text-center text-xs text-[#8a998b]">
                 {tab === "trash" ? "回收站为空" : "暂无匹配的图片"}
               </div>
             ) : (
               <>
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                  {items.map((asset) => (
-                    <article
-                      key={asset.id}
-                      className="flex flex-col overflow-hidden rounded-lg border border-white/10 bg-[#141a16]"
-                    >
-                      <a
-                        href={asset.publicUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="block aspect-video bg-black/35"
+                  {visibleItems.map((asset) => {
+                    const isPurgeFailed = asset.status === "PURGE_FAILED"
+                    return (
+                      <article
+                        key={asset.id}
+                        className="flex flex-col overflow-hidden rounded-lg border border-white/10 bg-[#141a16]"
                       >
-                        <img
-                          src={asset.publicUrl}
-                          alt={asset.displayName}
-                          loading="lazy"
-                          className="h-full w-full object-contain"
-                        />
-                      </a>
-                      <div className="flex flex-1 flex-col gap-2 p-3">
-                        <p
-                          className="truncate text-sm font-medium text-[#edf3e9]"
-                          title={asset.displayName}
+                        <a
+                          href={asset.publicUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="block aspect-video bg-black/35"
                         >
-                          {asset.displayName}
-                        </p>
-                        <p className="font-mono text-[11px] text-[#7f8f80]">
-                          {asset.mimeType} · {formatSize(asset.sizeBytes)} · v
-                          {asset.version}
-                        </p>
-                        <div className="mt-auto flex flex-wrap gap-1.5 pt-2">
-                          <button
-                            type="button"
-                            onClick={() => void copyText(asset.publicUrl, "URL")}
-                            className="inline-flex items-center gap-1 rounded border border-white/15 px-2 py-1 text-[11px] text-[#d7e2d5] hover:bg-white/5"
-                          >
-                            <Copy className="size-3" /> URL
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void copyText(
-                                `![${asset.displayName}](${asset.publicUrl})`,
-                                "Markdown"
-                              )
-                            }
-                            className="rounded border border-white/15 px-2 py-1 text-[11px] text-[#d7e2d5] hover:bg-white/5"
-                          >
-                            MD
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleRename(asset)}
-                            className="inline-flex items-center gap-1 rounded border border-white/15 px-2 py-1 text-[11px] text-[#d7e2d5] hover:bg-white/5"
-                          >
-                            <Pencil className="size-3" /> 改名
-                          </button>
-                          {tab === "library" ? (
-                            <button
-                              type="button"
-                              onClick={() => void handleTrash(asset)}
-                              className="inline-flex items-center gap-1 rounded border border-rose-400/35 px-2 py-1 text-[11px] text-rose-300 hover:bg-rose-500/10"
+                          <img
+                            src={asset.publicUrl}
+                            alt={asset.displayName}
+                            loading="lazy"
+                            className="h-full w-full object-contain"
+                          />
+                        </a>
+                        <div className="flex flex-1 flex-col gap-2 p-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <p
+                              className="truncate text-sm font-medium text-[#edf3e9]"
+                              title={asset.displayName}
                             >
-                              <Trash2 className="size-3" /> 回收站
-                            </button>
-                          ) : (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() => void handleRestore(asset)}
-                                className="inline-flex items-center gap-1 rounded border border-emerald-400/40 px-2 py-1 text-[11px] text-emerald-300 hover:bg-emerald-500/10"
-                              >
-                                <RotateCcw className="size-3" /> 恢复
-                              </button>
-                              {me.purgePolicy === "standalone" ? (
+                              {asset.displayName}
+                            </p>
+                            {isPurgeFailed ? (
+                              <span className="shrink-0 rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-medium text-rose-300">
+                                永久删除待重试
+                              </span>
+                            ) : null}
+                          </div>
+                          <p className="font-mono text-[11px] text-[#7f8f80]">
+                            {asset.mimeType} · {formatSize(asset.sizeBytes)} · v
+                            {asset.version}
+                          </p>
+                          {isPurgeFailed ? (
+                            <p className="text-[11px] text-rose-300/90">
+                              原图可能已从 R2 移除，不可恢复或改名。
+                            </p>
+                          ) : null}
+                          <div className="mt-auto flex flex-wrap gap-1.5 pt-2">
+                            {!isPurgeFailed ? (
+                              <>
                                 <button
                                   type="button"
-                                  onClick={() => void handlePurge(asset)}
-                                  className="inline-flex items-center gap-1 rounded border border-rose-500/50 px-2 py-1 text-[11px] text-rose-300 hover:bg-rose-500/20"
+                                  onClick={() =>
+                                    void copyText(asset.publicUrl, "URL")
+                                  }
+                                  className="inline-flex items-center gap-1 rounded border border-white/15 px-2 py-1 text-[11px] text-[#d7e2d5] hover:bg-white/5"
                                 >
-                                  <Trash2 className="size-3" /> 彻底删除
+                                  <Copy className="size-3" /> URL
                                 </button>
-                              ) : null}
-                            </>
-                          )}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void copyText(
+                                      `![${asset.displayName}](${asset.publicUrl})`,
+                                      "Markdown"
+                                    )
+                                  }
+                                  className="rounded border border-white/15 px-2 py-1 text-[11px] text-[#d7e2d5] hover:bg-white/5"
+                                >
+                                  MD
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleRename(asset)}
+                                  className="inline-flex items-center gap-1 rounded border border-white/15 px-2 py-1 text-[11px] text-[#d7e2d5] hover:bg-white/5"
+                                >
+                                  <Pencil className="size-3" /> 改名
+                                </button>
+                              </>
+                            ) : null}
+                            {tab === "library" ? (
+                              <button
+                                type="button"
+                                onClick={() => void handleTrash(asset)}
+                                className="inline-flex items-center gap-1 rounded border border-rose-400/35 px-2 py-1 text-[11px] text-rose-300 hover:bg-rose-500/10"
+                              >
+                                <Trash2 className="size-3" /> 回收站
+                              </button>
+                            ) : (
+                              <>
+                                {!isPurgeFailed ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleRestore(asset)}
+                                    className="inline-flex items-center gap-1 rounded border border-emerald-400/40 px-2 py-1 text-[11px] text-emerald-300 hover:bg-emerald-500/10"
+                                  >
+                                    <RotateCcw className="size-3" /> 恢复
+                                  </button>
+                                ) : null}
+                                {me.purgePolicy === "standalone" ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handlePurge(asset)}
+                                    className="inline-flex items-center gap-1 rounded border border-rose-500/50 px-2 py-1 text-[11px] text-rose-300 hover:bg-rose-500/20"
+                                  >
+                                    <Trash2 className="size-3" />{" "}
+                                    {isPurgeFailed ? "重试彻底删除" : "彻底删除"}
+                                  </button>
+                                ) : null}
+                              </>
+                            )}
+                          </div>
                         </div>
-                      </div>
-                    </article>
-                  ))}
+                      </article>
+                    )
+                  })}
                 </div>
 
-                {totalPages > 1 ? (
+                {visibleTotalPages > 1 ? (
                   <div className="mt-5 flex items-center justify-center gap-3 text-xs">
                     <button
                       type="button"
@@ -395,13 +462,13 @@ export function App() {
                       上一页
                     </button>
                     <span className="text-[#8a998b]">
-                      {page} / {totalPages}
+                      {page} / {visibleTotalPages}
                     </span>
                     <button
                       type="button"
-                      disabled={page >= totalPages}
+                      disabled={page >= visibleTotalPages}
                       onClick={() =>
-                        setPage((p) => Math.min(totalPages, p + 1))
+                        setPage((p) => Math.min(visibleTotalPages, p + 1))
                       }
                       className="rounded border border-white/15 px-3 py-1 disabled:opacity-40"
                     >

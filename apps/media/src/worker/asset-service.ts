@@ -442,6 +442,30 @@ export async function saveBufferedImageWithSession(
       },
     })
   } catch {
+    const nowErr = new Date()
+    const nowErrIso = nowErr.toISOString()
+    const recheckLeaseIso = new Date(
+      nowErr.getTime() + 2 * 60 * 1000
+    ).toISOString()
+    const updated = await env.DB.prepare(
+      `UPDATE upload_sessions
+       SET error_code = 'MEDIA_REQUEST_FAILED', lease_expires_at = ?, updated_at = ?
+       WHERE id = ? AND status = 'UPLOADING'`
+    )
+      .bind(recheckLeaseIso, nowErrIso, sessionId)
+      .run()
+      .catch(() => null)
+
+    if ((updated?.meta?.changes ?? 0) === 0) {
+      await env.DB.prepare(
+        `UPDATE upload_sessions
+         SET status = 'CLEANUP_PENDING', error_code = 'MEDIA_REQUEST_FAILED', lease_expires_at = ?, updated_at = ?
+         WHERE id = ? AND status = 'FAILED'`
+      )
+        .bind(recheckLeaseIso, nowErrIso, sessionId)
+        .run()
+        .catch(() => undefined)
+    }
     throw new MediaAppError("MEDIA_REQUEST_FAILED", 500)
   }
 
