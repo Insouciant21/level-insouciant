@@ -22,7 +22,10 @@ import {
 import { prisma } from "@/lib/prisma"
 import { invalidatePublicPages } from "@/server/public-page-cache"
 import { canonicalizeAssetUrl } from "@/lib/media/reference-sync"
-import { decodeHtmlCharacterReferences } from "@/lib/media/references"
+import {
+  decodeHtmlCharacterReferences,
+  stripExcludedCodeRanges,
+} from "@/lib/media/references"
 import {
   articleForMediaSelect,
   buildArticleRewrites,
@@ -733,9 +736,10 @@ export async function deleteMediaAsset(
           select: { id: true, content: true, cover: true },
         })
         for (const incomplete of incompleteArticles) {
+          const nonCodeContent = stripExcludedCodeRanges(incomplete.content)
           if (
-            incomplete.content.includes(canonicalUrl) ||
-            decodeHtmlCharacterReferences(incomplete.content).includes(
+            nonCodeContent.includes(canonicalUrl) ||
+            decodeHtmlCharacterReferences(nonCodeContent).includes(
               canonicalUrl
             ) ||
             (incomplete.cover !== null &&
@@ -979,31 +983,16 @@ export async function retryMediaAssetDeletion(
       : [canonicalUrl, `${canonicalUrl}/`]
 
     if (asset.status === "DELETED") {
-      const prismaWithRefs = prisma as typeof prisma & {
-        articleMediaReference?: typeof prisma.articleMediaReference
-        unresolvedMediaReference?: typeof prisma.unresolvedMediaReference
-      }
-      const pendingResolvedCount =
-        typeof prismaWithRefs.articleMediaReference?.count === "function"
-          ? await prismaWithRefs.articleMediaReference.count({
-              where: { mediaAssetId: id },
-            })
-          : 0
-      const pendingUnresolvedCount =
-        typeof prismaWithRefs.unresolvedMediaReference?.count === "function"
-          ? await prismaWithRefs.unresolvedMediaReference.count({
-              where: { publicUrl: { in: urlCandidates } },
-            })
-          : 0
-      if (pendingResolvedCount === 0 && pendingUnresolvedCount === 0) {
-        throw new Error("MEDIA_ASSET_NOT_RETRYABLE")
-      }
+      // Check pending resolved/unresolved references AND perform cleanup inside
+      // ONE locked transaction snapshot so a concurrent reference conversion
+      // between two separate count queries can never trigger a false 409.
       return finalizeRemotePurgedAsset({
         id,
         asset,
         expectedVersion: asset.remoteVersion,
         claimTime: null,
         editorUserId: editorUserId ?? null,
+        requirePendingReferences: true,
       })
     }
 
@@ -1170,9 +1159,10 @@ export async function retryMediaAssetDeletion(
           select: { id: true, content: true, cover: true },
         })
         for (const incomplete of incompleteArticles ?? []) {
+          const nonCodeContent = stripExcludedCodeRanges(incomplete.content)
           if (
-            incomplete.content.includes(canonicalUrl) ||
-            decodeHtmlCharacterReferences(incomplete.content).includes(
+            nonCodeContent.includes(canonicalUrl) ||
+            decodeHtmlCharacterReferences(nonCodeContent).includes(
               canonicalUrl
             ) ||
             (incomplete.cover !== null &&

@@ -28,10 +28,46 @@ function isFencedCodeNode(source, node) {
   return /^(?:[ \t]*>[ \t]?)* {0,3}(?:`{3,}|~{3,})/.test(firstLine)
 }
 
+function stripExcludedCodeRangesFromTree(source, tree) {
+  const ranges = []
+  visit(tree, (node) => {
+    const isExcluded =
+      node?.type === "inlineCode" ||
+      (node?.type === "code" && isFencedCodeNode(source, node))
+    if (!isExcluded) return
+    const start = node?.position?.start?.offset
+    const end = node?.position?.end?.offset
+    if (start !== undefined && end !== undefined && start < end) {
+      ranges.push({ start, end })
+    }
+  })
+  if (ranges.length === 0) return source
+  ranges.sort((a, b) => a.start - b.start)
+  let result = ""
+  let cursor = 0
+  for (const range of ranges) {
+    if (range.end <= cursor) continue
+    const sliceStart = Math.max(range.start, cursor)
+    if (sliceStart > cursor) {
+      result += source.slice(cursor, sliceStart)
+    }
+    result += " "
+    cursor = range.end
+  }
+  if (cursor < source.length) {
+    result += source.slice(cursor)
+  }
+  return result
+}
+
 const HTML_IMG_SRC_RE =
   /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi
 const ANGLE_BRACKET_URL_RE = /<(https?:\/\/[^<>\r\n]+)>/gi
 const RAW_HTTP_URL_RE = /\bhttps?:\/\/[^\s"'<>()`]+/gi
+const MULTILINE_MD_IMAGE_RE =
+  /!\[(?:\[[^\]]*\]|[^\[\]])*\]\(\s*(?:<(https?:\/\/[^<>\r\n]+)>|(https?:\/\/[^\s"'<>()`]+))/gi
+const MULTILINE_MD_DEF_RE =
+  /^[ \t]*\[[^\]]+\]:[ \t]*\r?\n?[ \t]*(?:<(https?:\/\/[^<>\r\n]+)>|(https?:\/\/[^\s"'<>()`]+))/gm
 const CHAR_REF_RE = /&(?:#([0-9]+)|#[xX]([0-9a-fA-F]+)|([a-zA-Z][a-zA-Z0-9]+));/g
 const MARKDOWN_PUNCT_ESCAPE_RE = /\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g
 
@@ -259,9 +295,58 @@ export function collectArticleMediaUrlReferences(content, cover) {
 
     if (parseFailed && hasHtmlImageMarker && definitions.size > 0) {
       for (const defUrl of definitions.values()) {
-        const canonical = canonicalizeAssetUrl(defUrl)
+        const canonical = canonicalizeAssetUrl(
+          decodeHtmlCharacterReferences(defUrl)
+        )
         if (canonical && !refsByUrl.has(canonical)) {
-          addRef(defUrl)
+          addRef(decodeHtmlCharacterReferences(defUrl))
+        }
+      }
+    }
+
+    if (parseFailed) {
+      const nonCodeSource = stripExcludedCodeRangesFromTree(content, tree)
+      const decodedNonCode = decodeHtmlCharacterReferences(nonCodeSource)
+      const crossNodeSources =
+        decodedNonCode !== nonCodeSource
+          ? [nonCodeSource, decodedNonCode]
+          : [nonCodeSource]
+
+      for (const candidateSource of crossNodeSources) {
+        HTML_IMG_SRC_RE.lastIndex = 0
+        let match
+        while ((match = HTML_IMG_SRC_RE.exec(candidateSource)) !== null) {
+          const src = decodeHtmlCharacterReferences(
+            match[1] ?? match[2] ?? match[3] ?? ""
+          ).trim()
+          const canonical = canonicalizeAssetUrl(src)
+          if (canonical && !refsByUrl.has(canonical)) {
+            addRef(src)
+          }
+        }
+
+        MULTILINE_MD_IMAGE_RE.lastIndex = 0
+        while ((match = MULTILINE_MD_IMAGE_RE.exec(candidateSource)) !== null) {
+          const url = decodeHtmlCharacterReferences(
+            match[1] ?? match[2] ?? ""
+          ).trim()
+          const canonical = canonicalizeAssetUrl(url)
+          if (canonical && !refsByUrl.has(canonical)) {
+            addRef(url)
+          }
+        }
+
+        if (candidateSource.includes("![")) {
+          MULTILINE_MD_DEF_RE.lastIndex = 0
+          while ((match = MULTILINE_MD_DEF_RE.exec(candidateSource)) !== null) {
+            const url = decodeHtmlCharacterReferences(
+              match[1] ?? match[2] ?? ""
+            ).trim()
+            const canonical = canonicalizeAssetUrl(url)
+            if (canonical && !refsByUrl.has(canonical)) {
+              addRef(url)
+            }
+          }
         }
       }
     }

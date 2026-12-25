@@ -10,6 +10,7 @@ import {
   renameMediaAsset,
   retryMediaAssetDeletion,
 } from "@/lib/media/assets"
+import { isRetryableTransactionConflict } from "@/lib/media/purge-cleanup"
 import {
   createObjectKey,
   getActiveMediaProvider,
@@ -836,6 +837,72 @@ describe("media asset service", () => {
           }),
         })
       )
+
+      // 11. Incomplete draft mentioning encoded URL ONLY inside fenced code block
+      //     (including blockquoted fence) must NOT block purge or retry!
+      tx.mediaAsset.findUnique
+        .mockResolvedValueOnce({ ...asset, remoteVersion: 3, status: "TRASHED" })
+        .mockResolvedValueOnce({ ...asset, remoteVersion: 3, status: "TRASHED" })
+      vi.mocked(prisma.article.findMany).mockResolvedValueOnce([] as never)
+      const encodedPublicUrl = asset.publicUrl.replace("://", ":&#47;&#47;")
+      tx.article.findMany
+        .mockResolvedValueOnce([
+          {
+            id: "draft-fenced",
+            content: `<div>\n\n~~~md\n![demo](${encodedPublicUrl})\n~~~\n\n> ~~~md\n> ![demo](${encodedPublicUrl})\n> ~~~`,
+            cover: null,
+          },
+        ])
+        .mockResolvedValueOnce([])
+      globalThis.fetch = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ data: trashedRemoteDto }), {
+            status: 200,
+          })
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({ assetId: asset.id, status: "DELETED" }),
+            { status: 200 }
+          )
+        )
+      await expect(
+        deleteMediaAsset(asset.id, "admin-1", { purge: true })
+      ).resolves.toMatchObject({
+        assetId: asset.id,
+        status: "DELETED",
+        affectedArticleCount: 0,
+      })
+
+      // 12. Prisma 7 adapter-pg P2010 wrapping SQLSTATE 40P01 / TransactionWriteConflict
+      //     is recognized as retryable while unrelated P2010 syntax errors are NOT.
+      expect(
+        isRetryableTransactionConflict({
+          code: "P2010",
+          meta: {
+            driverAdapterError: {
+              cause: {
+                kind: "TransactionWriteConflict",
+                originalCode: "40P01",
+              },
+            },
+          },
+        })
+      ).toBe(true)
+      expect(
+        isRetryableTransactionConflict({
+          code: "P2010",
+          meta: {
+            driverAdapterError: {
+              cause: {
+                kind: "SyntaxError",
+                originalCode: "42601",
+              },
+            },
+          },
+        })
+      ).toBe(false)
     } finally {
       process.env = originalEnv
       globalThis.fetch = originalFetch

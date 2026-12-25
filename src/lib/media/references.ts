@@ -36,6 +36,10 @@ const HTML_IMG_SRC_RE =
   /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi
 const ANGLE_BRACKET_URL_RE = /<(https?:\/\/[^<>\r\n]+)>/gi
 const RAW_HTTP_URL_RE = /\bhttps?:\/\/[^\s"'<>()`]+/gi
+const MULTILINE_MD_IMAGE_RE =
+  /!\[(?:\[[^\]]*\]|[^\[\]])*\]\(\s*(?:<(https?:\/\/[^<>\r\n]+)>|(https?:\/\/[^\s"'<>()`]+))/gi
+const MULTILINE_MD_DEF_RE =
+  /^[ \t]*\[[^\]]+\]:[ \t]*\r?\n?[ \t]*(?:<(https?:\/\/[^<>\r\n]+)>|(https?:\/\/[^\s"'<>()`]+))/gm
 const CHAR_REF_RE = /&(?:#([0-9]+)|#[xX]([0-9a-fA-F]+)|([a-zA-Z][a-zA-Z0-9]+));/g
 const MARKDOWN_PUNCT_ESCAPE_RE = /\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g
 
@@ -150,6 +154,51 @@ function isFencedCodeNode(source: string, node: MdxNode): boolean {
   return /^(?:[ \t]*>[ \t]?)* {0,3}(?:`{3,}|~{3,})/.test(firstLine)
 }
 
+function stripExcludedCodeRangesFromTree(source: string, tree: MdxNode): string {
+  const ranges: Array<{ start: number; end: number }> = []
+  visitAllNodes(tree, (node) => {
+    const isExcluded =
+      node.type === "inlineCode" ||
+      (node.type === "code" && isFencedCodeNode(source, node))
+    if (!isExcluded) return
+    const start = node.position?.start.offset
+    const end = node.position?.end.offset
+    if (start !== undefined && end !== undefined && start < end) {
+      ranges.push({ start, end })
+    }
+  })
+  if (ranges.length === 0) {
+    return source
+  }
+  ranges.sort((a, b) => a.start - b.start)
+  let result = ""
+  let cursor = 0
+  for (const range of ranges) {
+    if (range.end <= cursor) continue
+    const sliceStart = Math.max(range.start, cursor)
+    if (sliceStart > cursor) {
+      result += source.slice(cursor, sliceStart)
+    }
+    result += " "
+    cursor = range.end
+  }
+  if (cursor < source.length) {
+    result += source.slice(cursor)
+  }
+  return result
+}
+
+/**
+ * Removes real code regions (fenced code blocks including blockquoted fences and
+ * inline code spans) while keeping raw HTML and 4-space-indented content (which
+ * are NOT code blocks in MDX). Shared between fallback reference extraction and
+ * delete-side incomplete-draft checks so fenced examples never block deletion.
+ */
+export function stripExcludedCodeRanges(source: string): string {
+  const tree = commonMarkFallbackParser.parse(source) as MdxNode
+  return stripExcludedCodeRangesFromTree(source, tree)
+}
+
 /**
  * Fallback scanner used ONLY when full MDX parsing fails (e.g., non-self-closing
  * HTML `<img src="...">` tags or unclosed HTML blocks like `<div>\n![draft](url)`).
@@ -254,9 +303,56 @@ export function extractFallbackImageReferences(source: string): MediaReference[]
   // definition URLs when a raw HTML block contains a Markdown image marker (`![`).
   if (hasHtmlImageMarker && definitions.size > 0) {
     for (const defUrl of definitions.values()) {
-      const trimmed = defUrl.trim()
+      const trimmed = decodeHtmlCharacterReferences(defUrl).trim()
       if (trimmed && !references.has(trimmed)) {
         recordUrl(trimmed)
+      }
+    }
+  }
+
+  // Cross-node multi-line fallback on the code-stripped source: CommonMark can
+  // split a 4-space-indented `![a](\n` or `<img\n` from a 2-space-indented URL
+  // line across two separate AST nodes. Scan non-code source (raw + decoded) for
+  // multi-line `<img>`, multi-line Markdown images, and multi-line definitions
+  // without touching fenced code blocks or inline code spans.
+  const nonCodeSource = stripExcludedCodeRangesFromTree(source, tree)
+  const decodedNonCode = decodeHtmlCharacterReferences(nonCodeSource)
+  const crossNodeSources =
+    decodedNonCode !== nonCodeSource
+      ? [nonCodeSource, decodedNonCode]
+      : [nonCodeSource]
+
+  for (const candidateSource of crossNodeSources) {
+    HTML_IMG_SRC_RE.lastIndex = 0
+    let match: RegExpExecArray | null
+    while ((match = HTML_IMG_SRC_RE.exec(candidateSource)) !== null) {
+      const src = decodeHtmlCharacterReferences(
+        match[1] ?? match[2] ?? match[3] ?? ""
+      ).trim()
+      if (src && !references.has(src)) {
+        recordUrl(src)
+      }
+    }
+
+    MULTILINE_MD_IMAGE_RE.lastIndex = 0
+    while ((match = MULTILINE_MD_IMAGE_RE.exec(candidateSource)) !== null) {
+      const url = decodeHtmlCharacterReferences(
+        match[1] ?? match[2] ?? ""
+      ).trim()
+      if (url && !references.has(url)) {
+        recordUrl(url)
+      }
+    }
+
+    if (candidateSource.includes("![")) {
+      MULTILINE_MD_DEF_RE.lastIndex = 0
+      while ((match = MULTILINE_MD_DEF_RE.exec(candidateSource)) !== null) {
+        const url = decodeHtmlCharacterReferences(
+          match[1] ?? match[2] ?? ""
+        ).trim()
+        if (url && !references.has(url)) {
+          recordUrl(url)
+        }
       }
     }
   }

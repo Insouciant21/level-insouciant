@@ -2,10 +2,12 @@ import { describe, expect, it } from "vitest"
 
 import {
   countImageReference,
+  decodeHtmlCharacterReferences,
   extractFallbackImageReferences,
   extractImageReferences,
   hasMissingImageAlt,
   removeImageReferences,
+  stripExcludedCodeRanges,
 } from "@/lib/media/references"
 
 const firstImageUrl = "https://cdn.example.com/images/first.png"
@@ -160,6 +162,14 @@ describe("MDX image references", () => {
       `    ![indented-md](https&#x3a;&#x2f;&#x2f;cdn.example.com/images/indented-md.png)`,
       "",
       `    <img src="https&colon;&sol;&sol;cdn.example.com/images/indented-jsx.png" />`,
+      "",
+      `    ![multiline-md](`,
+      `  https:&#47;&#47;cdn.example.com/images/multiline-md.png`,
+      `    )`,
+      "",
+      `    <img`,
+      `  src="https:&#47;&#47;cdn.example.com/images/multiline-jsx.png"`,
+      `    />`,
     ].join("\n")
 
     expect(extractFallbackImageReferences(source)).toEqual([
@@ -176,6 +186,27 @@ describe("MDX image references", () => {
       { url: "https://cdn.example.com/images/indented-md.png", count: 1 },
       { url: "https://cdn.example.com/images/pre node.png", count: 1 },
       { url: "https://cdn.example.com/images/cross-node.png", count: 1 },
+      { url: "https://cdn.example.com/images/multiline-jsx.png", count: 1 },
+      { url: "https://cdn.example.com/images/multiline-md.png", count: 1 },
     ])
+
+    const fencedOnlyDraft = [
+      "<div>",
+      "",
+      "~~~md",
+      "![demo](https:&#47;&#47;img.test/post/a.png)",
+      "~~~",
+      "",
+      "> ~~~md",
+      "> ![demo](https:&#47;&#47;img.test/post/a.png)",
+      "> ~~~",
+      "",
+      "Inline `![demo](https:&#47;&#47;img.test/post/a.png)` sample",
+    ].join("\n")
+    expect(extractFallbackImageReferences(fencedOnlyDraft)).toEqual([])
+    const stripped = stripExcludedCodeRanges(fencedOnlyDraft)
+    expect(decodeHtmlCharacterReferences(stripped)).not.toContain(
+      "https://img.test/post/a.png"
+    )
   })
 })

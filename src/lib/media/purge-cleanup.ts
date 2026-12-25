@@ -58,18 +58,39 @@ export function isPrismaRecordNotFound(error: unknown): boolean {
   )
 }
 
-function isRetryableTransactionConflict(error: unknown): boolean {
+export function isRetryableTransactionConflict(error: unknown): boolean {
   if (!error || typeof error !== "object") return false
-  const record = error as { code?: unknown; cause?: unknown }
-  if (
-    record.code === "P2034" ||
-    record.code === "40P01" ||
-    record.code === "40001"
-  ) {
-    return true
-  }
-  if (record.cause && record.cause !== error) {
-    return isRetryableTransactionConflict(record.cause)
+  const seen = new Set<unknown>()
+  const queue: unknown[] = [error]
+  while (queue.length > 0) {
+    const current = queue.shift()
+    if (!current || typeof current !== "object" || seen.has(current)) {
+      continue
+    }
+    seen.add(current)
+    const rec = current as Record<string, unknown>
+    const code = rec.code
+    const originalCode = rec.originalCode
+    const kind = rec.kind
+    if (
+      code === "P2034" ||
+      code === "40P01" ||
+      code === "40001" ||
+      originalCode === "40P01" ||
+      originalCode === "40001" ||
+      kind === "TransactionWriteConflict"
+    ) {
+      return true
+    }
+    if (rec.meta && typeof rec.meta === "object") {
+      queue.push(rec.meta)
+    }
+    if (rec.driverAdapterError && typeof rec.driverAdapterError === "object") {
+      queue.push(rec.driverAdapterError)
+    }
+    if (rec.cause && typeof rec.cause === "object") {
+      queue.push(rec.cause)
+    }
   }
   return false
 }
@@ -134,14 +155,22 @@ export async function finalizeRemotePurgedAsset(input: {
   claimTime: Date | null
   editorUserId: string | null
   cachePurged?: boolean | null
+  requirePendingReferences?: boolean
 }): Promise<{
   assetId: string
   status: "DELETED"
   affectedArticleCount: number
   cachePurged?: boolean | null
 }> {
-  const { id, asset, expectedVersion, claimTime, editorUserId, cachePurged } =
-    input
+  const {
+    id,
+    asset,
+    expectedVersion,
+    claimTime,
+    editorUserId,
+    cachePurged,
+    requirePendingReferences,
+  } = input
   const maxAttempts = 4
   const canonicalUrl = canonicalizeAssetUrl(asset.publicUrl)
   const urlCandidates = buildCanonicalUrlCandidates(asset.publicUrl)
@@ -161,17 +190,18 @@ export async function finalizeRemotePurgedAsset(input: {
           $executeRaw?: Prisma.TransactionClient["$executeRaw"]
         }
 
-        // Acquire the same locks used by reference-sync / sync-media-references
-        // BEFORE reading either reference table so no concurrent conversion can
-        // cross between the two queries.
-        if (typeof txWithOptional.$queryRaw === "function") {
-          await txWithOptional.$queryRaw(
-            Prisma.sql`SELECT "id" FROM "MediaAsset" WHERE "id" = ${id} FOR UPDATE`
-          )
-        }
+        // Acquire locks in the EXACT same global order as upsertProjectedMediaAsset
+        // and PURGED sync: (1) URL advisory lock FIRST, (2) MediaAsset FOR UPDATE
+        // SECOND — eliminating lock-order deadlocks with concurrent sync projections
+        // while serializing against sync-media-references conversions.
         if (canonicalUrl && typeof txWithOptional.$executeRaw === "function") {
           await txWithOptional.$executeRaw(
             Prisma.sql`SELECT pg_advisory_xact_lock(hashtext('media-url:' || ${canonicalUrl}))`
+          )
+        }
+        if (typeof txWithOptional.$queryRaw === "function") {
+          await txWithOptional.$queryRaw(
+            Prisma.sql`SELECT "id" FROM "MediaAsset" WHERE "id" = ${id} FOR UPDATE`
           )
         }
 
@@ -220,6 +250,14 @@ export async function finalizeRemotePurgedAsset(input: {
               articleById.set(extra.id, extra)
             }
           }
+        }
+
+        if (
+          requirePendingReferences &&
+          articleById.size === 0 &&
+          discoveredUnresolvedIds.size === 0
+        ) {
+          throw new Error("MEDIA_ASSET_NOT_RETRYABLE")
         }
 
         const rewritable: ArticleRewrite[] = []
