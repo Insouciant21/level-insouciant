@@ -45,7 +45,7 @@ export function validateImageFileMetadata(
     throw new Error("MEDIA_FILE_TOO_LARGE")
   }
 
-  if (!(input.mimeType in MIME_EXTENSIONS)) {
+  if (!Object.prototype.hasOwnProperty.call(MIME_EXTENSIONS, input.mimeType)) {
     throw new Error("INVALID_MEDIA_TYPE")
   }
 
@@ -139,7 +139,10 @@ export function extractSafeExtension(
   const trimmed = filename.trim()
   const dotIndex = trimmed.lastIndexOf(".")
   const ext = dotIndex > 0 ? trimmed.slice(dotIndex + 1).toLowerCase() : ""
-  if (ext in SAFE_EXTENSION_TO_MIME && MIME_EXTENSIONS[mimeType].includes(ext)) {
+  if (
+    Object.prototype.hasOwnProperty.call(SAFE_EXTENSION_TO_MIME, ext) &&
+    MIME_EXTENSIONS[mimeType].includes(ext)
+  ) {
     return ext
   }
   return MIME_EXTENSIONS[mimeType][0]

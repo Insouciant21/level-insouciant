@@ -5,13 +5,21 @@ import {
 
 export class UploadStreamError extends Error {
   readonly code: string
-  readonly status: number
+  readonly status: 400 | 409 | 500
+  readonly ambiguousR2State: boolean
+  readonly cleanupOnly: boolean
 
-  constructor(code: string, status: number) {
+  constructor(
+    code: string,
+    status: 400 | 409 | 500,
+    options?: { ambiguousR2State?: boolean; cleanupOnly?: boolean }
+  ) {
     super(code)
     this.name = "UploadStreamError"
     this.code = code
     this.status = status
+    this.ambiguousR2State = options?.ambiguousR2State ?? false
+    this.cleanupOnly = options?.cleanupOnly ?? false
   }
 }
 
@@ -19,12 +27,22 @@ export async function streamValidatedImageToR2(input: {
   body: ReadableStream<Uint8Array> | null
   bucket: R2Bucket
   objectKey: string
+  assetId: string
+  sessionId: string
   expectedSize: number
   expectedMime: AcceptedImageMime
   cacheControl: string
 }): Promise<{ etag: string; sizeBytes: number }> {
-  const { body, bucket, objectKey, expectedSize, expectedMime, cacheControl } =
-    input
+  const {
+    body,
+    bucket,
+    objectKey,
+    assetId,
+    sessionId,
+    expectedSize,
+    expectedMime,
+    cacheControl,
+  } = input
 
   if (!body || expectedSize <= 0) {
     throw new UploadStreamError("INVALID_MEDIA_FILE", 400)
@@ -47,7 +65,7 @@ export async function streamValidatedImageToR2(input: {
   } catch (error) {
     if (error instanceof UploadStreamError) throw error
     await reader.cancel().catch(() => undefined)
-    throw new UploadStreamError("INVALID_MEDIA_FILE", 400)
+    throw new UploadStreamError("MEDIA_UPLOAD_SIZE_MISMATCH", 400)
   }
 
   try {
@@ -63,37 +81,166 @@ export async function streamValidatedImageToR2(input: {
       contentType: expectedMime,
       cacheControl,
     },
+    customMetadata: {
+      assetId,
+      sessionId,
+    },
   }
 
-  // Tiny images (<= 64 bytes) do not need FixedLengthStream piping.
   if (expectedSize === header.byteLength) {
-    const trailing = await reader.read(new Uint8Array(1))
-    if (!trailing.done && trailing.value && trailing.value.byteLength > 0) {
+    try {
+      const trailing = await reader.read(new Uint8Array(1))
+      if (!trailing.done && trailing.value && trailing.value.byteLength > 0) {
+        await reader.cancel().catch(() => undefined)
+        throw new UploadStreamError("MEDIA_UPLOAD_SIZE_MISMATCH", 400)
+      }
+    } catch (error) {
+      if (error instanceof UploadStreamError) throw error
       await reader.cancel().catch(() => undefined)
       throw new UploadStreamError("MEDIA_UPLOAD_SIZE_MISMATCH", 400)
     }
     reader.releaseLock()
 
-    const object = await bucket.put(objectKey, header, putOptions)
-    if (!object) {
-      throw new UploadStreamError("MEDIA_UPLOAD_CONFLICT", 409)
+    try {
+      const object = await bucket.put(objectKey, header, putOptions)
+      if (!object) {
+        throw new UploadStreamError("MEDIA_UPLOAD_CONFLICT", 409)
+      }
+      return { etag: object.etag, sizeBytes: object.size }
+    } catch (error) {
+      if (error instanceof UploadStreamError) throw error
+      throw new UploadStreamError("MEDIA_REQUEST_FAILED", 500, {
+        ambiguousR2State: true,
+      })
     }
-    return { etag: object.etag, sizeBytes: object.size }
   }
 
   reader.releaseLock()
 
   const fixed = new FixedLengthStream(expectedSize)
-  const putPromise = bucket.put(objectKey, fixed.readable, putOptions)
+  const abortController = new AbortController()
+  let activeWriter: WritableStreamDefaultWriter<Uint8Array> | null = null
+  let forwardedBytes = header.byteLength
+  let heldTailByte: Uint8Array | null = null
+  let upstreamEndedNormally = false
+  let upstreamErroredBeforeSize = false
+  let downstreamErrored = false
+  let sizeExceeded = false
+  let putRejectedBeforeUpstreamEnd = false
+
+  // Hold the final 1 byte until EOF (flush) so a delayed oversized trailing chunk
+  // can NEVER allow R2 to commit a full expectedSize object before rejection.
+  const byteCounter = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      if (chunk.byteLength === 0) return
+      forwardedBytes += chunk.byteLength
+      if (forwardedBytes > expectedSize) {
+        sizeExceeded = true
+        heldTailByte = null
+        controller.error(
+          new UploadStreamError("MEDIA_UPLOAD_SIZE_MISMATCH", 400)
+        )
+        return
+      }
+      if (forwardedBytes === expectedSize) {
+        heldTailByte = chunk.slice(chunk.byteLength - 1)
+        if (chunk.byteLength > 1) {
+          controller.enqueue(chunk.subarray(0, chunk.byteLength - 1))
+        }
+        return
+      }
+      controller.enqueue(chunk)
+    },
+    flush(controller) {
+      upstreamEndedNormally = true
+      if (heldTailByte) {
+        const tail = heldTailByte
+        heldTailByte = null
+        controller.enqueue(tail)
+      }
+    },
+  })
+
+  const putPromise = bucket
+    .put(objectKey, fixed.readable, putOptions)
+    .catch((err) => {
+      if (
+        !upstreamEndedNormally &&
+        !upstreamErroredBeforeSize &&
+        !sizeExceeded
+      ) {
+        putRejectedBeforeUpstreamEnd = true
+      }
+      abortController.abort(err)
+      void activeWriter?.abort(err).catch(() => undefined)
+      void fixed.readable.cancel(err).catch(() => undefined)
+      throw err
+    })
 
   const forward = async () => {
+    if (abortController.signal.aborted) {
+      await body.cancel(abortController.signal.reason).catch(() => undefined)
+      throw abortController.signal.reason
+    }
     const writer = fixed.writable.getWriter()
+    activeWriter = writer
     try {
       await writer.write(header)
+    } catch (err) {
+      await writer.abort(err).catch(() => undefined)
+      await body.cancel(err).catch(() => undefined)
+      throw err
     } finally {
+      activeWriter = null
       writer.releaseLock()
     }
-    await body.pipeTo(fixed.writable)
+    if (abortController.signal.aborted) {
+      await body.cancel(abortController.signal.reason).catch(() => undefined)
+      await fixed.writable
+        .abort(abortController.signal.reason)
+        .catch(() => undefined)
+      throw abortController.signal.reason
+    }
+
+    // Split into two pipeTo hops with preventAbort on the upstream hop so a
+    // client-side source error rejects upstreamHop FIRST (before byteCounter
+    // aborts fixed.writable and causes bucket.put() to reject).
+    const upstreamHop = body
+      .pipeTo(byteCounter.writable, {
+        preventAbort: true,
+        signal: abortController.signal,
+      })
+      .catch((err) => {
+        if (
+          !abortController.signal.aborted &&
+          !downstreamErrored &&
+          !sizeExceeded &&
+          !upstreamEndedNormally
+        ) {
+          upstreamErroredBeforeSize = true
+        }
+        void byteCounter.writable.abort(err).catch(() => undefined)
+        void fixed.writable.abort(err).catch(() => undefined)
+        throw err
+      })
+
+    const downstreamHop = byteCounter.readable
+      .pipeTo(fixed.writable, { signal: abortController.signal })
+      .catch((err) => {
+        if (!upstreamErroredBeforeSize && !sizeExceeded) {
+          downstreamErrored = true
+          abortController.abort(err)
+        }
+        void fixed.writable.abort(err).catch(() => undefined)
+        throw err
+      })
+
+    const [upRes, downRes] = await Promise.allSettled([
+      upstreamHop,
+      downstreamHop,
+    ])
+    if (upRes.status === "rejected") throw upRes.reason
+    if (downRes.status === "rejected") throw downRes.reason
   }
 
   const [putResult, forwardResult] = await Promise.allSettled([
@@ -101,34 +248,59 @@ export async function streamValidatedImageToR2(input: {
     forward(),
   ])
 
-  if (forwardResult.status === "rejected") {
-    // Ensure R2 doesn't keep partial state; clean up best-effort if put also resolved.
+  // 1. Oversized stream or short stream (normal EOF or client-side source error before expectedSize) -> 400.
+  if (
+    sizeExceeded ||
+    upstreamErroredBeforeSize ||
+    (upstreamEndedNormally && forwardedBytes !== expectedSize)
+  ) {
+    let cleanupFailed = false
     if (putResult.status === "fulfilled" && putResult.value) {
-      await bucket.delete(objectKey).catch(() => undefined)
+      try {
+        await bucket.delete(objectKey)
+      } catch {
+        cleanupFailed = true
+      }
     }
-    const msg =
-      forwardResult.reason instanceof Error
-        ? forwardResult.reason.message
-        : ""
-    if (
-      msg.includes("length") ||
-      msg.includes("expected") ||
-      msg.includes("short") ||
-      msg.includes("FixedLengthStream")
-    ) {
-      throw new UploadStreamError("MEDIA_UPLOAD_SIZE_MISMATCH", 400)
+    throw new UploadStreamError("MEDIA_UPLOAD_SIZE_MISMATCH", 400, {
+      ambiguousR2State: cleanupFailed,
+      cleanupOnly: cleanupFailed,
+    })
+  }
+
+  // 2. All expected bytes were forwarded cleanly: any R2 rejection (e.g. lost ack / JSON parse error)
+  //    is strictly an ambiguous storage/transport error (500, reconcilable).
+  if (forwardedBytes === expectedSize && forwardResult.status === "fulfilled") {
+    if (putResult.status === "rejected") {
+      throw new UploadStreamError("MEDIA_REQUEST_FAILED", 500, {
+        ambiguousR2State: true,
+      })
     }
-    throw new UploadStreamError("INVALID_MEDIA_FILE", 400)
+    const object = putResult.value
+    if (!object) {
+      throw new UploadStreamError("MEDIA_UPLOAD_CONFLICT", 409)
+    }
+    return { etag: object.etag, sizeBytes: object.size }
   }
 
-  if (putResult.status === "rejected") {
-    throw putResult.reason
+  // 3. Storage rejected early while client was still streaming -> 500 ambiguous.
+  if (putRejectedBeforeUpstreamEnd || putResult.status === "rejected") {
+    throw new UploadStreamError("MEDIA_REQUEST_FAILED", 500, {
+      ambiguousR2State: true,
+    })
   }
 
-  const object = putResult.value
-  if (!object) {
-    throw new UploadStreamError("MEDIA_UPLOAD_CONFLICT", 409)
+  // 4. Fallback client stream abort before expectedSize -> 400.
+  let cleanupFailed = false
+  if (putResult.status === "fulfilled" && putResult.value) {
+    try {
+      await bucket.delete(objectKey)
+    } catch {
+      cleanupFailed = true
+    }
   }
-
-  return { etag: object.etag, sizeBytes: object.size }
+  throw new UploadStreamError("INVALID_MEDIA_FILE", 400, {
+    ambiguousR2State: cleanupFailed,
+    cleanupOnly: cleanupFailed,
+  })
 }

@@ -44,10 +44,12 @@ export type CreateUploadSessionInput = {
 async function parseJsonResponse<T>(response: Response): Promise<T> {
   const text = await response.text()
   let payload: unknown = null
+  let parsedOk = false
 
   if (text) {
     try {
       payload = JSON.parse(text)
+      parsedOk = true
     } catch {
       payload = null
     }
@@ -65,6 +67,10 @@ async function parseJsonResponse<T>(response: Response): Promise<T> {
           : "MEDIA_REQUEST_FAILED"
 
     throw new MediaServiceError(code, response.status)
+  }
+
+  if (!parsedOk) {
+    throw new MediaServiceError("MEDIA_REQUEST_FAILED", response.status)
   }
 
   return payload as T

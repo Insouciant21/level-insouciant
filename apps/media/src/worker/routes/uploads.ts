@@ -1,19 +1,23 @@
 import { Hono, type Context } from "hono"
 import {
   buildPublicUrl,
-  MAX_MEDIA_FILE_SIZE,
   normalizeSearchText,
-  validateImageFileMetadata,
   type AcceptedImageMime,
   type MediaAssetDto,
 } from "@level-insouciant/media-client"
 
 import {
+  canReadUploadSession,
+  createUploadSessionInDb,
+  isPlainObject,
+  MediaAppError,
+} from "../asset-service"
+import {
   authenticateBearerToken,
   requireAnyScope,
   type AppVariables,
 } from "../auth"
-import { createId, createObjectKey, generateToken, sha256Hex } from "../crypto"
+import { sha256Hex } from "../crypto"
 import {
   buildInsertEventStmt,
   toAssetDto,
@@ -24,8 +28,8 @@ import {
 import { getAllowedOrigins, getCacheControl, type Env } from "../env"
 import { streamValidatedImageToR2, UploadStreamError } from "../upload-stream"
 
-const UPLOAD_TTL_MS = 5 * 60 * 1000
 const UPLOAD_BEARER_PATTERN = /^Bearer\s+(up_[A-Za-z0-9_-]{32,128})$/
+const ACTIVE_UPLOAD_LEASE_MS = 10 * 60 * 1000
 
 function applyUploadCors(
   c: Context<{ Bindings: Env; Variables: AppVariables }>
@@ -71,199 +75,89 @@ export function createUploadRoutes() {
     requireAnyScope("uploads:delegate", "assets:upload"),
     async (c) => {
       const principal = c.get("principal")!
-      let body: Record<string, unknown>
+      let rawBody: unknown
 
       try {
-        body = (await c.req.json()) as Record<string, unknown>
+        rawBody = await c.req.json()
       } catch {
         return c.json({ error: "INVALID_MEDIA_FILE" }, 400)
       }
 
-      const filename =
-        typeof body.filename === "string" ? body.filename.trim() : ""
-      const displayNameRaw =
-        typeof body.displayName === "string" ? body.displayName.trim() : ""
-      const mimeTypeRaw =
-        typeof body.mimeType === "string" ? body.mimeType.trim() : ""
-      const sizeBytes =
-        typeof body.sizeBytes === "number" ? body.sizeBytes : Number.NaN
-
-      if (!filename || filename.length > 255) {
+      if (!isPlainObject(rawBody)) {
         return c.json({ error: "INVALID_MEDIA_FILE" }, 400)
       }
 
-      let mimeType: AcceptedImageMime
       try {
-        mimeType = validateImageFileMetadata(
-          { filename, mimeType: mimeTypeRaw, sizeBytes },
-          MAX_MEDIA_FILE_SIZE
-        )
+        const rotateToken = c.req.header("X-Rotate-Upload-Token") === "1"
+        const { session, created } = await createUploadSessionInDb(c.env, {
+          filename: typeof rawBody.filename === "string" ? rawBody.filename : "",
+          displayName:
+            typeof rawBody.displayName === "string"
+              ? rawBody.displayName
+              : undefined,
+          mimeType: typeof rawBody.mimeType === "string" ? rawBody.mimeType : "",
+          sizeBytes:
+            typeof rawBody.sizeBytes === "number"
+              ? rawBody.sizeBytes
+              : Number.NaN,
+          createdBy: principal.tokenId,
+          originUrl: new URL(c.req.url).origin,
+          idempotencyKey: c.req.header("Idempotency-Key"),
+          rotateToken,
+        })
+        return c.json({ data: session }, created ? 201 : 200)
       } catch (error) {
-        const code =
-          error instanceof Error ? error.message : "INVALID_MEDIA_FILE"
-        return c.json({ error: code }, 400)
-      }
-
-      const displayName = (displayNameRaw || filename).slice(0, 200)
-      const idempotencyKey =
-        c.req.header("Idempotency-Key")?.trim().slice(0, 128) || null
-      const originUrl = new URL(c.req.url).origin
-
-      if (idempotencyKey) {
-        const existing = await c.env.DB.prepare(
-          `SELECT * FROM upload_sessions
-           WHERE created_by = ? AND idempotency_key = ?
-           LIMIT 1`
-        )
-          .bind(principal.tokenId, idempotencyKey)
-          .first<UploadSessionRow>()
-
-        if (existing) {
-          if (
-            existing.original_filename !== filename ||
-            existing.mime_type !== mimeType ||
-            existing.expected_size !== sizeBytes
-          ) {
-            return c.json({ error: "MEDIA_UPLOAD_CONFLICT" }, 409)
-          }
-
-          let asset: MediaAssetDto | null = null
-          if (existing.status === "COMPLETED") {
-            const assetRow = await c.env.DB.prepare(
-              `SELECT * FROM assets WHERE id = ?`
-            )
-              .bind(existing.asset_id)
-              .first<AssetRow>()
-            asset = assetRow ? toAssetDto(assetRow) : null
-          }
-
-          // Re-issue a fresh upload token if the session is still PENDING and unexpired.
-          if (
-            existing.status === "PENDING" &&
-            existing.expires_at > new Date().toISOString()
-          ) {
-            const freshToken = generateToken("up")
-            const freshDigest = await sha256Hex(freshToken.secret)
-            await c.env.DB.prepare(
-              `UPDATE upload_sessions
-               SET token_digest = ?, updated_at = ?
-               WHERE id = ? AND status = 'PENDING'`
-            )
-              .bind(freshDigest, new Date().toISOString(), existing.id)
-              .run()
-
-            return c.json(
-              {
-                data: toUploadSessionDto(existing, originUrl, {
-                  uploadToken: freshToken.secret,
-                  asset,
-                }),
-              },
-              200
-            )
-          }
-
-          return c.json(
-            {
-              data: toUploadSessionDto(existing, originUrl, { asset }),
-            },
-            200
-          )
+        if (error instanceof MediaAppError) {
+          return c.json({ error: error.code }, error.status)
         }
+        return c.json({ error: "MEDIA_REQUEST_FAILED" }, 500)
       }
-
-      const now = new Date()
-      const nowIso = now.toISOString()
-      const expiresAt = new Date(now.getTime() + UPLOAD_TTL_MS).toISOString()
-      const uploadId = createId()
-      const assetId = createId()
-      const objectKey = createObjectKey(filename, mimeType, now)
-      const { secret: uploadToken } = generateToken("up")
-      const tokenDigest = await sha256Hex(uploadToken)
-
-      await c.env.DB.prepare(
-        `INSERT INTO upload_sessions (
-          id, token_digest, asset_id, object_key, original_filename,
-          display_name, mime_type, expected_size, idempotency_key,
-          created_by, status, expires_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)`
-      )
-        .bind(
-          uploadId,
-          tokenDigest,
-          assetId,
-          objectKey,
-          filename,
-          displayName,
-          mimeType,
-          sizeBytes,
-          idempotencyKey,
-          principal.tokenId,
-          expiresAt,
-          nowIso,
-          nowIso
-        )
-        .run()
-
-      const createdRow: UploadSessionRow = {
-        id: uploadId,
-        token_digest: tokenDigest,
-        asset_id: assetId,
-        object_key: objectKey,
-        original_filename: filename,
-        display_name: displayName,
-        mime_type: mimeType,
-        expected_size: sizeBytes,
-        idempotency_key: idempotencyKey,
-        created_by: principal.tokenId,
-        status: "PENDING",
-        error_code: null,
-        expires_at: expiresAt,
-        created_at: nowIso,
-        updated_at: nowIso,
-      }
-
-      return c.json(
-        {
-          data: toUploadSessionDto(createdRow, originUrl, {
-            uploadToken,
-            asset: null,
-          }),
-        },
-        201
-      )
     }
   )
 
   router.get("/api/v1/uploads/:id", async (c) => {
     applyUploadCors(c)
-    const uploadId = c.req.param("id")
+    const uploadId = c.req.param("id") ?? ""
     const session = await c.env.DB.prepare(
       `SELECT * FROM upload_sessions WHERE id = ?`
     )
       .bind(uploadId)
       .first<UploadSessionRow>()
 
-    // Authenticate either via API token (uploads:delegate / assets:read) or matching upload token.
     const apiPrincipal = await authenticateBearerToken(c)
-    let authorized = Boolean(
-      apiPrincipal &&
-        (apiPrincipal.scopes.has("uploads:delegate") ||
-          apiPrincipal.scopes.has("assets:read"))
-    )
+    let authorized = false
 
-    if (!authorized) {
+    if (apiPrincipal) {
+      if (!session) {
+        if (
+          apiPrincipal.scopes.has("assets:read") ||
+          apiPrincipal.scopes.has("uploads:delegate") ||
+          apiPrincipal.scopes.has("assets:upload")
+        ) {
+          return c.json({ error: "MEDIA_UPLOAD_NOT_FOUND" }, 404)
+        }
+        return c.json({ error: "FORBIDDEN" }, 403)
+      }
+      authorized = canReadUploadSession(apiPrincipal, session)
+    } else {
       const uploadToken = extractUploadToken(c.req.raw)
       if (uploadToken && session) {
         const digest = await sha256Hex(uploadToken)
+        const nowIso = new Date().toISOString()
         if (digest === session.token_digest) {
+          if (session.expires_at <= nowIso) {
+            return c.json({ error: "MEDIA_UPLOAD_EXPIRED" }, 410)
+          }
           authorized = true
         }
       }
     }
 
     if (!authorized) {
-      return c.json({ error: apiPrincipal ? "FORBIDDEN" : "AUTH_REQUIRED" }, apiPrincipal ? 403 : 401)
+      return c.json(
+        { error: apiPrincipal ? "FORBIDDEN" : "AUTH_REQUIRED" },
+        apiPrincipal ? 403 : 401
+      )
     }
 
     if (!session) {
@@ -286,7 +180,7 @@ export function createUploadRoutes() {
 
   router.put("/api/v1/uploads/:id", async (c) => {
     applyUploadCors(c)
-    const uploadId = c.req.param("id")
+    const uploadId = c.req.param("id") ?? ""
     const uploadToken = extractUploadToken(c.req.raw)
     if (!uploadToken) {
       return c.json({ error: "AUTH_REQUIRED" }, 401)
@@ -308,31 +202,46 @@ export function createUploadRoutes() {
       return c.json({ error: "MEDIA_UPLOAD_SIZE_MISMATCH" }, 411)
     }
     const contentLength = Number(contentLengthHeader)
-    if (!Number.isInteger(contentLength) || contentLength !== session.expected_size) {
+    if (
+      !Number.isInteger(contentLength) ||
+      contentLength !== session.expected_size
+    ) {
       return c.json({ error: "MEDIA_UPLOAD_SIZE_MISMATCH" }, 400)
     }
 
-    const claimedContentType = c.req.header("Content-Type")?.split(";")[0]?.trim()
+    const claimedContentType = c.req
+      .header("Content-Type")
+      ?.split(";")[0]
+      ?.trim()
     if (claimedContentType && claimedContentType !== session.mime_type) {
       return c.json({ error: "INVALID_MEDIA_TYPE" }, 400)
     }
 
-    const nowIso = new Date().toISOString()
+    const now = new Date()
+    const nowIso = now.toISOString()
+    const leaseExpiresAt = new Date(
+      now.getTime() + ACTIVE_UPLOAD_LEASE_MS
+    ).toISOString()
+
+    // Bind token_digest and grant an active upload lease separate from start expiry.
     const claim = await c.env.DB.prepare(
       `UPDATE upload_sessions
-       SET status = 'UPLOADING', updated_at = ?
-       WHERE id = ? AND status = 'PENDING' AND expires_at > ?`
+       SET status = 'UPLOADING', lease_expires_at = ?, updated_at = ?
+       WHERE id = ? AND token_digest = ? AND status = 'PENDING' AND expires_at > ?`
     )
-      .bind(nowIso, session.id, nowIso)
+      .bind(leaseExpiresAt, nowIso, session.id, tokenDigest, nowIso)
       .run()
 
     if ((claim.meta?.changes ?? 0) === 0) {
       const latest = await c.env.DB.prepare(
-        `SELECT status, expires_at FROM upload_sessions WHERE id = ?`
+        `SELECT status, expires_at, token_digest FROM upload_sessions WHERE id = ?`
       )
         .bind(session.id)
-        .first<{ status: string; expires_at: string }>()
+        .first<{ status: string; expires_at: string; token_digest: string }>()
 
+      if (latest && latest.token_digest !== tokenDigest) {
+        return c.json({ error: "AUTH_REQUIRED" }, 401)
+      }
       if (latest && latest.expires_at <= nowIso && latest.status === "PENDING") {
         await c.env.DB.prepare(
           `UPDATE upload_sessions SET status = 'EXPIRED', updated_at = ? WHERE id = ? AND status = 'PENDING'`
@@ -350,28 +259,70 @@ export function createUploadRoutes() {
         body: c.req.raw.body,
         bucket: c.env.BUCKET,
         objectKey: session.object_key,
+        assetId: session.asset_id,
+        sessionId: session.id,
         expectedSize: session.expected_size,
         expectedMime: session.mime_type as AcceptedImageMime,
         cacheControl: getCacheControl(c.env),
       })
     } catch (error) {
-      const code =
-        error instanceof UploadStreamError
-          ? error.code
-          : "MEDIA_REQUEST_FAILED"
-      const status =
-        error instanceof UploadStreamError ? error.status : 500
+      const isStreamErr = error instanceof UploadStreamError
+      const code = isStreamErr ? error.code : "MEDIA_REQUEST_FAILED"
+      const status = isStreamErr ? error.status : 500
+      const ambiguous = isStreamErr ? error.ambiguousR2State : true
+      const cleanupOnly = isStreamErr ? error.cleanupOnly : false
 
-      await c.env.DB.prepare(
-        `UPDATE upload_sessions
-         SET status = 'FAILED', error_code = ?, updated_at = ?
-         WHERE id = ?`
-      )
-        .bind(code, new Date().toISOString(), session.id)
-        .run()
-        .catch(() => undefined)
+      if (cleanupOnly) {
+        const nowErr = new Date()
+        const nowErrIso = nowErr.toISOString()
+        const backoffIso = new Date(nowErr.getTime() + 2 * 60 * 1000).toISOString()
+        await c.env.DB.prepare(
+          `UPDATE upload_sessions
+           SET status = 'CLEANUP_PENDING', error_code = ?, lease_expires_at = ?, updated_at = ?
+           WHERE id = ? AND status IN ('UPLOADING', 'FAILED')`
+        )
+          .bind(code, backoffIso, nowErrIso, session.id)
+          .run()
+          .catch(() => undefined)
+      } else if (ambiguous) {
+        const nowErr = new Date()
+        const nowErrIso = nowErr.toISOString()
+        const recheckLeaseIso = new Date(
+          nowErr.getTime() + 2 * 60 * 1000
+        ).toISOString()
+        // Preserve a 2-minute recheck grace window; if cron already marked FAILED while PUT was in flight,
+        // promote to CLEANUP_PENDING so late-landing R2 objects cannot orphan.
+        const updated = await c.env.DB.prepare(
+          `UPDATE upload_sessions
+           SET error_code = ?, lease_expires_at = ?, updated_at = ?
+           WHERE id = ? AND status = 'UPLOADING'`
+        )
+          .bind(code, recheckLeaseIso, nowErrIso, session.id)
+          .run()
+          .catch(() => null)
 
-      return c.json({ error: code }, status as 400 | 409 | 500)
+        if ((updated?.meta?.changes ?? 0) === 0) {
+          await c.env.DB.prepare(
+            `UPDATE upload_sessions
+             SET status = 'CLEANUP_PENDING', error_code = ?, lease_expires_at = ?, updated_at = ?
+             WHERE id = ? AND status = 'FAILED'`
+          )
+            .bind(code, recheckLeaseIso, nowErrIso, session.id)
+            .run()
+            .catch(() => undefined)
+        }
+      } else {
+        await c.env.DB.prepare(
+          `UPDATE upload_sessions
+           SET status = 'FAILED', error_code = ?, updated_at = ?
+           WHERE id = ? AND status = 'UPLOADING'`
+        )
+          .bind(code, new Date().toISOString(), session.id)
+          .run()
+          .catch(() => undefined)
+      }
+
+      return c.json({ error: code }, status)
     }
 
     const completedAt = new Date().toISOString()
@@ -399,13 +350,20 @@ export function createUploadRoutes() {
     }
 
     try {
-      await c.env.DB.batch([
+      // Conditionally commit asset ONLY if this session is still in UPLOADING state.
+      const [sessionUpdateRes] = await c.env.DB.batch([
         c.env.DB.prepare(
-          `INSERT INTO assets (
+          `UPDATE upload_sessions
+           SET status = 'COMPLETED', error_code = NULL, updated_at = ?
+           WHERE id = ? AND status = 'UPLOADING'`
+        ).bind(completedAt, session.id),
+        c.env.DB.prepare(
+          `INSERT OR IGNORE INTO assets (
             id, display_name, object_key, public_url, original_filename,
             mime_type, size_bytes, etag, status, version, search_text,
             created_by, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1, ?, ?, ?, ?)`
+          ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1, ?, ?, ?, ?
+          WHERE changes() = 1`
         ).bind(
           asset.id,
           asset.displayName,
@@ -420,25 +378,83 @@ export function createUploadRoutes() {
           asset.createdAt,
           asset.updatedAt
         ),
-        c.env.DB.prepare(
-          `UPDATE upload_sessions
-           SET status = 'COMPLETED', error_code = NULL, updated_at = ?
-           WHERE id = ?`
-        ).bind(completedAt, session.id),
-        buildInsertEventStmt(c.env.DB, {
-          assetId: asset.id,
-          assetVersion: 1,
-          eventType: "CREATED",
-          payload: asset,
-          createdAt: completedAt,
-        }),
+        buildInsertEventStmt(
+          c.env.DB,
+          {
+            assetId: asset.id,
+            assetVersion: 1,
+            eventType: "CREATED",
+            payload: asset,
+            createdAt: completedAt,
+          },
+          { onlyIfUpdated: true }
+        ),
       ])
+
+      if ((sessionUpdateRes?.meta?.changes ?? 0) === 1) {
+        return c.json(
+          { data: { ...asset, url: asset.publicUrl }, url: asset.publicUrl },
+          201
+        )
+      }
+
+      // Session transitioned concurrently (e.g., cron recovered or timed it out).
+      const latestSession = await c.env.DB.prepare(
+        `SELECT status FROM upload_sessions WHERE id = ?`
+      )
+        .bind(session.id)
+        .first<{ status: string }>()
+
+      if (latestSession?.status === "COMPLETED") {
+        const committed = await c.env.DB.prepare(
+          `SELECT * FROM assets WHERE id = ?`
+        )
+          .bind(asset.id)
+          .first<AssetRow>()
+        if (committed) {
+          const dto = toAssetDto(committed)
+          return c.json(
+            { data: { ...dto, url: dto.publicUrl }, url: dto.publicUrl },
+            201
+          )
+        }
+      }
+
+      // Session was marked FAILED before PUT finished: clean up R2 object or schedule CLEANUP_PENDING.
+      let deleteOk = true
+      try {
+        await c.env.BUCKET.delete(session.object_key)
+      } catch {
+        deleteOk = false
+      }
+      if (!deleteOk) {
+        await c.env.DB.prepare(
+          `UPDATE upload_sessions SET status = 'CLEANUP_PENDING', updated_at = ? WHERE id = ? AND status != 'COMPLETED'`
+        )
+          .bind(new Date().toISOString(), session.id)
+          .run()
+          .catch(() => undefined)
+      }
+      return c.json({ error: "MEDIA_UPLOAD_CONFLICT" }, 409)
     } catch {
-      // Leave session in UPLOADING so scheduled reconciliation can recover from R2 head().
+      try {
+        const committed = await c.env.DB.prepare(
+          `SELECT * FROM assets WHERE id = ?`
+        )
+          .bind(asset.id)
+          .first<AssetRow>()
+        if (committed) {
+          const dto = toAssetDto(committed)
+          return c.json(
+            { data: { ...dto, url: dto.publicUrl }, url: dto.publicUrl },
+            201
+          )
+        }
+      } catch {
+        // Session stays UPLOADING for scheduled reconciliation.
+      }
       return c.json({ error: "MEDIA_REQUEST_FAILED" }, 500)
     }
-
-    return c.json({ data: { ...asset, url: asset.publicUrl }, url: asset.publicUrl }, 201)
   })
 
   return router

@@ -46,6 +46,14 @@ describe("image validation", () => {
         sizeBytes: 0,
       })
     ).toThrow("INVALID_MEDIA_FILE")
+
+    expect(() =>
+      validateImageFileMetadata({
+        filename: "proto.png",
+        mimeType: "toString",
+        sizeBytes: 128,
+      })
+    ).toThrow("INVALID_MEDIA_TYPE")
   })
 
   it("detects JPEG, PNG, GIF, and WebP magic bytes and rejects forged payloads", () => {
@@ -114,6 +122,19 @@ describe("upload scheduler", () => {
     expect(results).toEqual(["ok", "ok"])
     expect(maxActive).toBe(1)
   })
+
+  it("releases concurrency slot even when a scheduled task throws synchronously", async () => {
+    const MB = 1024 * 1024
+    const scheduler = createUploadScheduler()
+    const failing = scheduler.schedule(20 * MB, () => {
+      throw new Error("sync boom")
+    })
+    const following = scheduler.schedule(20 * MB, async () => "recovered")
+
+    await expect(failing).rejects.toThrow("sync boom")
+    await expect(following).resolves.toBe("recovered")
+    expect(scheduler.activeCount).toBe(0)
+  })
 })
 
 describe("media service client", () => {
@@ -152,6 +173,13 @@ describe("media service client", () => {
       name: "MediaServiceError",
       code: "MEDIA_ASSET_VERSION_CONFLICT",
       status: 409,
+    } satisfies Partial<MediaServiceError>)
+
+    mockFetch.mockResolvedValueOnce(new Response("<html>ok</html>", { status: 200 }))
+    await expect(client.health()).rejects.toMatchObject({
+      name: "MediaServiceError",
+      code: "MEDIA_REQUEST_FAILED",
+      status: 200,
     } satisfies Partial<MediaServiceError>)
   })
 })

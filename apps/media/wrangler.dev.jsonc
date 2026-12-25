@@ -1,0 +1,42 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "level-insouciant-media-local",
+  "main": "src/worker/dev-index.ts",
+  "compatibility_date": "2026-04-01",
+  "dev": {
+    "ip": "127.0.0.1",
+    "port": 8787
+  },
+  "assets": {
+    "directory": "./dist/web",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": [
+      "/api/*",
+      "/admin-api/*",
+      "/mcp",
+      "/mcp/*",
+      "/local-r2/*"
+    ]
+  },
+  "vars": {
+    "PUBLIC_BASE_URL": "http://127.0.0.1:8787/local-r2",
+    "PURGE_POLICY": "standalone",
+    "ALLOWED_ORIGINS": "http://127.0.0.1:4321,http://localhost:4321,http://127.0.0.1:5173,http://localhost:5173",
+    "CACHE_CONTROL": "public, max-age=86400, s-maxage=31536000"
+  },
+  "r2_buckets": [
+    {
+      "binding": "BUCKET",
+      "bucket_name": "insouciant21-pic-local"
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "level-insouciant-media-local",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ]
+}

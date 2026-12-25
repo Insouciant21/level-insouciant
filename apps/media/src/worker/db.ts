@@ -29,6 +29,8 @@ export type AssetRow = {
   updated_at: string
   trashed_at: string | null
   deleted_at: string | null
+  claim_token?: string | null
+  purge_lease_expires_at?: string | null
 }
 
 export type TokenRow = {
@@ -57,6 +59,7 @@ export type UploadSessionRow = {
   status: string
   error_code: string | null
   expires_at: string
+  lease_expires_at?: string | null
   created_at: string
   updated_at: string
 }
