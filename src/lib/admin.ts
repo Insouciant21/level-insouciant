@@ -69,71 +69,9 @@ type CommentCountGroupRecord = CountGroupRecord & {
   status: CommentStatus
 }
 
-export const getDashboardOverview = cache(
-  async function getDashboardOverview(): Promise<DashboardOverview> {
-    const articles = await getManagedArticles()
-    const publishedCount = articles.filter((article) => !article.draft).length
-    const draftCount = articles.length - publishedCount
-    const tagsCount = new Set(articles.flatMap((article) => article.tags)).size
-
-    if (!process.env.DATABASE_URL) {
-      return {
-        publishedCount,
-        draftCount,
-        tagsCount,
-        totalViews: 0,
-        totalLikes: 0,
-        totalComments: 0,
-        hiddenComments: 0,
-        usersCount: 0,
-      }
-    }
-
-    const [totalViews, totalLikes, commentGroups, usersCount] =
-      await Promise.all([
-        prisma.pageView.count(),
-        prisma.articleLike.count(),
-        prisma.comment.groupBy({
-          by: ["status"],
-          _count: {
-            _all: true,
-          },
-        }),
-        prisma.user.count(),
-      ])
-    const totalComments =
-      commentGroups.find((entry) => entry.status === COMMENT_STATUS.APPROVED)
-        ?._count._all ?? 0
-    const hiddenComments =
-      commentGroups.find((entry) => entry.status === COMMENT_STATUS.HIDDEN)
-        ?._count._all ?? 0
-
-    return {
-      publishedCount,
-      draftCount,
-      tagsCount,
-      totalViews,
-      totalLikes,
-      totalComments,
-      hiddenComments,
-      usersCount,
-    }
-  }
-)
-
-export const getArticleStats = cache(async function getArticleStats(): Promise<
-  ArticleStatItem[]
-> {
-  const articles = await getManagedArticles()
-
+async function getMetricGroups() {
   if (!process.env.DATABASE_URL) {
-    return articles.map((article) => ({
-      ...article,
-      views: 0,
-      likes: 0,
-      comments: 0,
-      hiddenComments: 0,
-    }))
+    return { viewGroups: [], likeGroups: [], commentGroups: [] }
   }
 
   const [viewGroups, likeGroups, commentGroups]: [
@@ -161,6 +99,12 @@ export const getArticleStats = cache(async function getArticleStats(): Promise<
     }),
   ])
 
+  return { viewGroups, likeGroups, commentGroups }
+}
+
+const getArticleMetrics = cache(async function getArticleMetrics() {
+  const [articles, { viewGroups, likeGroups, commentGroups }] =
+    await Promise.all([getManagedArticles(), getMetricGroups()])
   const viewsMap = new Map(
     viewGroups.map((entry) => [entry.articleSlug, entry._count._all])
   )
@@ -178,20 +122,66 @@ export const getArticleStats = cache(async function getArticleStats(): Promise<
     }
   }
 
-  return articles
-    .map((article) => ({
-      ...article,
-      views: viewsMap.get(article.slug) ?? 0,
-      likes: likesMap.get(article.slug) ?? 0,
-      comments: approvedCommentsMap.get(article.slug) ?? 0,
-      hiddenComments: hiddenCommentsMap.get(article.slug) ?? 0,
-    }))
-    .sort(
+  const articleStats: ArticleStatItem[] = articles.map((article) => ({
+    ...article,
+    views: viewsMap.get(article.slug) ?? 0,
+    likes: likesMap.get(article.slug) ?? 0,
+    comments: approvedCommentsMap.get(article.slug) ?? 0,
+    hiddenComments: hiddenCommentsMap.get(article.slug) ?? 0,
+  }))
+  if (process.env.DATABASE_URL) {
+    articleStats.sort(
       (left, right) =>
         right.views - left.views ||
         right.likes - left.likes ||
         left.title.localeCompare(right.title)
     )
+  }
+
+  return {
+    articleStats,
+    viewsMap,
+    likesMap,
+    approvedCommentsMap,
+    hiddenCommentsMap,
+  }
+})
+
+export async function getArticleStats() {
+  return (await getArticleMetrics()).articleStats
+}
+
+function sumCounts(counts: Map<string, number>) {
+  let total = 0
+  for (const count of counts.values()) total += count
+  return total
+}
+
+export const getDashboardStats = cache(async function getDashboardStats() {
+  const [metrics, usersCount] = await Promise.all([
+    getArticleMetrics(),
+    process.env.DATABASE_URL ? prisma.user.count() : 0,
+  ])
+  const {
+    articleStats,
+    viewsMap,
+    likesMap,
+    approvedCommentsMap,
+    hiddenCommentsMap,
+  } = metrics
+  const draftCount = articleStats.filter((article) => article.draft).length
+  // Historical slugs still contribute to global counts after an article disappears.
+  const overview: DashboardOverview = {
+    publishedCount: articleStats.length - draftCount,
+    draftCount,
+    tagsCount: new Set(articleStats.flatMap((article) => article.tags)).size,
+    totalViews: sumCounts(viewsMap),
+    totalLikes: sumCounts(likesMap),
+    totalComments: sumCounts(approvedCommentsMap),
+    hiddenComments: sumCounts(hiddenCommentsMap),
+    usersCount,
+  }
+  return { overview, articleStats }
 })
 
 export const getAdminComments = cache(
