@@ -2,6 +2,9 @@ import type { Env } from "./env"
 
 const ZONE_ID_RE = /^[A-Za-z0-9_-]{16,64}$/
 const PURGE_TIMEOUT_MS = 8_000
+const INITIAL_RETRY_DELAY_MS = 5 * 60 * 1000
+const MAX_RETRY_DELAY_MS = 60 * 60 * 1000
+const MAX_CDN_PURGE_ATTEMPTS = 48
 
 /**
  * Best-effort Cloudflare Zone exact-URL CDN cache purge after R2 object deletion.
@@ -73,4 +76,131 @@ export async function purgeCdnCacheUrl(
       clearTimeout(timer)
     }
   }
+}
+
+export async function enqueueFailedCdnPurge(
+  env: Pick<Env, "DB">,
+  publicUrl: string,
+  now: Date = new Date()
+): Promise<void> {
+  const nowIso = now.toISOString()
+  const nextRetryIso = new Date(
+    now.getTime() + INITIAL_RETRY_DELAY_MS
+  ).toISOString()
+  await env.DB.prepare(
+    `INSERT INTO cdn_purge_queue (url, attempts, next_retry_at, created_at, updated_at)
+     VALUES (?, 0, ?, ?, ?)
+     ON CONFLICT(url) DO UPDATE SET
+       next_retry_at = excluded.next_retry_at,
+       updated_at = excluded.updated_at`
+  )
+    .bind(publicUrl, nextRetryIso, nowIso, nowIso)
+    .run()
+    .catch(() => undefined)
+}
+
+/**
+ * Runs best-effort exact-URL CDN cache purge and persists failed attempts in
+ * `cdn_purge_queue` so cron reconciliation retries them without touching the
+ * already-finalized R2 deletion, D1 DELETED tombstone, or PURGED event.
+ */
+export async function purgeCdnCacheUrlWithRetryQueue(
+  env: Pick<Env, "DB" | "CF_ZONE_ID" | "CF_CACHE_PURGE_TOKEN">,
+  publicUrl: string,
+  now: Date = new Date(),
+  options?: {
+    fetch?: typeof globalThis.fetch
+    timeoutMs?: number
+  }
+): Promise<boolean | null> {
+  const result = await purgeCdnCacheUrl(env, publicUrl, options)
+  if (result === false) {
+    await enqueueFailedCdnPurge(env, publicUrl, now)
+  } else if (result === true) {
+    await env.DB.prepare(`DELETE FROM cdn_purge_queue WHERE url = ?`)
+      .bind(publicUrl)
+      .run()
+      .catch(() => undefined)
+  }
+  return result
+}
+
+type CdnPurgeQueueRow = {
+  url: string
+  attempts: number
+}
+
+export async function retryQueuedCdnPurges(
+  env: Pick<Env, "DB" | "CF_ZONE_ID" | "CF_CACHE_PURGE_TOKEN">,
+  now: Date = new Date(),
+  options?: {
+    fetch?: typeof globalThis.fetch
+    timeoutMs?: number
+  }
+): Promise<number> {
+  if (!env.CF_ZONE_ID?.trim() || !env.CF_CACHE_PURGE_TOKEN?.trim()) {
+    return 0
+  }
+
+  const nowIso = now.toISOString()
+  let rows: CdnPurgeQueueRow[] = []
+  try {
+    const res = await env.DB.prepare(
+      `SELECT url, attempts FROM cdn_purge_queue
+       WHERE next_retry_at <= ?
+       ORDER BY next_retry_at ASC
+       LIMIT 25`
+    )
+      .bind(nowIso)
+      .all<CdnPurgeQueueRow>()
+    rows = res.results ?? []
+  } catch {
+    return 0
+  }
+
+  let succeeded = 0
+  const CONCURRENCY = 5
+  for (let i = 0; i < rows.length; i += CONCURRENCY) {
+    const slice = rows.slice(i, i + CONCURRENCY)
+    const outcomes = await Promise.all(
+      slice.map(async (row) => {
+        const result = await purgeCdnCacheUrl(env, row.url, options)
+        return { row, result }
+      })
+    )
+
+    for (const { row, result } of outcomes) {
+      if (result === true) {
+        await env.DB.prepare(`DELETE FROM cdn_purge_queue WHERE url = ?`)
+          .bind(row.url)
+          .run()
+          .catch(() => undefined)
+        succeeded += 1
+      } else if (result === false) {
+        const nextAttempts = row.attempts + 1
+        if (nextAttempts >= MAX_CDN_PURGE_ATTEMPTS) {
+          await env.DB.prepare(`DELETE FROM cdn_purge_queue WHERE url = ?`)
+            .bind(row.url)
+            .run()
+            .catch(() => undefined)
+        } else {
+          const delayMs = Math.min(
+            MAX_RETRY_DELAY_MS,
+            INITIAL_RETRY_DELAY_MS * 2 ** Math.min(row.attempts, 4)
+          )
+          const nextRetryIso = new Date(now.getTime() + delayMs).toISOString()
+          await env.DB.prepare(
+            `UPDATE cdn_purge_queue
+             SET attempts = ?, next_retry_at = ?, updated_at = ?
+             WHERE url = ?`
+          )
+            .bind(nextAttempts, nextRetryIso, nowIso, row.url)
+            .run()
+            .catch(() => undefined)
+        }
+      }
+    }
+  }
+
+  return succeeded
 }

@@ -11,7 +11,7 @@ import {
 } from "@level-insouciant/media-client"
 
 import type { TokenPrincipal } from "./auth"
-import { purgeCdnCacheUrl } from "./cdn-purge"
+import { purgeCdnCacheUrlWithRetryQueue } from "./cdn-purge"
 import { createId, createObjectKey, generateToken, sha256Hex } from "./crypto"
 import {
   buildInsertEventStmt,
@@ -847,7 +847,10 @@ export async function purgeAssetInDb(
     ])
 
     if ((finalizeRes?.meta?.changes ?? 0) === 1) {
-      const cachePurged = await purgeCdnCacheUrl(env, existing.public_url)
+      const cachePurged = await purgeCdnCacheUrlWithRetryQueue(
+        env,
+        existing.public_url
+      )
       return { assetId: id, status: "DELETED", cachePurged }
     }
 
@@ -856,7 +859,10 @@ export async function purgeAssetInDb(
       .bind(id)
       .first<{ status: string }>()
     if (latest?.status === "DELETED") {
-      const cachePurged = await purgeCdnCacheUrl(env, existing.public_url)
+      const cachePurged = await purgeCdnCacheUrlWithRetryQueue(
+        env,
+        existing.public_url
+      )
       return { assetId: id, status: "DELETED", cachePurged }
     }
     throw new MediaAppError("MEDIA_REQUEST_FAILED", 500)
@@ -869,7 +875,10 @@ export async function purgeAssetInDb(
         .bind(id)
         .first<{ status: string }>()
       if (check?.status === "DELETED") {
-        const cachePurged = await purgeCdnCacheUrl(env, existing.public_url)
+        const cachePurged = await purgeCdnCacheUrlWithRetryQueue(
+          env,
+          existing.public_url
+        )
         return { assetId: id, status: "DELETED", cachePurged }
       }
       // Keep status = 'PURGING' with expired lease so cron and retries both finalize it cleanly.

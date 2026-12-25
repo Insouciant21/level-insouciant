@@ -26,7 +26,7 @@
 ## 生产切流与旧 R2 写凭据收缩清单
 
 1. **前置数据库迁移（不停机预备）**：
-   - 应用生产 D1 迁移 `0001_init.sql`、`0002_leases.sql`。
+   - 应用生产 D1 迁移 `0001_init.sql`、`0002_leases.sql`、`0003_cdn_purge_queue.sql`。
    - 在博客 PostgreSQL 应用 Prisma 迁移 `20261225_remote_media_projection`（确保 `MediaAssetStatus.TRASHED` 枚举与 `Article.mediaReferencesIncomplete` 列已就绪）。
    - 保持生产 Worker **暂不配置 `PROTECTED_PURGE_TOKEN_IDS`**（受保护永久删除处于禁用状态）。
    - （可选预热）可先运行一次 `apps/media/scripts/migrate-from-pg.mjs` 导入历史存量资产，以缩短维护切换窗口。
@@ -40,7 +40,7 @@
 4. **启动新版博客远程模式（永久删除仍保持禁用）**：
    - 将博客升级至本版本镜像，并在博客 `.env` 中设置 `MEDIA_BACKEND="remote"`、`MEDIA_SERVICE_URL="https://media.moeblue.top"`、`MEDIA_SERVICE_TOKEN="<blog-server-prod token>"` 启动 `web` 容器。
 5. **执行新版存量文章引用重建并核对（开放永久删除前必须执行）**：
-   - 旧版扫描器不会为 JSX 表达式图片（如 `<img src={"..."} />`、`<MdxBodyImage />`、`srcSet`、嵌套表达式、模板插值等）建立 `ArticleMediaReference`。在旧版写入全部退出并完成步骤 4 切换后，必须使用本版本脚本对存量文章执行一次全量引用重建。
+   - 旧版扫描器不会为字面量 JSX 图片标签（如 `<img src="..." />`、`<MdxBodyImage />`、`<source srcSet="..." />`）或引用式图片建立 `ArticleMediaReference`。在旧版写入全部退出并完成步骤 4 切换后，必须使用本版本脚本对存量文章执行一次全量引用重建。
    - 注意：生产精简镜像（`Dockerfile` 的 `runner` 阶段）**不包含 `scripts/` 目录**。请在具备完整仓库依赖并已执行 `pnpm prisma generate` 的环境（如宿主机仓库检出目录，或构建阶段临时容器）注入生产 `DATABASE_URL` 后执行：
      ```bash
      pnpm prisma generate && DATABASE_URL="<prod_database_url>" node scripts/sync-media-references.mjs

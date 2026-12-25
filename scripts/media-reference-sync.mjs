@@ -233,14 +233,40 @@ export function collectArticleMediaUrlReferences(content, cover) {
   return refsByUrl
 }
 
-async function lockAndMatchAssets(tx, candidateUrls) {
-  if (candidateUrls.length === 0) return []
+function canonicalPublicUrlSql(column) {
+  return Prisma.raw(`
+    CASE
+      WHEN btrim(${column}) ~* '^https?://[^/?#]+' THEN
+        rtrim(
+          regexp_replace(
+            regexp_replace(
+              lower(substring(btrim(${column}) FROM '^(https?://[^/?#]+)')),
+              '^(http://[^/]+):0*80$', '\\1'
+            ),
+            '^(https://[^/]+):0*443$', '\\1'
+          ) || COALESCE(
+            substring(
+              split_part(split_part(btrim(${column}), '?', 1), '#', 1)
+              FROM '^https?://[^/?#]+(/.*)$'
+            ),
+            ''
+          ),
+          '/'
+        )
+      ELSE
+        rtrim(split_part(split_part(btrim(${column}), '?', 1), '#', 1), '/')
+    END
+  `)
+}
+
+async function lockAndMatchAssets(tx, canonicalUrls, candidateUrls) {
+  if (canonicalUrls.length === 0) return []
   if (typeof tx.$queryRaw === "function") {
     return tx.$queryRaw(
       Prisma.sql`
         SELECT "id", "publicUrl", "status"
         FROM "MediaAsset"
-        WHERE "publicUrl" IN (${Prisma.join(candidateUrls)})
+        WHERE ${canonicalPublicUrlSql('"publicUrl"')} IN (${Prisma.join(canonicalUrls)})
         ORDER BY "id" ASC
         FOR SHARE
       `
@@ -277,14 +303,19 @@ export async function syncArticleMediaReferencesInTx(
 
   let lookupMap = assetIdByNormalizedUrl
   if (!lookupMap && refsByUrl.size > 0) {
+    const canonicalUrls = [...refsByUrl.keys()]
     const candidateUrls = [
       ...new Set(
-        [...refsByUrl.keys()].flatMap((url) =>
+        canonicalUrls.flatMap((url) =>
           url.endsWith("://") ? [url] : [url, `${url}/`]
         )
       ),
     ]
-    const matchedAssets = await lockAndMatchAssets(tx, candidateUrls)
+    const matchedAssets = await lockAndMatchAssets(
+      tx,
+      canonicalUrls,
+      candidateUrls
+    )
     if (enforceBlockedStatus) {
       for (const asset of matchedAssets) {
         if (asset.status && BLOCKED_REFERENCE_STATUSES.has(asset.status)) {

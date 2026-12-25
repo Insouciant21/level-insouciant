@@ -76,6 +76,32 @@ function buildCanonicalUrlCandidates(publicUrl: string): string[] {
   return canonical.endsWith("://") ? [canonical] : [canonical, `${canonical}/`]
 }
 
+function canonicalPublicUrlSql(column: string): Prisma.Sql {
+  return Prisma.raw(`
+    CASE
+      WHEN btrim(${column}) ~* '^https?://[^/?#]+' THEN
+        rtrim(
+          regexp_replace(
+            regexp_replace(
+              lower(substring(btrim(${column}) FROM '^(https?://[^/?#]+)')),
+              '^(http://[^/]+):0*80$', '\\1'
+            ),
+            '^(https://[^/]+):0*443$', '\\1'
+          ) || COALESCE(
+            substring(
+              split_part(split_part(btrim(${column}), '?', 1), '#', 1)
+              FROM '^https?://[^/?#]+(/.*)$'
+            ),
+            ''
+          ),
+          '/'
+        )
+      ELSE
+        rtrim(split_part(split_part(btrim(${column}), '?', 1), '#', 1), '/')
+    END
+  `)
+}
+
 async function resolveUnresolvedReferencesForAsset(
   tx: Prisma.TransactionClient,
   assetId: string,
@@ -87,15 +113,16 @@ async function resolveUnresolvedReferencesForAsset(
   }
   if (!publicUrl) return
 
+  const canonicalUrl = canonicalizeAssetUrl(publicUrl)
   const candidates = buildCanonicalUrlCandidates(publicUrl)
-  if (candidates.length === 0) return
+  if (!canonicalUrl || candidates.length === 0) return
 
   if (typeof txWithOptional.$executeRaw === "function") {
     await txWithOptional.$executeRaw(
       Prisma.sql`
         WITH deleted AS (
           DELETE FROM "UnresolvedMediaReference"
-          WHERE "publicUrl" IN (${Prisma.join(candidates)})
+          WHERE ${canonicalPublicUrlSql('"publicUrl"')} = ${canonicalUrl}
           RETURNING "articleId", "contentReferenceCount", "coverReference"
         ),
         aggregated AS (
@@ -198,8 +225,8 @@ export async function reconcilePendingUnresolvedReferences(
           FROM "UnresolvedMediaReference" u
           INNER JOIN "MediaAsset" m
             ON m."status" IN ('ACTIVE', 'TRASHED', 'DELETED')
-           AND rtrim(split_part(split_part(m."publicUrl", '?', 1), '#', 1), '/')
-             = rtrim(split_part(split_part(u."publicUrl", '?', 1), '#', 1), '/')
+           AND ${canonicalPublicUrlSql('m."publicUrl"')}
+             = ${canonicalPublicUrlSql('u."publicUrl"')}
         ),
         picked AS (
           SELECT "id", "articleId", "contentReferenceCount", "coverReference", "assetId"

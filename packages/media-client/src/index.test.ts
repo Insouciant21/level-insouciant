@@ -86,6 +86,9 @@ describe("image validation", () => {
     expect(
       buildPublicUrl("https://pic.moeblue.top/", "images/2026/08/a b.png")
     ).toBe("https://pic.moeblue.top/images/2026/08/a%20b.png")
+    expect(
+      buildPublicUrl("https://IMG.Test:443/", "images/CaseSensitive.PNG")
+    ).toBe("https://img.test/images/CaseSensitive.PNG")
     expect(normalizeSearchText("  封面 图 ", "Cover.PNG")).toBe(
       "封面 图 cover.png"
     )

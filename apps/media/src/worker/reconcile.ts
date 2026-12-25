@@ -6,7 +6,10 @@ import {
   type MediaAssetDto,
 } from "@level-insouciant/media-client"
 
-import { purgeCdnCacheUrl } from "./cdn-purge"
+import {
+  purgeCdnCacheUrlWithRetryQueue,
+  retryQueuedCdnPurges,
+} from "./cdn-purge"
 import { createId } from "./crypto"
 import {
   buildInsertEventStmt,
@@ -513,10 +516,14 @@ export async function reconcileStaleUploadSessions(
     for (let i = 0; i < urlsToPurgeCdn.length; i += CDN_PURGE_CONCURRENCY) {
       const slice = urlsToPurgeCdn.slice(i, i + CDN_PURGE_CONCURRENCY)
       await Promise.allSettled(
-        slice.map((url) => purgeCdnCacheUrl(env, url))
+        slice.map((url) => purgeCdnCacheUrlWithRetryQueue(env, url, now))
       )
     }
   }
+
+  // Retry previously failed CDN cache purges for already-finalized tombstones
+  // without touching R2, D1 asset status, or PURGED events.
+  await retryQueuedCdnPurges(env, now)
 
   return { recovered, expired, failed, purged }
 }

@@ -122,11 +122,38 @@ type LockedMediaAssetRow = {
   status?: MediaAssetStatus
 }
 
+function canonicalPublicUrlSql(column: string): Prisma.Sql {
+  return Prisma.raw(`
+    CASE
+      WHEN btrim(${column}) ~* '^https?://[^/?#]+' THEN
+        rtrim(
+          regexp_replace(
+            regexp_replace(
+              lower(substring(btrim(${column}) FROM '^(https?://[^/?#]+)')),
+              '^(http://[^/]+):0*80$', '\\1'
+            ),
+            '^(https://[^/]+):0*443$', '\\1'
+          ) || COALESCE(
+            substring(
+              split_part(split_part(btrim(${column}), '?', 1), '#', 1)
+              FROM '^https?://[^/?#]+(/.*)$'
+            ),
+            ''
+          ),
+          '/'
+        )
+      ELSE
+        rtrim(split_part(split_part(btrim(${column}), '?', 1), '#', 1), '/')
+    END
+  `)
+}
+
 async function lockAndFindMatchedAssets(
   tx: Prisma.TransactionClient,
+  canonicalUrls: string[],
   candidateUrls: string[]
 ): Promise<LockedMediaAssetRow[]> {
-  if (candidateUrls.length === 0) return []
+  if (canonicalUrls.length === 0) return []
 
   const txWithRaw = tx as Prisma.TransactionClient & {
     $queryRaw?: Prisma.TransactionClient["$queryRaw"]
@@ -134,12 +161,15 @@ async function lockAndFindMatchedAssets(
 
   // Acquire PostgreSQL FOR SHARE row locks in deterministic ID order so article
   // saves serialize cleanly against MediaAsset -> DELETING transitions.
+  // Normalize MediaAsset."publicUrl" with the same HTTP(S) canonical rule
+  // (lowercase scheme/host, strip default ports, preserve path case) so assets
+  // stored with uppercase hosts or :80/:443 still match and enforce status checks.
   if (typeof txWithRaw.$queryRaw === "function") {
     return txWithRaw.$queryRaw<LockedMediaAssetRow[]>(
       Prisma.sql`
         SELECT "id", "publicUrl", "status"
         FROM "MediaAsset"
-        WHERE "publicUrl" IN (${Prisma.join(candidateUrls)})
+        WHERE ${canonicalPublicUrlSql('"publicUrl"')} IN (${Prisma.join(canonicalUrls)})
         ORDER BY "id" ASC
         FOR SHARE
       `
@@ -194,8 +224,13 @@ export async function syncArticleMediaReferences(
     })
   }
 
-  const candidateUrls = buildCandidatePublicUrls(refsByUrl.keys())
-  const matchedAssets = await lockAndFindMatchedAssets(tx, candidateUrls)
+  const canonicalUrls = [...refsByUrl.keys()]
+  const candidateUrls = buildCandidatePublicUrls(canonicalUrls)
+  const matchedAssets = await lockAndFindMatchedAssets(
+    tx,
+    canonicalUrls,
+    candidateUrls
+  )
 
   for (const asset of matchedAssets) {
     if (asset.status && BLOCKED_REFERENCE_STATUSES.has(asset.status)) {

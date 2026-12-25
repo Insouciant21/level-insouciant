@@ -184,6 +184,51 @@ describe("MDX image references", () => {
     expect(() => removeImageReferences(pictureEl, firstImageUrl)).toThrow(
       "MEDIA_REFERENCE_REWRITE_FAILED"
     )
+
+    const pictureWithDynamicSource = [
+      "<picture>",
+      `  <source srcSet={"${firstImageUrl}"} />`,
+      `  <img src="${secondImageUrl}" alt="fallback" />`,
+      "</picture>",
+    ].join("\n")
+    expect(() =>
+      removeImageReferences(pictureWithDynamicSource, secondImageUrl)
+    ).toThrow("MEDIA_REFERENCE_REWRITE_FAILED")
+  })
+
+  it("preserves GFM table column alignment and surrounding block boundaries when removing images", () => {
+    const borderlessTable = [
+      "名称 | 数量 | 备注",
+      "--- | --- | ---",
+      `![图](${firstImageUrl}) | 2 | 新品`,
+    ].join("\n")
+    const removedTable = removeImageReferences(borderlessTable, firstImageUrl)
+    expect(removedTable.removed).toBe(1)
+    expect(removedTable.source).toContain("| | 2 | 新品")
+    expect(countImageReference(removedTable.source, firstImageUrl)).toBe(0)
+
+    const beforeThematicBreak = [
+      "前文",
+      `<img src="${firstImageUrl}" />`,
+      "",
+      "---",
+      "",
+      "后文",
+    ].join("\n")
+    const removedHr = removeImageReferences(beforeThematicBreak, firstImageUrl)
+    expect(removedHr.removed).toBe(1)
+    expect(removedHr.source).toBe("前文\n\n---\n\n后文")
+
+    const separatedLists = [
+      "1. A",
+      "",
+      `![图](${firstImageUrl})`,
+      "",
+      "1. B",
+    ].join("\n")
+    expect(() => removeImageReferences(separatedLists, firstImageUrl)).toThrow(
+      "MEDIA_REFERENCE_REWRITE_FAILED"
+    )
   })
 
   it("extractFallbackImageReferences parses non-self-closing HTML <img>, Markdown images, and reference definitions while skipping fenced code", () => {

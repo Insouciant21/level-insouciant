@@ -157,19 +157,20 @@ function collectDefinitions(tree: MdxNode): Map<string, string> {
 function inspectLiteralJsxImageNode(node: MdxNode): {
   urls: string[]
   removableUrl: string | null
+  hasDynamicOrSpread: boolean
 } {
   if (
     (node.type !== "mdxJsxFlowElement" && node.type !== "mdxJsxTextElement") ||
     typeof node.name !== "string" ||
     !Array.isArray(node.attributes)
   ) {
-    return { urls: [], removableUrl: null }
+    return { urls: [], removableUrl: null, hasDynamicOrSpread: false }
   }
 
   const isImg = node.name === "img" || node.name === "MdxBodyImage"
   const isSource = node.name === "source"
   if (!isImg && !isSource) {
-    return { urls: [], removableUrl: null }
+    return { urls: [], removableUrl: null, hasDynamicOrSpread: false }
   }
 
   const urls: string[] = []
@@ -215,7 +216,7 @@ function inspectLiteralJsxImageNode(node: MdxNode): {
       ? uniqueUrls[0]!
       : null
 
-  return { urls: uniqueUrls, removableUrl }
+  return { urls: uniqueUrls, removableUrl, hasDynamicOrSpread }
 }
 
 function extractRawHtmlImageUrls(html: string): string[] {
@@ -406,12 +407,18 @@ function getStandaloneParagraphRange(
 
   let start = lineStart
   let end = paragraphEnd
+  const prevBreak = precedingLineBreakLength(source, start)
+  const hasPrecedingBlankLine =
+    start === 0 ||
+    (prevBreak > 0 && precedingLineBreakLength(source, start - prevBreak) > 0)
   const firstBreakLength = lineBreakLength(source, end)
   if (firstBreakLength > 0) {
     end += firstBreakLength
-    const secondBreakLength = lineBreakLength(source, end)
-    if (secondBreakLength > 0) {
-      end += secondBreakLength
+    if (hasPrecedingBlankLine) {
+      const secondBreakLength = lineBreakLength(source, end)
+      if (secondBreakLength > 0) {
+        end += secondBreakLength
+      }
     }
   }
 
@@ -450,6 +457,7 @@ function pictureAncestorHasOtherSources(
         ) {
           const info = inspectLiteralJsxImageNode(desc)
           if (
+            info.hasDynamicOrSpread ||
             info.urls.some((u) => !matchesTargetUrl(u, targetCanonical))
           ) {
             hasOther = true
@@ -498,6 +506,125 @@ function isRemovableTargetNode(
   return false
 }
 
+function serializeInlineWithoutTargets(
+  node: MdxNode,
+  definitions: Map<string, string>,
+  ancestors: MdxNode[],
+  targetCanonical: string | null
+): string {
+  if (
+    targetCanonical !== null &&
+    isRemovableTargetNode(node, definitions, ancestors, targetCanonical)
+  ) {
+    return ""
+  }
+  if (typeof node.value === "string") {
+    return node.value
+  }
+  if (node.type === "image" && typeof node.url === "string") {
+    return `img:${canonicalizeReferenceUrl(node.url)}`
+  }
+  if (node.type === "imageReference" && typeof node.identifier === "string") {
+    const resolved = definitions.get(node.identifier.trim().toLowerCase())
+    return resolved ? `img:${canonicalizeReferenceUrl(resolved)}` : ""
+  }
+  if (Array.isArray(node.children)) {
+    const nextAncestors = [...ancestors, node]
+    return node.children
+      .map((child) =>
+        serializeInlineWithoutTargets(
+          child,
+          definitions,
+          nextAncestors,
+          targetCanonical
+        )
+      )
+      .join("")
+  }
+  return ""
+}
+
+function buildStructuralSignature(
+  node: MdxNode,
+  definitions: Map<string, string>,
+  ancestors: MdxNode[],
+  targetCanonical: string | null
+): string | null {
+  if (
+    targetCanonical !== null &&
+    isRemovableTargetNode(node, definitions, ancestors, targetCanonical)
+  ) {
+    return null
+  }
+
+  if (node.type === "paragraph") {
+    if (targetCanonical !== null && Array.isArray(node.children)) {
+      const nextAncestors = [...ancestors, node]
+      const emptied = node.children.every(
+        (child) =>
+          isRemovableTargetNode(
+            child,
+            definitions,
+            nextAncestors,
+            targetCanonical
+          ) ||
+          (child.type === "text" &&
+            typeof child.value === "string" &&
+            child.value.trim() === "")
+      )
+      if (emptied) return null
+    }
+    return "paragraph"
+  }
+
+  if (node.type === "tableCell") {
+    const text = serializeInlineWithoutTargets(
+      node,
+      definitions,
+      ancestors,
+      targetCanonical
+    )
+      .replace(/\s+/g, " ")
+      .trim()
+    return `cell(${text})`
+  }
+
+  if (
+    node.type === "root" ||
+    node.type === "blockquote" ||
+    node.type === "list" ||
+    node.type === "listItem" ||
+    node.type === "table" ||
+    node.type === "tableRow" ||
+    node.type === "mdxJsxFlowElement"
+  ) {
+    const nextAncestors = [...ancestors, node]
+    const childSigs = (node.children ?? [])
+      .map((child) =>
+        buildStructuralSignature(
+          child,
+          definitions,
+          nextAncestors,
+          targetCanonical
+        )
+      )
+      .filter((sig): sig is string => sig !== null)
+    const tag =
+      node.type === "list"
+        ? `list:${Boolean((node as { ordered?: boolean }).ordered)}`
+        : node.type === "mdxJsxFlowElement"
+          ? `jsx:${node.name ?? ""}`
+          : node.type
+    return `${tag}[${childSigs.join(",")}]`
+  }
+
+  if (node.type === "heading") {
+    return `heading:${(node as { depth?: number }).depth ?? 0}`
+  }
+
+  return node.type
+}
+
 export function removeImageReferences(
   source: string,
   publicUrl: string
@@ -511,7 +638,11 @@ export function removeImageReferences(
   }
 
   const definitions = collectDefinitions(tree)
-  const ranges: Array<{ start: number; end: number }> = []
+  const edits: Array<{ start: number; end: number; replacement: string }> = []
+  const affectedFirstTableCells = new Map<
+    MdxNode,
+    { row: MdxNode; cell: MdxNode; firstEditIndex: number }
+  >()
   let removed = 0
   let hasUnremovableTargetMatch = false
 
@@ -573,54 +704,116 @@ export function removeImageReferences(
         isRemovableTargetNode(child, definitions, ancestors, targetCanonical)
       )
     ) {
-      ranges.push(
-        getStandaloneParagraphRange(source, parentNode, ancestors.slice(0, -1))
+      const range = getStandaloneParagraphRange(
+        source,
+        parentNode,
+        ancestors.slice(0, -1)
       )
+      edits.push({ ...range, replacement: "" })
       return
     }
 
     if (node.type === "mdxJsxFlowElement") {
-      ranges.push(getStandaloneParagraphRange(source, node, ancestors))
+      const range = getStandaloneParagraphRange(source, node, ancestors)
+      edits.push({ ...range, replacement: "" })
       return
     }
 
-    ranges.push(getOffsets(node))
+    const editIndex = edits.length
+    edits.push({ ...getOffsets(node), replacement: "" })
+
+    // Track removals inside the first cell of a GFM table row so borderless
+    // rows keep an explicit leading `|` when their first cell becomes empty.
+    for (let i = ancestors.length - 1; i >= 1; i -= 1) {
+      const cell = ancestors[i]!
+      const row = ancestors[i - 1]!
+      if (
+        cell.type === "tableCell" &&
+        row.type === "tableRow" &&
+        Array.isArray(row.children) &&
+        row.children[0] === cell
+      ) {
+        if (!affectedFirstTableCells.has(cell)) {
+          affectedFirstTableCells.set(cell, {
+            row,
+            cell,
+            firstEditIndex: editIndex,
+          })
+        }
+        break
+      }
+    }
   })
 
   if (hasUnremovableTargetMatch) {
     throw new Error("MEDIA_REFERENCE_REWRITE_FAILED")
   }
 
-  const uniqueRanges = [
+  for (const { row, cell, firstEditIndex } of affectedFirstTableCells.values()) {
+    const rowOffsets = getOffsets(row)
+    const rowRaw = source.slice(rowOffsets.start, rowOffsets.end)
+    if (/^[\t ]*\|/.test(rowRaw)) {
+      continue
+    }
+    const cellRemaining = serializeInlineWithoutTargets(
+      cell,
+      definitions,
+      [],
+      targetCanonical
+    ).trim()
+    if (cellRemaining === "" && edits[firstEditIndex]) {
+      edits[firstEditIndex]!.replacement = "|"
+    }
+  }
+
+  const uniqueEdits = [
     ...new Map(
-      ranges.map((range) => [`${range.start}:${range.end}`, range])
+      edits.map((edit) => [`${edit.start}:${edit.end}`, edit])
     ).values(),
   ].sort((left, right) => right.start - left.start)
 
   let rewrittenSource = source
-  for (const range of uniqueRanges) {
+  for (const edit of uniqueEdits) {
     rewrittenSource =
-      rewrittenSource.slice(0, range.start) + rewrittenSource.slice(range.end)
+      rewrittenSource.slice(0, edit.start) +
+      edit.replacement +
+      rewrittenSource.slice(edit.end)
   }
 
   if (removed > 0) {
+    const expectedSignature = buildStructuralSignature(
+      tree,
+      definitions,
+      [],
+      targetCanonical
+    )
+    let reparsed: MdxNode
     try {
-      const reparsed = parseMdx(rewrittenSource)
-      const remainingDefs = collectDefinitions(reparsed)
-      let remainingMatches = 0
-      visitAllNodes(reparsed, (node) => {
-        if (
-          getNodeImageUrls(node, remainingDefs).some((u) =>
-            matchesTargetUrl(u, targetCanonical)
-          )
-        ) {
-          remainingMatches += 1
-        }
-      })
-      if (remainingMatches > 0) {
-        throw new Error("MEDIA_REFERENCE_REWRITE_FAILED")
-      }
+      reparsed = parseMdx(rewrittenSource)
     } catch {
+      throw new Error("MEDIA_REFERENCE_REWRITE_FAILED")
+    }
+    const remainingDefs = collectDefinitions(reparsed)
+    let remainingMatches = 0
+    visitAllNodes(reparsed, (node) => {
+      if (
+        getNodeImageUrls(node, remainingDefs).some((u) =>
+          matchesTargetUrl(u, targetCanonical)
+        )
+      ) {
+        remainingMatches += 1
+      }
+    })
+    if (remainingMatches > 0) {
+      throw new Error("MEDIA_REFERENCE_REWRITE_FAILED")
+    }
+    const actualSignature = buildStructuralSignature(
+      reparsed,
+      remainingDefs,
+      [],
+      null
+    )
+    if (expectedSignature !== actualSignature) {
       throw new Error("MEDIA_REFERENCE_REWRITE_FAILED")
     }
   }

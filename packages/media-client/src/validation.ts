@@ -160,7 +160,17 @@ export function buildPublicUrl(
   publicBaseUrl: string,
   objectKey: string
 ): string {
-  const base = publicBaseUrl.trim().replace(/\/+$/, "")
+  let base = publicBaseUrl.trim().replace(/\/+$/, "")
+  if (/^https?:\/\//i.test(base)) {
+    try {
+      const parsed = new URL(base)
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        base = `${parsed.origin.toLowerCase()}${parsed.pathname.replace(/\/+$/, "")}`
+      }
+    } catch {
+      // Keep original base if not a valid URL
+    }
+  }
   const key = objectKey
     .replace(/^\/+/, "")
     .split("/")
