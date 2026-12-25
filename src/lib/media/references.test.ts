@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest"
 
 import {
   countImageReference,
+  extractFallbackImageReferences,
   extractImageReferences,
   hasMissingImageAlt,
   removeImageReferences,
@@ -114,5 +115,28 @@ describe("MDX image references", () => {
     expect(removed.source).not.toContain("![RefImg][pic-1]")
     expect(removed.source).not.toContain(`<img src="${firstImageUrl}?v=2"`)
     expect(removed.source).toContain(secondImageUrl)
+  })
+
+  it("extractFallbackImageReferences handles longer closing fences and reference-style images", () => {
+    const source = [
+      `<img src="${firstImageUrl}" alt="non-self-closing">`,
+      "",
+      "```md",
+      `![IgnoredInFence](https://cdn.example.com/in-fence.png)`,
+      "````",
+      "",
+      `![AfterLongFence](${secondImageUrl})`,
+      "",
+      `![RefAlt][hero-id]`,
+      `![hero-id][]`,
+      "",
+      `[hero-id]: https://cdn.example.com/images/hero.png`,
+    ].join("\n")
+
+    expect(extractFallbackImageReferences(source)).toEqual([
+      { url: firstImageUrl, count: 1 },
+      { url: secondImageUrl, count: 1 },
+      { url: "https://cdn.example.com/images/hero.png", count: 2 },
+    ])
   })
 })

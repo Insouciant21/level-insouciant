@@ -31,20 +31,73 @@ type MdxNode = {
 
 const HTML_IMG_SRC_RE =
   /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi
-const FENCED_CODE_BLOCK_RE = /(^|\r?\n)(`{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?(?:\r?\n\2[ \t]*(?=\r?\n|$)|$)/g
-const INLINE_CODE_SPAN_RE = /`+[^`]*`+/g
-const FALLBACK_MD_IMAGE_RE = /!\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^"']*["'])?\s*\)/g
+const INLINE_CODE_SPAN_RE = /(`+)[\s\S]*?\1/g
+const FALLBACK_MD_IMAGE_RE =
+  /!\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^"']*["'])?\s*\)/g
+const FALLBACK_DEF_RE =
+  /^[ ]{0,3}\[([^\]]+)\]:[ \t]*<?([^>\s]+)>?(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^)]*\)))?[ \t]*$/gm
+const FALLBACK_REF_IMAGE_RE = /!\[([^\]]*)\](?:\[([^\]]*)\])?(?!\()/g
+
+function stripFencedCodeBlocks(source: string): string {
+  const lines = source.split(/\r?\n/)
+  const kept: string[] = []
+  let fenceChar: "`" | "~" | null = null
+  let fenceLen = 0
+
+  for (const line of lines) {
+    if (fenceChar === null) {
+      const openMatch = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/.exec(line)
+      if (openMatch) {
+        const marker = openMatch[1]!
+        const info = openMatch[2] ?? ""
+        if (marker[0] === "~" || !info.includes("`")) {
+          fenceChar = marker[0] as "`" | "~"
+          fenceLen = marker.length
+          continue
+        }
+      }
+      kept.push(line)
+    } else {
+      const closeMatch = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(line)
+      if (
+        closeMatch &&
+        closeMatch[1]![0] === fenceChar &&
+        closeMatch[1]!.length >= fenceLen
+      ) {
+        fenceChar = null
+        fenceLen = 0
+      }
+    }
+  }
+
+  return kept.join("\n")
+}
+
+function normalizeRefIdentifier(raw: string): string {
+  return raw.trim().replace(/\s+/g, " ").toLowerCase()
+}
 
 /**
  * Fallback scanner used ONLY when full MDX parsing fails (e.g., non-self-closing
- * HTML `<img src="...">` tags or unfinished draft syntax). Strips fenced and inline
- * code blocks before extracting HTML `<img>` and Markdown image URLs.
+ * HTML `<img src="...">` tags or unfinished draft syntax). Strips CommonMark fenced
+ * code blocks (handling closing fences >= opening length) and inline code spans
+ * before extracting HTML `<img>`, inline Markdown images, and reference-style images.
  */
 export function extractFallbackImageReferences(source: string): MediaReference[] {
-  const withoutCode = source
-    .replace(FENCED_CODE_BLOCK_RE, "\n")
-    .replace(INLINE_CODE_SPAN_RE, "")
+  const withoutFences = stripFencedCodeBlocks(source)
+  const definitions = new Map<string, string>()
 
+  FALLBACK_DEF_RE.lastIndex = 0
+  let defMatch: RegExpExecArray | null
+  while ((defMatch = FALLBACK_DEF_RE.exec(withoutFences)) !== null) {
+    const id = normalizeRefIdentifier(defMatch[1] ?? "")
+    const url = (defMatch[2] ?? "").trim()
+    if (id && url && !definitions.has(id)) {
+      definitions.set(id, url)
+    }
+  }
+
+  const withoutCode = withoutFences.replace(INLINE_CODE_SPAN_RE, "")
   const references = new Map<string, MediaReference>()
   const recordUrl = (rawUrl: string) => {
     const trimmed = rawUrl.trim()
@@ -66,6 +119,21 @@ export function extractFallbackImageReferences(source: string): MediaReference[]
   FALLBACK_MD_IMAGE_RE.lastIndex = 0
   while ((match = FALLBACK_MD_IMAGE_RE.exec(withoutCode)) !== null) {
     recordUrl(match[1] ?? "")
+  }
+
+  if (definitions.size > 0) {
+    FALLBACK_REF_IMAGE_RE.lastIndex = 0
+    while ((match = FALLBACK_REF_IMAGE_RE.exec(withoutCode)) !== null) {
+      const alt = match[1] ?? ""
+      const label = match[2]
+      const refId = normalizeRefIdentifier(
+        label !== undefined && label.trim() !== "" ? label : alt
+      )
+      const resolved = refId ? definitions.get(refId) : undefined
+      if (resolved) {
+        recordUrl(resolved)
+      }
+    }
   }
 
   return [...references.values()]

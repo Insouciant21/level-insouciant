@@ -13,11 +13,51 @@ const mdxImageParser = unified()
 
 const HTML_IMG_SRC_RE =
   /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi
-const FENCED_CODE_BLOCK_RE =
-  /(^|\r?\n)(`{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?(?:\r?\n\2[ \t]*(?=\r?\n|$)|$)/g
-const INLINE_CODE_SPAN_RE = /`+[^`]*`+/g
+const INLINE_CODE_SPAN_RE = /(`+)[\s\S]*?\1/g
 const FALLBACK_MD_IMAGE_RE =
   /!\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^"']*["'])?\s*\)/g
+const FALLBACK_DEF_RE =
+  /^[ ]{0,3}\[([^\]]+)\]:[ \t]*<?([^>\s]+)>?(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^)]*\)))?[ \t]*$/gm
+const FALLBACK_REF_IMAGE_RE = /!\[([^\]]*)\](?:\[([^\]]*)\])?(?!\()/g
+
+function stripFencedCodeBlocks(source) {
+  const lines = source.split(/\r?\n/)
+  const kept = []
+  let fenceChar = null
+  let fenceLen = 0
+
+  for (const line of lines) {
+    if (fenceChar === null) {
+      const openMatch = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/.exec(line)
+      if (openMatch) {
+        const marker = openMatch[1]
+        const info = openMatch[2] ?? ""
+        if (marker[0] === "~" || !info.includes("`")) {
+          fenceChar = marker[0]
+          fenceLen = marker.length
+          continue
+        }
+      }
+      kept.push(line)
+    } else {
+      const closeMatch = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(line)
+      if (
+        closeMatch &&
+        closeMatch[1][0] === fenceChar &&
+        closeMatch[1].length >= fenceLen
+      ) {
+        fenceChar = null
+        fenceLen = 0
+      }
+    }
+  }
+
+  return kept.join("\n")
+}
+
+function normalizeRefIdentifier(raw) {
+  return String(raw ?? "").trim().replace(/\s+/g, " ").toLowerCase()
+}
 
 export function normalizeAssetUrl(url) {
   const trimmed = String(url ?? "").trim()
@@ -120,9 +160,18 @@ export function collectArticleMediaUrlReferences(content, cover) {
       })
     } catch {
       parseFailed = true
-      const withoutCode = content
-        .replace(FENCED_CODE_BLOCK_RE, "\n")
-        .replace(INLINE_CODE_SPAN_RE, "")
+      const withoutFences = stripFencedCodeBlocks(content)
+      const fallbackDefs = new Map()
+      FALLBACK_DEF_RE.lastIndex = 0
+      let defMatch
+      while ((defMatch = FALLBACK_DEF_RE.exec(withoutFences)) !== null) {
+        const id = normalizeRefIdentifier(defMatch[1])
+        const url = String(defMatch[2] ?? "").trim()
+        if (id && url && !fallbackDefs.has(id)) {
+          fallbackDefs.set(id, url)
+        }
+      }
+      const withoutCode = withoutFences.replace(INLINE_CODE_SPAN_RE, "")
       const addFallbackRef = (rawUrl) => {
         const canonicalUrl = canonicalizeAssetUrl(rawUrl)
         if (!canonicalUrl) return
@@ -144,6 +193,18 @@ export function collectArticleMediaUrlReferences(content, cover) {
       FALLBACK_MD_IMAGE_RE.lastIndex = 0
       while ((match = FALLBACK_MD_IMAGE_RE.exec(withoutCode)) !== null) {
         addFallbackRef(match[1] ?? "")
+      }
+      if (fallbackDefs.size > 0) {
+        FALLBACK_REF_IMAGE_RE.lastIndex = 0
+        while ((match = FALLBACK_REF_IMAGE_RE.exec(withoutCode)) !== null) {
+          const alt = match[1] ?? ""
+          const label = match[2]
+          const refId = normalizeRefIdentifier(
+            label !== undefined && label.trim() !== "" ? label : alt
+          )
+          const resolved = refId ? fallbackDefs.get(refId) : undefined
+          if (resolved) addFallbackRef(resolved)
+        }
       }
     }
   }
