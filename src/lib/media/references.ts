@@ -548,17 +548,40 @@ function buildInlineSignature(
   children: MdxNode[] | undefined,
   definitions: Map<string, string>,
   ancestors: MdxNode[],
-  targetCanonical: string | null
+  targetCanonical: string | null,
+  trimEdgeWhitespace = false
 ): string {
   if (!Array.isArray(children) || children.length === 0) return ""
-  const tokens: string[] = []
-  for (const child of children) {
-    if (
-      targetCanonical !== null &&
-      isRemovableTargetNode(child, definitions, ancestors, targetCanonical)
+  const kept = children.filter(
+    (child) =>
+      !(
+        targetCanonical !== null &&
+        isRemovableTargetNode(child, definitions, ancestors, targetCanonical)
+      )
+  )
+  let startIdx = 0
+  let endIdx = kept.length
+  if (trimEdgeWhitespace) {
+    while (
+      startIdx < endIdx &&
+      kept[startIdx]!.type === "text" &&
+      typeof kept[startIdx]!.value === "string" &&
+      kept[startIdx]!.value!.trim() === ""
     ) {
-      continue
+      startIdx += 1
     }
+    while (
+      endIdx > startIdx &&
+      kept[endIdx - 1]!.type === "text" &&
+      typeof kept[endIdx - 1]!.value === "string" &&
+      kept[endIdx - 1]!.value!.trim() === ""
+    ) {
+      endIdx -= 1
+    }
+  }
+  const tokens: string[] = []
+  for (let i = startIdx; i < endIdx; i += 1) {
+    const child = kept[i]!
     let token: string
     if (child.type === "text") {
       if (tokens[tokens.length - 1] === "text") continue
@@ -634,7 +657,8 @@ function buildStructuralSignature(
       node.children,
       definitions,
       nextAncestors,
-      targetCanonical
+      targetCanonical,
+      true
     )}]`
   }
 
@@ -651,22 +675,25 @@ function buildStructuralSignature(
       node.children,
       definitions,
       [...ancestors, node],
-      targetCanonical
+      targetCanonical,
+      true
     )
     return `cell(${text}|${inline})`
   }
 
-  if (
-    node.type === "root" ||
-    node.type === "blockquote" ||
-    node.type === "list" ||
-    node.type === "listItem" ||
-    node.type === "table" ||
-    node.type === "tableRow" ||
-    node.type === "mdxJsxFlowElement"
-  ) {
+  if (node.type === "heading") {
+    return `heading:${(node as { depth?: number }).depth ?? 0}[${buildInlineSignature(
+      node.children,
+      definitions,
+      [...ancestors, node],
+      targetCanonical,
+      true
+    )}]`
+  }
+
+  if (Array.isArray(node.children)) {
     const nextAncestors = [...ancestors, node]
-    const childSigs = (node.children ?? [])
+    const childSigs = node.children
       .map((child) =>
         buildStructuralSignature(
           child,
@@ -683,15 +710,6 @@ function buildStructuralSignature(
           ? `jsx:${node.name ?? ""}`
           : node.type
     return `${tag}[${childSigs.join(",")}]`
-  }
-
-  if (node.type === "heading") {
-    return `heading:${(node as { depth?: number }).depth ?? 0}[${buildInlineSignature(
-      node.children,
-      definitions,
-      [...ancestors, node],
-      targetCanonical
-    )}]`
   }
 
   return node.type

@@ -231,11 +231,33 @@ describe("MDX image references", () => {
     )
 
     // Removing an inline image between `!` and `[label](url)` would turn an
-    // ordinary link into a brand-new image node; reject rewrite instead!
+    // ordinary link into a brand-new image node (including inside footnotes);
+    // reject rewrite instead!
     const bangBeforeLink = `Done!<img src="${firstImageUrl}" />[查看原图](${secondImageUrl})`
     expect(() => removeImageReferences(bangBeforeLink, firstImageUrl)).toThrow(
       "MEDIA_REFERENCE_REWRITE_FAILED"
     )
+
+    const footnoteBangBeforeLink = [
+      "Body[^1]",
+      "",
+      `[^1]: Done!<img src="${firstImageUrl}" />[查看原图](${secondImageUrl})`,
+    ].join("\n")
+    expect(() =>
+      removeImageReferences(footnoteBangBeforeLink, firstImageUrl)
+    ).toThrow("MEDIA_REFERENCE_REWRITE_FAILED")
+
+    // Removing one of two space-separated Markdown images succeeds cleanly
+    const twoInlineImages = `![First](${firstImageUrl}) ![Second](${secondImageUrl})`
+    const removeFirst = removeImageReferences(twoInlineImages, firstImageUrl)
+    expect(removeFirst.removed).toBe(1)
+    expect(countImageReference(removeFirst.source, firstImageUrl)).toBe(0)
+    expect(countImageReference(removeFirst.source, secondImageUrl)).toBe(1)
+
+    const removeSecond = removeImageReferences(twoInlineImages, secondImageUrl)
+    expect(removeSecond.removed).toBe(1)
+    expect(countImageReference(removeSecond.source, firstImageUrl)).toBe(1)
+    expect(countImageReference(removeSecond.source, secondImageUrl)).toBe(0)
   })
 
   it("extractFallbackImageReferences parses non-self-closing HTML <img>, Markdown images, and reference definitions while skipping fenced code", () => {
