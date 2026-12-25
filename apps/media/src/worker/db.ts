@@ -1,0 +1,196 @@
+import {
+  isValidMediaScope,
+  MAX_MEDIA_FILE_SIZE,
+  type AcceptedImageMime,
+  type MediaAssetDto,
+  type MediaAssetStatus,
+  type MediaChangeEvent,
+  type MediaChangeEventType,
+  type MediaScope,
+  type MediaTokenDto,
+  type UploadSessionDto,
+  type UploadSessionStatus,
+} from "@level-insouciant/media-client"
+
+export type AssetRow = {
+  id: string
+  display_name: string
+  object_key: string
+  public_url: string
+  original_filename: string
+  mime_type: string
+  size_bytes: number
+  etag: string | null
+  status: string
+  version: number
+  search_text: string
+  created_by: string | null
+  created_at: string
+  updated_at: string
+  trashed_at: string | null
+  deleted_at: string | null
+}
+
+export type TokenRow = {
+  id: string
+  name: string
+  prefix: string
+  digest: string
+  scopes: string
+  expires_at: string | null
+  revoked_at: string | null
+  last_used_at: string | null
+  created_at: string
+}
+
+export type UploadSessionRow = {
+  id: string
+  token_digest: string
+  asset_id: string
+  object_key: string
+  original_filename: string
+  display_name: string
+  mime_type: string
+  expected_size: number
+  idempotency_key: string | null
+  created_by: string | null
+  status: string
+  error_code: string | null
+  expires_at: string
+  created_at: string
+  updated_at: string
+}
+
+export type AssetEventRow = {
+  seq: number
+  asset_id: string
+  asset_version: number
+  event_type: string
+  payload: string
+  created_at: string
+}
+
+export function toAssetDto(row: AssetRow): MediaAssetDto {
+  return {
+    id: row.id,
+    displayName: row.display_name,
+    objectKey: row.object_key,
+    publicUrl: row.public_url,
+    originalFilename: row.original_filename,
+    mimeType: row.mime_type as AcceptedImageMime,
+    sizeBytes: row.size_bytes,
+    etag: row.etag,
+    status: row.status as MediaAssetStatus,
+    version: row.version,
+    createdBy: row.created_by,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    trashedAt: row.trashed_at,
+    deletedAt: row.deleted_at,
+  }
+}
+
+export function parseScopes(raw: string): MediaScope[] {
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(isValidMediaScope)
+}
+
+export function toTokenDto(row: TokenRow): MediaTokenDto {
+  return {
+    id: row.id,
+    name: row.name,
+    prefix: row.prefix,
+    scopes: parseScopes(row.scopes),
+    expiresAt: row.expires_at,
+    revokedAt: row.revoked_at,
+    lastUsedAt: row.last_used_at,
+    createdAt: row.created_at,
+  }
+}
+
+export function toUploadSessionDto(
+  row: UploadSessionRow,
+  originUrl: string,
+  options?: {
+    uploadToken?: string
+    asset?: MediaAssetDto | null
+  }
+): UploadSessionDto {
+  const base = originUrl.replace(/\/+$/, "")
+  return {
+    uploadId: row.id,
+    assetId: row.asset_id,
+    objectKey: row.object_key,
+    uploadUrl: `${base}/api/v1/uploads/${encodeURIComponent(row.id)}`,
+    ...(options?.uploadToken ? { uploadToken: options.uploadToken } : {}),
+    expiresAt: row.expires_at,
+    maxBytes: MAX_MEDIA_FILE_SIZE,
+    expectedSize: row.expected_size,
+    mimeType: row.mime_type as AcceptedImageMime,
+    originalFilename: row.original_filename,
+    displayName: row.display_name,
+    status: row.status as UploadSessionStatus,
+    errorCode: row.error_code,
+    ...(options?.asset !== undefined ? { asset: options.asset } : {}),
+  }
+}
+
+export function toChangeEvent(row: AssetEventRow): MediaChangeEvent {
+  let payload: MediaAssetDto | null = null
+  try {
+    payload = JSON.parse(row.payload) as MediaAssetDto | null
+  } catch {
+    payload = null
+  }
+  return {
+    seq: row.seq,
+    assetId: row.asset_id,
+    assetVersion: row.asset_version,
+    eventType: row.event_type as MediaChangeEventType,
+    payload,
+    createdAt: row.created_at,
+  }
+}
+
+export function buildInsertEventStmt(
+  db: D1Database,
+  input: {
+    assetId: string
+    assetVersion: number
+    eventType: MediaChangeEventType
+    payload: MediaAssetDto | null
+    createdAt: string
+  },
+  options?: { onlyIfUpdated?: boolean }
+): D1PreparedStatement {
+  if (options?.onlyIfUpdated) {
+    return db
+      .prepare(
+        `INSERT INTO asset_events (asset_id, asset_version, event_type, payload, created_at)
+         SELECT ?, ?, ?, ?, ?
+         WHERE changes() = 1`
+      )
+      .bind(
+        input.assetId,
+        input.assetVersion,
+        input.eventType,
+        JSON.stringify(input.payload),
+        input.createdAt
+      )
+  }
+
+  return db
+    .prepare(
+      `INSERT INTO asset_events (asset_id, asset_version, event_type, payload, created_at)
+       VALUES (?, ?, ?, ?, ?)`
+    )
+    .bind(
+      input.assetId,
+      input.assetVersion,
+      input.eventType,
+      JSON.stringify(input.payload),
+      input.createdAt
+    )
+}

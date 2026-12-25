@@ -1,0 +1,507 @@
+import { applyD1Migrations, SELF } from "cloudflare:test"
+import { env } from "cloudflare:workers"
+import { beforeAll, beforeEach, describe, expect, it } from "vitest"
+import {
+  MAX_MEDIA_FILE_SIZE,
+  MEDIA_TOKEN_PRESETS,
+  type MediaAssetDto,
+  type MediaAssetListResponse,
+  type MediaChangesResponse,
+  type UploadSessionDto,
+} from "@level-insouciant/media-client"
+
+import { generateToken, sha256Hex } from "../src/worker/crypto"
+import { reconcileStaleUploadSessions } from "../src/worker/reconcile"
+
+const VALID_PNG_HEADER = new Uint8Array([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+  0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+  0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+  0xde,
+])
+
+function makePngBytes(size: number): Uint8Array {
+  const bytes = new Uint8Array(size)
+  bytes.set(VALID_PNG_HEADER, 0)
+  for (let i = VALID_PNG_HEADER.length; i < size; i += 4093) {
+    bytes[i] = (i * 31) & 0xff
+  }
+  return bytes
+}
+
+function makeJpegBytes(size = 128): Uint8Array {
+  const bytes = new Uint8Array(size)
+  bytes[0] = 0xff
+  bytes[1] = 0xd8
+  bytes[2] = 0xff
+  bytes[3] = 0xe0
+  return bytes
+}
+
+async function seedToken(
+  name: string,
+  scopes: readonly string[],
+  options?: { expiresAt?: string | null; revokedAt?: string | null }
+): Promise<{ id: string; secret: string }> {
+  const id = crypto.randomUUID()
+  const { secret, displayPrefix } = generateToken("im")
+  const digest = await sha256Hex(secret)
+  await env.DB.prepare(
+    `INSERT INTO api_tokens (id, name, prefix, digest, scopes, expires_at, revoked_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(
+      id,
+      name,
+      displayPrefix,
+      digest,
+      scopes.join(","),
+      options?.expiresAt ?? null,
+      options?.revokedAt ?? null,
+      new Date().toISOString()
+    )
+    .run()
+  return { id, secret }
+}
+
+async function clearDatabase() {
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM asset_events"),
+    env.DB.prepare("DELETE FROM upload_sessions"),
+    env.DB.prepare("DELETE FROM assets"),
+    env.DB.prepare("DELETE FROM api_tokens"),
+  ])
+}
+
+beforeAll(async () => {
+  await applyD1Migrations(env.DB, env.TEST_MIGRATIONS)
+})
+
+beforeEach(async () => {
+  await clearDatabase()
+})
+
+describe("media worker core", () => {
+  it("reports healthy status and returns JSON 404 for unknown API paths", async () => {
+    const health = await SELF.fetch("https://media.test/api/v1/health")
+    expect(health.status).toBe(200)
+    expect(await health.json()).toEqual({ status: "ok" })
+
+    const missing = await SELF.fetch("https://media.test/api/v1/does-not-exist")
+    expect(missing.status).toBe(404)
+    expect(missing.headers.get("X-Content-Type-Options")).toBe("nosniff")
+    expect(await missing.json()).toEqual({ error: "NOT_FOUND" })
+  })
+
+  it("enforces bearer scopes, revocation, and expiration", async () => {
+    const picgo = await seedToken("picgo", MEDIA_TOKEN_PRESETS.picgo)
+    const revoked = await seedToken("revoked", MEDIA_TOKEN_PRESETS.blog, {
+      revokedAt: new Date(Date.now() - 1000).toISOString(),
+    })
+    const expired = await seedToken("expired", MEDIA_TOKEN_PRESETS.blog, {
+      expiresAt: new Date(Date.now() - 1000).toISOString(),
+    })
+
+    // Unauthenticated -> 401
+    expect(
+      (await SELF.fetch("https://media.test/api/v1/assets")).status
+    ).toBe(401)
+
+    // Upload-only token cannot list assets -> 403
+    expect(
+      (
+        await SELF.fetch("https://media.test/api/v1/assets", {
+          headers: { Authorization: `Bearer ${picgo.secret}` },
+        })
+      ).status
+    ).toBe(403)
+
+    // Revoked / expired tokens -> 401
+    expect(
+      (
+        await SELF.fetch("https://media.test/api/v1/assets", {
+          headers: { Authorization: `Bearer ${revoked.secret}` },
+        })
+      ).status
+    ).toBe(401)
+    expect(
+      (
+        await SELF.fetch("https://media.test/api/v1/assets", {
+          headers: { Authorization: `Bearer ${expired.secret}` },
+        })
+      ).status
+    ).toBe(401)
+  })
+
+  it("completes direct streaming upload, verifies R2 bytes & Cache-Control, and blocks double-submit", async () => {
+    const blog = await seedToken("blog", MEDIA_TOKEN_PRESETS.blog)
+    const payload = makePngBytes(256 * 1024 + 17)
+
+    // 1. Create upload session with idempotency key
+    const createRes = await SELF.fetch("https://media.test/api/v1/uploads", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${blog.secret}`,
+        "Content-Type": "application/json",
+        "Idempotency-Key": "idem-upload-1",
+      },
+      body: JSON.stringify({
+        filename: "架构图.png",
+        mimeType: "image/png",
+        sizeBytes: payload.byteLength,
+      }),
+    })
+    expect(createRes.status).toBe(201)
+    const { data: session } = (await createRes.json()) as {
+      data: UploadSessionDto
+    }
+    expect(session.uploadToken).toMatch(/^up_/)
+    expect(session.status).toBe("PENDING")
+
+    // CORS preflight checks allowed origin
+    const preflightAllowed = await SELF.fetch(session.uploadUrl, {
+      method: "OPTIONS",
+      headers: { Origin: "http://localhost:4321" },
+    })
+    expect(preflightAllowed.status).toBe(204)
+    expect(preflightAllowed.headers.get("Access-Control-Allow-Origin")).toBe(
+      "http://localhost:4321"
+    )
+
+    const preflightBlocked = await SELF.fetch(session.uploadUrl, {
+      method: "OPTIONS",
+      headers: { Origin: "https://evil.example" },
+    })
+    expect(preflightBlocked.headers.get("Access-Control-Allow-Origin")).toBeNull()
+
+    // 2. Direct PUT binary stream with short-lived uploadToken
+    const putRes = await SELF.fetch(session.uploadUrl, {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${session.uploadToken}`,
+        "Content-Type": "image/png",
+        "Content-Length": String(payload.byteLength),
+        Origin: "http://localhost:4321",
+      },
+      body: payload,
+    })
+    expect(putRes.status).toBe(201)
+    const { data: uploaded } = (await putRes.json()) as {
+      data: MediaAssetDto & { url: string }
+    }
+    expect(uploaded.id).toBe(session.assetId)
+    expect(uploaded.sizeBytes).toBe(payload.byteLength)
+    expect(uploaded.publicUrl).toContain("https://pic-staging.moeblue.top/images/")
+
+    // 3. Verify exact byte-for-byte content & HTTP metadata in R2
+    const stored = await env.BUCKET.get(uploaded.objectKey)
+    expect(stored).not.toBeNull()
+    expect(stored!.httpMetadata?.contentType).toBe("image/png")
+    expect(stored!.httpMetadata?.cacheControl).toBe(
+      "public, max-age=86400, s-maxage=31536000"
+    )
+    const storedBytes = new Uint8Array(await stored!.arrayBuffer())
+    expect(storedBytes.byteLength).toBe(payload.byteLength)
+    expect(storedBytes[0]).toBe(0x89)
+    expect(storedBytes[payload.byteLength - 1]).toBe(
+      payload[payload.byteLength - 1]
+    )
+
+    // 4. Double PUT on same session returns 409 conflict
+    const secondPut = await SELF.fetch(session.uploadUrl, {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${session.uploadToken}`,
+        "Content-Type": "image/png",
+        "Content-Length": String(payload.byteLength),
+      },
+      body: payload,
+    })
+    expect(secondPut.status).toBe(409)
+
+    // 5. Idempotency replay returns completed session + asset
+    const replay = await SELF.fetch("https://media.test/api/v1/uploads", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${blog.secret}`,
+        "Content-Type": "application/json",
+        "Idempotency-Key": "idem-upload-1",
+      },
+      body: JSON.stringify({
+        filename: "架构图.png",
+        mimeType: "image/png",
+        sizeBytes: payload.byteLength,
+      }),
+    })
+    expect(replay.status).toBe(200)
+    const replayData = (await replay.json()) as { data: UploadSessionDto }
+    expect(replayData.data.status).toBe("COMPLETED")
+    expect(replayData.data.asset?.id).toBe(uploaded.id)
+  })
+
+  it("rejects spoofed signatures before touching R2 and enforces 50 MiB limit", async () => {
+    const blog = await seedToken("blog", MEDIA_TOKEN_PRESETS.blog)
+
+    // > 50 MiB rejected at session creation
+    const tooLarge = await SELF.fetch("https://media.test/api/v1/uploads", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${blog.secret}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        filename: "huge.png",
+        mimeType: "image/png",
+        sizeBytes: MAX_MEDIA_FILE_SIZE + 1,
+      }),
+    })
+    expect(tooLarge.status).toBe(400)
+    expect(await tooLarge.json()).toEqual({ error: "MEDIA_FILE_TOO_LARGE" })
+
+    // Spoofed all-zero PNG rejected at PUT before R2 write
+    const fakeBytes = new Uint8Array(1024)
+    const createRes = await SELF.fetch("https://media.test/api/v1/uploads", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${blog.secret}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        filename: "fake.png",
+        mimeType: "image/png",
+        sizeBytes: fakeBytes.byteLength,
+      }),
+    })
+    const { data: session } = (await createRes.json()) as {
+      data: UploadSessionDto
+    }
+
+    const putRes = await SELF.fetch(session.uploadUrl, {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${session.uploadToken}`,
+        "Content-Type": "image/png",
+        "Content-Length": String(fakeBytes.byteLength),
+      },
+      body: fakeBytes,
+    })
+    expect(putRes.status).toBe(400)
+    expect(await putRes.json()).toEqual({ error: "INVALID_MEDIA_SIGNATURE" })
+
+    // Zero bytes written to R2
+    expect(await env.BUCKET.head(session.objectKey)).toBeNull()
+  })
+
+  it("supports PicGo-compatible multipart upload with 5 MiB bound", async () => {
+    const picgo = await seedToken("picgo", MEDIA_TOKEN_PRESETS.picgo)
+    const jpeg = makeJpegBytes(512)
+
+    const form = new FormData()
+    form.set("file", new File([jpeg], "snap.jpg", { type: "image/jpeg" }))
+
+    const res = await SELF.fetch("https://media.test/api/v1/assets", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${picgo.secret}` },
+      body: form,
+    })
+    expect(res.status).toBe(201)
+    const body = (await res.json()) as {
+      data: MediaAssetDto & { url: string }
+      url: string
+    }
+    expect(body.url).toBe(body.data.publicUrl)
+    expect(body.data.url).toBe(body.data.publicUrl)
+    expect(await env.BUCKET.head(body.data.objectKey)).not.toBeNull()
+
+    // > 5 MiB rejected on multipart endpoint
+    const bigForm = new FormData()
+    bigForm.set(
+      "file",
+      new File([makePngBytes(5 * 1024 * 1024 + 1)], "big.png", {
+        type: "image/png",
+      })
+    )
+    const bigRes = await SELF.fetch("https://media.test/api/v1/assets", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${picgo.secret}` },
+      body: bigForm,
+    })
+    expect(bigRes.status).toBe(400)
+    expect(await bigRes.json()).toEqual({ error: "MEDIA_FILE_TOO_LARGE" })
+  })
+
+  it("handles long UTF-8 search, rename, trash, restore, guarded purge, and monotonic changes", async () => {
+    const blog = await seedToken("blog", MEDIA_TOKEN_PRESETS.blog)
+    const longChineseName =
+      "这是一张名称非常长超过五十字节用来测试搜索功能的架构示意图最终确认版.jpg"
+
+    const form = new FormData()
+    form.set(
+      "file",
+      new File([makeJpegBytes(256)], longChineseName, { type: "image/jpeg" })
+    )
+    const uploadRes = await SELF.fetch("https://media.test/api/v1/assets", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${blog.secret}` },
+      body: form,
+    })
+    const { data: asset } = (await uploadRes.json()) as { data: MediaAssetDto }
+
+    // Search with > 50 byte UTF-8 query (works with instr(), would fail D1 LIKE)
+    const searchRes = await SELF.fetch(
+      `https://media.test/api/v1/assets?query=${encodeURIComponent(
+        "这是一张名称非常长超过五十字节用来测试搜索功能的架构示意图"
+      )}`,
+      { headers: { Authorization: `Bearer ${blog.secret}` } }
+    )
+    expect(searchRes.status).toBe(200)
+    const list = (await searchRes.json()) as MediaAssetListResponse
+    expect(list.total).toBe(1)
+    expect(list.items[0]?.id).toBe(asset.id)
+
+    // Rename -> version 2
+    const renameRes = await SELF.fetch(
+      `https://media.test/api/v1/assets/${asset.id}`,
+      {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${blog.secret}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ displayName: "已重命名架构图" }),
+      }
+    )
+    expect(renameRes.status).toBe(200)
+    const renamed = ((await renameRes.json()) as { data: MediaAssetDto }).data
+    expect(renamed.version).toBe(2)
+
+    // Cannot purge while ACTIVE -> 409
+    const purgeActive = await SELF.fetch(
+      `https://media.test/api/v1/assets/${asset.id}/purge`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${blog.secret}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ expectedVersion: 2 }),
+      }
+    )
+    expect(purgeActive.status).toBe(409)
+
+    // Trash -> version 3 (R2 object still present!)
+    const trashRes = await SELF.fetch(
+      `https://media.test/api/v1/assets/${asset.id}/trash`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${blog.secret}` },
+      }
+    )
+    expect(trashRes.status).toBe(200)
+    expect(await env.BUCKET.head(asset.objectKey)).not.toBeNull()
+
+    // Restore -> version 4
+    const restoreRes = await SELF.fetch(
+      `https://media.test/api/v1/assets/${asset.id}/restore`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${blog.secret}` },
+      }
+    )
+    expect(restoreRes.status).toBe(200)
+    expect(((await restoreRes.json()) as { data: MediaAssetDto }).data.version).toBe(4)
+
+    // Trash again -> version 5
+    await SELF.fetch(`https://media.test/api/v1/assets/${asset.id}/trash`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${blog.secret}` },
+    })
+
+    // Purge with stale version -> 409
+    const stalePurge = await SELF.fetch(
+      `https://media.test/api/v1/assets/${asset.id}/purge`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${blog.secret}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ expectedVersion: 4 }),
+      }
+    )
+    expect(stalePurge.status).toBe(409)
+
+    // Purge with matching version 5 -> DELETED & removed from R2
+    const purgeOk = await SELF.fetch(
+      `https://media.test/api/v1/assets/${asset.id}/purge`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${blog.secret}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ expectedVersion: 5 }),
+      }
+    )
+    expect(purgeOk.status).toBe(200)
+    expect(await env.BUCKET.head(asset.objectKey)).toBeNull()
+
+    // Verify full ordered change log
+    const changesRes = await SELF.fetch(
+      "https://media.test/api/v1/changes?after=0&limit=50",
+      { headers: { Authorization: `Bearer ${blog.secret}` } }
+    )
+    expect(changesRes.status).toBe(200)
+    const changes = (await changesRes.json()) as MediaChangesResponse
+    expect(changes.events.map((e) => e.eventType)).toEqual([
+      "CREATED",
+      "RENAMED",
+      "TRASHED",
+      "RESTORED",
+      "TRASHED",
+      "PURGED",
+    ])
+    expect(changes.nextSeq).toBe(changes.events[changes.events.length - 1]!.seq)
+  })
+
+  it("reconciles stuck UPLOADING sessions from R2 and expires untouched PENDING sessions", async () => {
+    const pastIso = new Date(Date.now() - 10 * 60 * 1000).toISOString()
+    const payload = makePngBytes(128)
+    const recoveredKey = "images/2026/12/recovered.png"
+
+    await env.BUCKET.put(recoveredKey, payload, {
+      httpMetadata: { contentType: "image/png" },
+    })
+
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO upload_sessions (
+          id, token_digest, asset_id, object_key, original_filename,
+          display_name, mime_type, expected_size, created_by,
+          status, expires_at, created_at, updated_at
+        ) VALUES ('sess-recover', 'd1', 'asset-recover', ?, 'recovered.png', 'recovered.png', 'image/png', ?, 'tok-1', 'UPLOADING', ?, ?, ?)`
+      ).bind(recoveredKey, payload.byteLength, pastIso, pastIso, pastIso),
+      env.DB.prepare(
+        `INSERT INTO upload_sessions (
+          id, token_digest, asset_id, object_key, original_filename,
+          display_name, mime_type, expected_size, created_by,
+          status, expires_at, created_at, updated_at
+        ) VALUES ('sess-expire', 'd2', 'asset-expire', 'images/2026/12/never.png', 'never.png', 'never.png', 'image/png', 128, 'tok-1', 'PENDING', ?, ?, ?)`
+      ).bind(pastIso, pastIso, pastIso),
+    ])
+
+    const summary = await reconcileStaleUploadSessions(env)
+    expect(summary).toEqual({ recovered: 1, expired: 1, failed: 0 })
+
+    const recoveredAsset = await env.DB.prepare(
+      `SELECT status, size_bytes FROM assets WHERE id = 'asset-recover'`
+    ).first<{ status: string; size_bytes: number }>()
+    expect(recoveredAsset).toEqual({ status: "ACTIVE", size_bytes: 128 })
+
+    const expiredSession = await env.DB.prepare(
+      `SELECT status FROM upload_sessions WHERE id = 'sess-expire'`
+    ).first<{ status: string }>()
+    expect(expiredSession?.status).toBe("EXPIRED")
+  })
+})
