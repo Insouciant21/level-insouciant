@@ -14,14 +14,16 @@ function parseArgs(argv) {
   const args = {
     pgJson: null,
     checkHttp: false,
+    allowExtraRemote: false,
   }
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i]
     if (token === "--pg-json") args.pgJson = argv[++i] ?? null
     else if (token === "--check-http") args.checkHttp = true
+    else if (token === "--allow-extra-remote") args.allowExtraRemote = true
     else if (token === "--help" || token === "-h") {
       console.log(
-        "Usage: node apps/media/scripts/reconcile-pg-d1.mjs [--pg-json file.json] [--check-http]"
+        "Usage: node apps/media/scripts/reconcile-pg-d1.mjs [--pg-json file.json] [--check-http] [--allow-extra-remote]"
       )
       process.exit(0)
     }
@@ -92,6 +94,17 @@ export function diffPgAndRemoteAssets(pgRows, remoteRows) {
       continue
     }
     const diffs = []
+    if (
+      pg.displayName !== undefined &&
+      remote.displayName !== pg.displayName
+    ) {
+      diffs.push(
+        `displayName: pg=${pg.displayName} remote=${remote.displayName}`
+      )
+    }
+    if (pg.status !== undefined && remote.status !== pg.status) {
+      diffs.push(`status: pg=${pg.status} remote=${remote.status}`)
+    }
     if (remote.objectKey !== pg.objectKey) {
       diffs.push(`objectKey: pg=${pg.objectKey} remote=${remote.objectKey}`)
     }
@@ -169,6 +182,7 @@ async function main() {
   if (
     report.missingInRemote.length > 0 ||
     report.mismatched.length > 0 ||
+    (!args.allowExtraRemote && report.extraInRemote.length > 0) ||
     httpFailures.length > 0
   ) {
     process.exit(1)

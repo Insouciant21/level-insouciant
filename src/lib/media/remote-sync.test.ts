@@ -344,6 +344,7 @@ describe("remote media backend config & projection sync", () => {
     const cleanDiff = diffPgAndRemoteAssets(pgRows, [
       {
         id: "cm_1",
+        displayName: "O'Brien's diagram.png",
         objectKey: "images/2026/08/a.png",
         publicUrl: "https://pic.moeblue.top/images/2026/08/a.png",
         mimeType: "image/png",
@@ -353,6 +354,39 @@ describe("remote media backend config & projection sync", () => {
     ])
     expect(cleanDiff.missingInRemote).toEqual([])
     expect(cleanDiff.mismatched).toEqual([])
+    expect(cleanDiff.extraInRemote).toEqual([])
+
+    const renamedOrTrashedDiff = diffPgAndRemoteAssets(
+      [{ ...pgRows[0], displayName: "new-name.png", status: "TRASHED" }],
+      [
+        {
+          id: "cm_1",
+          displayName: "old-name.png",
+          objectKey: "images/2026/08/a.png",
+          publicUrl: "https://pic.moeblue.top/images/2026/08/a.png",
+          mimeType: "image/png",
+          sizeBytes: 1234,
+          status: "ACTIVE",
+        },
+        {
+          id: "cm_extra",
+          displayName: "extra.png",
+          objectKey: "images/2026/08/extra.png",
+          publicUrl: "https://pic.moeblue.top/images/2026/08/extra.png",
+          mimeType: "image/png",
+          sizeBytes: 99,
+          status: "ACTIVE",
+        },
+      ]
+    )
+    expect(renamedOrTrashedDiff.mismatched).toHaveLength(1)
+    expect(renamedOrTrashedDiff.mismatched[0]!.diffs).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining("displayName:"),
+        expect.stringContaining("status:"),
+      ])
+    )
+    expect(renamedOrTrashedDiff.extraInRemote).toHaveLength(1)
 
     const drifted = diffPgAndRemoteAssets(pgRows, [])
     expect(drifted.missingInRemote).toHaveLength(1)

@@ -933,7 +933,38 @@ export async function syncRemoteMediaChanges(options?: {
   const lockTimeoutMs = options?.lockTimeoutMs
 
   if (inFlightSync) {
-    return inFlightSync
+    if (lockTimeoutMs === undefined) {
+      return inFlightSync
+    }
+    const waitMs = Math.max(50, lockTimeoutMs)
+    const TIMEOUT_SENTINEL = Symbol("sync-wait-timeout")
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const raced = await Promise.race([
+      inFlightSync,
+      new Promise<typeof TIMEOUT_SENTINEL>((resolve) => {
+        timer = setTimeout(() => resolve(TIMEOUT_SENTINEL), waitMs)
+      }),
+    ]).finally(() => {
+      if (timer !== undefined) clearTimeout(timer)
+    })
+
+    if (raced !== TIMEOUT_SENTINEL) {
+      return raced
+    }
+
+    // Short-budget caller (e.g. interactive listMediaAssets) returns existing
+    // local projection immediately while the in-flight manual sync continues
+    // independently to advance the cursor.
+    const state = await prisma.mediaSyncState.findUnique({
+      where: { id: SYNC_STATE_ID },
+    })
+    return {
+      skipped: true,
+      syncedEvents: 0,
+      lastSeq: state?.lastSeq ?? 0,
+      hasMore: true,
+      lastSyncedAt: state?.lastSyncedAt ? state.lastSyncedAt.toISOString() : null,
+    }
   }
 
   if (!force && Date.now() - lastAutoSyncCompletedAt < AUTO_SYNC_MIN_INTERVAL_MS) {

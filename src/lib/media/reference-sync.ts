@@ -197,9 +197,11 @@ export async function syncArticleMediaReferences(
   tx: Prisma.TransactionClient,
   article: Pick<Article, "id" | "content" | "cover"> & {
     mediaReferencesIncomplete?: boolean
-  }
+  },
+  precomputed?: CollectedArticleReferences
 ): Promise<void> {
   const { refsByUrl, parseFailed, uncertainPatterns } =
+    precomputed ??
     collectArticleMediaUrlReferencesDetailed(article.content, article.cover)
 
   const txWithOptionalModels = tx as Prisma.TransactionClient & {

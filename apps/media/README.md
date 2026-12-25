@@ -33,8 +33,10 @@
 2. **暂停并排空旧版媒体写入端（切换窗口开始）**：
    - 停止旧版博客写入实例（或切入只读维护模式），确认全部旧版媒体上传、改名、删除与文章保存请求均已退出，避免最终资产快照之后仍有旧端写入造成漏迁。
 3. **最终 PG → D1 资产快照、差异对齐与全量对账**：
-   - 在旧写入端完全静止后，以 PostgreSQL 当前数据为准重新导出最终资产快照并同步至生产 D1（`apps/media/scripts/migrate-from-pg.mjs` 仅使用 `INSERT OR IGNORE` 补齐新增；若步骤 1 预热后发生过旧端改名或删除，需先在 D1 对齐变更/删除差异后再验收）。
-   - 执行 `apps/media/scripts/reconcile-pg-d1.mjs --check-http`，确认 PG、D1 与 `https://pic.moeblue.top` **0 差异**（`missingInRemote = 0`、`missingInPg = 0`、元数据完全一致）。
+   - 在旧写入端完全静止后，以 PostgreSQL 当前数据为准重新导出最终资产快照并同步至生产 D1（`apps/media/scripts/migrate-from-pg.mjs` 仅使用 `INSERT OR IGNORE` 补齐新增；若步骤 1 预热后发生过旧端改名、状态变更或删除，需先在 D1 对齐变更/删除差异后再验收）。
+   - 执行 `apps/media/scripts/reconcile-pg-d1.mjs --check-http`（校验 `displayName`、`status`、`objectKey`、`publicUrl`、`mimeType`、`sizeBytes` 及远端多余记录），确认退出码为 `0` 且报告中 `missingInRemote = 0`、`mismatched = 0`、`extraInRemote = 0`、`httpFailures = 0`：
+     - 若存在 `mismatched`（如预热后在旧端改名或状态变化），按 PG 最终值更新对应 D1 记录后重跑对账；
+     - 若存在 `extraInRemote`（预热后在旧端已删除、但 D1 仍残留的记录），核实确属已删除资产后从 D1 清理（若独立图床中刻意预先上传了与博客无关的资产，仅在确认清单无误后显式使用 `--allow-extra-remote` 放行并逐条复核）。
 4. **启动新版博客远程模式（永久删除仍保持禁用）**：
    - 将博客升级至本版本镜像，并在博客 `.env` 中设置 `MEDIA_BACKEND="remote"`、`MEDIA_SERVICE_URL="https://media.moeblue.top"`、`MEDIA_SERVICE_TOKEN="<blog-server-prod token>"` 启动 `web` 容器。
 5. **执行新版存量文章引用重建并核对（开放永久删除前必须执行）**：

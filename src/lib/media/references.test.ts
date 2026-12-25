@@ -7,8 +7,10 @@ import {
   extractImageReferences,
   extractImageReferencesDetailed,
   hasMissingImageAlt,
+  mayContainImageSyntax,
   removeImageReferences,
   stripExcludedCodeRanges,
+  uncertainPatternMatchesCanonicalUrl,
 } from "@/lib/media/references"
 
 const firstImageUrl = "https://cdn.example.com/images/first.png"
@@ -599,7 +601,7 @@ describe("MDX image references", () => {
     const dynamicDetailed = extractImageReferencesDetailed(sixDynamic)
     expect(dynamicDetailed.hasDynamicImgSrc).toBe(true)
     expect(dynamicDetailed.uncertainPatterns).toEqual([
-      { kind: "prefix", prefix: "https://img.test/post/" },
+      { kind: "origin", origin: "https://img.test" },
     ])
     expect(() =>
       removeImageReferences(sixDynamic, "https://img.test/post/aaaaaa.png")
@@ -705,5 +707,220 @@ describe("MDX image references", () => {
     expect(extractFallbackImageReferences(jsxAttrTemplateFence)).toEqual([
       { url: "https://img.test/post/a.png", count: 1 },
     ])
+  })
+
+  it("handles spread srcSet, object overrides, loop/catch shadowing, tag syntax/aliases, custom MdxBodyImage, picture, URL normalization, signed zero, and O(N) fallback (Round 12)", () => {
+    // 1. Spread srcSet + explicit src must keep srcSet protected and refuse removal
+    const spreadResponsive = [
+      'export const responsive = {srcSet: "https://img.test/post/a.png 2x"}',
+      "",
+      '<img {...responsive} src="https://img.test/post/b.png" />',
+    ].join("\n")
+    expect(
+      extractImageReferences(spreadResponsive)
+        .map((r) => r.url)
+        .sort()
+    ).toEqual(["https://img.test/post/a.png", "https://img.test/post/b.png"])
+    expect(() =>
+      removeImageReferences(spreadResponsive, "https://img.test/post/b.png")
+    ).toThrow("MEDIA_REFERENCE_REWRITE_FAILED")
+
+    // Unknown spread + explicit src must still keep srcSet uncertainty!
+    const unknownSpreadWithSrc =
+      '<img {...unknownProps} src="https://img.test/post/b.png" />'
+    const unknownSpreadDetailed =
+      extractImageReferencesDetailed(unknownSpreadWithSrc)
+    expect(unknownSpreadDetailed.hasDynamicImgSrc).toBe(true)
+    expect(unknownSpreadDetailed.uncertainPatterns).toEqual([{ kind: "any" }])
+
+    // 2. Object const spread/computed overrides
+    const objSpreadOverride = [
+      'export const image = {src: "https://img.test/post/b.png", ...{src: "https://img.test/post/a.png"}}',
+      "",
+      "<img src={image.src} />",
+    ].join("\n")
+    expect(extractImageReferences(objSpreadOverride)).toEqual([
+      { url: "https://img.test/post/a.png", count: 1 },
+    ])
+    const objComputedOverride = [
+      'export const image = {src: "https://img.test/post/b.png", [String("src")]: "https://img.test/post/a.png"}',
+      "",
+      "<img src={image.src} />",
+    ].join("\n")
+    const objComputedDetailed =
+      extractImageReferencesDetailed(objComputedOverride)
+    expect(objComputedDetailed.hasDynamicImgSrc).toBe(true)
+    expect(objComputedDetailed.references.map((r) => r.url).sort()).toEqual([
+      "https://img.test/post/a.png",
+      "https://img.test/post/b.png",
+    ])
+
+    // 3. for-of / catch shadowing & module-scoped `undefined`
+    const loopShadow = [
+      'export const src = "https://img.test/post/b.png"',
+      "",
+      '{(() => { for (const src of ["https://img.test/post/a.png"]) return <img src={src} /> })()}',
+    ].join("\n")
+    expect(extractImageReferencesDetailed(loopShadow).hasDynamicImgSrc).toBe(
+      true
+    )
+    const catchShadow = [
+      'export const src = "https://img.test/post/b.png"',
+      "",
+      '{(() => { try { throw "https://img.test/post/a.png" } catch (src) { return <img src={src} /> } })()}',
+    ].join("\n")
+    expect(extractImageReferencesDetailed(catchShadow).hasDynamicImgSrc).toBe(
+      true
+    )
+    const customUndefined = [
+      'export const undefined = "https://img.test/post/a.png"',
+      "",
+      "<img src={undefined} />",
+    ].join("\n")
+    expect(extractImageReferences(customUndefined)).toEqual([
+      { url: "https://img.test/post/a.png", count: 1 },
+    ])
+
+    // 4. `<img{...}/>` prefilter & static tag alias `export const Picture = "img"`
+    const tightSpreadImg = '<img{...{src:"https://img.test/post/a.png"}}/>'
+    expect(mayContainImageSyntax(tightSpreadImg)).toBe(true)
+    expect(extractImageReferences(tightSpreadImg)).toEqual([
+      { url: "https://img.test/post/a.png", count: 1 },
+    ])
+    const pictureAlias = [
+      'export const Picture = "img"',
+      "",
+      '<Picture src="https://img.test/post/a.png" />',
+    ].join("\n")
+    expect(mayContainImageSyntax(pictureAlias)).toBe(true)
+    expect(extractImageReferences(pictureAlias)).toEqual([
+      { url: "https://img.test/post/a.png", count: 1 },
+    ])
+    expect(() =>
+      removeImageReferences(pictureAlias, "https://img.test/post/a.png")
+    ).toThrow("MEDIA_REFERENCE_REWRITE_FAILED")
+
+    // 5. Redefined `MdxBodyImage` with children must NEVER delete text/other images!
+    const customMdxBodyImage = [
+      "export const MdxBodyImage = ({children}) => <aside>{children}</aside>",
+      "",
+      '<MdxBodyImage src="https://img.test/post/b.png">Keep this paragraph. ![other](https://img.test/post/a.png)</MdxBodyImage>',
+    ].join("\n")
+    expect(
+      removeImageReferences(customMdxBodyImage, "https://img.test/post/b.png")
+    ).toEqual({ source: customMdxBodyImage, removed: 0 })
+
+    // 6. `<picture>` with `<source>` refuses removing fallback `<img>`
+    const pictureTag =
+      '<picture><source srcSet="https://img.test/post/a.png 2x" /><img src="https://img.test/post/b.png" /></picture>'
+    expect(
+      extractImageReferences(pictureTag)
+        .map((r) => r.url)
+        .sort()
+    ).toEqual(["https://img.test/post/a.png", "https://img.test/post/b.png"])
+    expect(() =>
+      removeImageReferences(pictureTag, "https://img.test/post/b.png")
+    ).toThrow("MEDIA_REFERENCE_REWRITE_FAILED")
+
+    // 7. Uppercase host / leading space / dot segments normalize to origin match
+    for (const expr of [
+      '<img src={"https://IMG.test/post/" + String("a") + ".png"} />',
+      '<img src={" https://img.test/post/" + String("a") + ".png"} />',
+      '<img src={"https://img.test/post/sub/../" + String("a") + ".png"} />',
+    ]) {
+      const detailed = extractImageReferencesDetailed(expr)
+      expect(detailed.hasDynamicImgSrc).toBe(true)
+      expect(
+        detailed.uncertainPatterns.some((p) =>
+          uncertainPatternMatchesCanonicalUrl(p, "https://img.test/post/a.png")
+        )
+      ).toBe(true)
+      expect(
+        detailed.uncertainPatterns.some((p) =>
+          uncertainPatternMatchesCanonicalUrl(
+            p,
+            "https://elsewhere.invalid/a.png"
+          )
+        )
+      ).toBe(false)
+    }
+
+    // 8. Different-case JSX attributes (`srcSet` vs `srcset`, `src` vs `SRC`)
+    const mixedCaseSrcSet =
+      '<img srcSet="https://img.test/post/a.png 2x" srcset="https://img.test/post/b.png 2x" />'
+    expect(
+      extractImageReferences(mixedCaseSrcSet)
+        .map((r) => r.url)
+        .sort()
+    ).toEqual(["https://img.test/post/a.png", "https://img.test/post/b.png"])
+    expect(() =>
+      removeImageReferences(mixedCaseSrcSet, "https://img.test/post/b.png")
+    ).toThrow("MEDIA_REFERENCE_REWRITE_FAILED")
+
+    const mixedCaseSrc =
+      '<img src="https://img.test/post/a.png" SRC="https://img.test/post/b.png" />'
+    expect(
+      extractImageReferences(mixedCaseSrc)
+        .map((r) => r.url)
+        .sort()
+    ).toEqual(["https://img.test/post/a.png", "https://img.test/post/b.png"])
+    expect(() =>
+      removeImageReferences(mixedCaseSrc, "https://img.test/post/b.png")
+    ).toThrow("MEDIA_REFERENCE_REWRITE_FAILED")
+
+    // 9. Signed negative zero (`1 / -0 < 0` and `${1 / -0}.png`)
+    expect(
+      extractImageReferences(
+        '<img src={1 / -0 < 0 ? "https://img.test/post/a.png" : "https://img.test/post/b.png"} />'
+      )
+    ).toEqual([{ url: "https://img.test/post/a.png", count: 1 }])
+    expect(
+      extractImageReferences('<img src={`https://img.test/post/${1 / -0}.png`} />')
+    ).toEqual([{ url: "https://img.test/post/-Infinity.png", count: 1 }])
+
+    // 10. MDX expression backticks (`Text {"`"} ![real](...) {"`"}`) & 4-space indented fence
+    const exprBacktickDraft =
+      '<div>\n\nText {"`"} ![real](https://img.test/post/a.png) {"`"}'
+    expect(extractFallbackImageReferences(exprBacktickDraft)).toEqual([
+      { url: "https://img.test/post/a.png", count: 1 },
+    ])
+    const indentedFenceDraft = [
+      "<div>",
+      "",
+      "    ~~~js",
+      "    code",
+      "    ~~~",
+      "    ![real](https://img.test/post/a.png)",
+    ].join("\n")
+    expect(extractFallbackImageReferences(indentedFenceDraft)).toEqual([
+      { url: "https://img.test/post/a.png", count: 1 },
+    ])
+
+    // 11. Unquoted HTML `srcset=` in fallback
+    const unquotedHtmlSrcSet =
+      "<img src=https://img.test/post/b.png srcset=https://img.test/post/a.png>"
+    expect(
+      extractFallbackImageReferences(unquotedHtmlSrcSet)
+        .map((r) => r.url)
+        .sort()
+    ).toEqual(["https://img.test/post/a.png", "https://img.test/post/b.png"])
+
+    // 12. Performance: 340 template-literal images in unclosed `<div>` stays fast (O(N))
+    const manyTemplateImgs = [
+      "<div>",
+      "",
+      ...Array.from(
+        { length: 340 },
+        (_, idx) =>
+          `Description ${idx}\n\n<img src={\`https://elsewhere.invalid/a.png\`} />\n`
+      ),
+    ].join("\n")
+    const t0 = Date.now()
+    const manyRes = extractFallbackImageReferences(manyTemplateImgs)
+    const elapsedMs = Date.now() - t0
+    expect(manyRes).toEqual([
+      { url: "https://elsewhere.invalid/a.png", count: 340 },
+    ])
+    expect(elapsedMs).toBeLessThan(1_500)
   })
 })

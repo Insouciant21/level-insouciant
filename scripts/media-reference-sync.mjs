@@ -14,16 +14,27 @@ const mdxImageParser = unified()
 
 const commonMarkFallbackParser = unified().use(remarkParse).use(remarkGfm)
 
-const IMAGE_SYNTAX_PREFILTER_RE =
-  /!\[|<\s*(?:img|mdxbodyimage|source)(?=[\s/>]|$)/i
-const IMAGE_TAG_START_RE = /<\s*(?:img|mdxbodyimage|source)(?=[\s/>])/gi
+const BLOCKED_REFERENCE_STATUSES = new Set([
+  "DELETING",
+  "DELETE_FAILED",
+  "DELETED",
+])
+
+const IMAGE_TAG_PREFILTER_RE =
+  /!\[|<(?:\s|\/\*[\s\S]*?\*\/)*(?:img|mdxbodyimage|source)(?=[\s/>{]|\/\*|$)/i
+const MDX_DECL_RE =
+  /(?:^|\n)[ \t]*(?:export[ \t]+)?(?:const|let|var|function|import)[ \t]+/
+const ANY_JSX_TAG_RE = /<(?:\s|\/\*[\s\S]*?\*\/)*[A-Za-z]/
+
+const IMAGE_TAG_START_RE =
+  /<(?:\s|\/\*[\s\S]*?\*\/)*(?:img|mdxbodyimage|source)(?=[\s/>{]|\/\*)/gi
 const STANDALONE_NON_IMG_TAG_LINE_RE =
-  /^([ \t]*(?:(?:>[ \t]?)|(?:[-+*]|\d{1,9}[.)])[ \t]+)*)([ \t]*(?:<\/?(?!(?:img|mdxbodyimage|source)(?=[\s/>]))[A-Za-z][A-Za-z0-9._-]*\b[^\r\n>]*>[ \t]*)+)$/gim
+  /^([ \t]*(?:(?:>[ \t]?)|(?:[-+*]|\d{1,9}[.)])[ \t]+)*)([ \t]*(?:<\/?(?!(?:img|mdxbodyimage|source)(?=[\s/>{]|\/\*))[A-Za-z][A-Za-z0-9._-]*\b[^\r\n>]*>[ \t]*)+)$/gim
 
 const HTML_IMG_SRC_RE =
-  /<\s*(?:img|mdxbodyimage|source)\b(?:[^>"']|"[^"]*"|'[^']*')*?(?:[\s"'])src\s*=\s*(?:\{\s*(?:"([^"]+)"|'([^']+)'|`([^`$]+)`)\s*\}|"([^"]+)"|'([^']+)'|([^\s"'=<>`{}]+))/gi
+  /<(?:\s|\/\*[\s\S]*?\*\/)*(?:img|mdxbodyimage|source)\b(?:[^>"']|"[^"]*"|'[^']*')*?(?:[\s"'])src\s*=\s*(?:\{\s*(?:"([^"]+)"|'([^']+)'|`([^`$]+)`)\s*\}|"([^"]+)"|'([^']+)'|([^\s"'=<>`{}]+))/gi
 const HTML_IMG_SRCSET_RE =
-  /<\s*(?:img|mdxbodyimage|source)\b(?:[^>"']|"[^"]*"|'[^']*')*?(?:[\s"'])srcset\s*=\s*(?:\{\s*(?:"([^"]+)"|'([^']+)'|`([^`$]+)`)\s*\}|"([^"]+)"|'([^']+)')/gi
+  /<(?:\s|\/\*[\s\S]*?\*\/)*(?:img|mdxbodyimage|source)\b(?:[^>"']|"[^"]*"|'[^']*')*?(?:[\s"'])srcset\s*=\s*(?:\{\s*(?:"([^"]+)"|'([^']+)'|`([^`$]+)`)\s*\}|"([^"]+)"|'([^']+)'|([^\s"'=<>`{}]+))/gi
 const ANGLE_BRACKET_URL_RE = /<(https?:\/\/[^<>\r\n]+)>/gi
 const RAW_HTTP_URL_RE = /\bhttps?:\/\/[^\s"'<>()`]+/gi
 const MULTILINE_MD_DEF_RE =
@@ -38,6 +49,7 @@ const MAX_STATIC_ENV_BINDINGS = 128
 const MAX_TAG_LOOKAHEAD_LINES = 64
 const MAX_TAG_LOOKAHEAD_CHARS = 16_384
 const MAX_TAG_GT_TRIALS = 64
+const MAX_MDX_RECOVERY_ATTEMPTS = 8
 
 const NAMED_CHARACTER_REFERENCES = {
   amp: "&",
@@ -83,13 +95,46 @@ const NAMED_CHARACTER_REFERENCES = {
 }
 
 function mayContainImageSyntax(content) {
-  return IMAGE_SYNTAX_PREFILTER_RE.test(content)
+  if (IMAGE_TAG_PREFILTER_RE.test(content)) {
+    return true
+  }
+  return MDX_DECL_RE.test(content) && ANY_JSX_TAG_RE.test(content)
 }
 
-function isImageTagName(name) {
-  if (!name || typeof name !== "string") return false
-  const lower = name.toLowerCase()
-  return lower === "img" || name === "MdxBodyImage" || lower === "source"
+function resolveJsxImageTagKind(name, env) {
+  if (!name || typeof name !== "string") return { kind: "none" }
+
+  if (name === "img") return { kind: "img", removable: true }
+  if (name === "source") return { kind: "source", removable: false }
+
+  if (name === "MdxBodyImage") {
+    if (env.definedBindings.has("MdxBodyImage")) {
+      const val = env.values.get("MdxBodyImage")
+      if (val && val.values.some((v) => v === "img" || v === "source")) {
+        return { kind: "img", removable: false }
+      }
+      return { kind: "none" }
+    }
+    return { kind: "mdxBodyImage", removable: true }
+  }
+
+  if (!env.shadowed.has(name)) {
+    const compAlias = env.componentAliases.get(name)
+    if (compAlias === "MdxBodyImage") {
+      return { kind: "mdxBodyImage", removable: false }
+    }
+    const bound = env.values.get(name)
+    if (bound) {
+      if (bound.values.some((v) => v === "img")) {
+        return { kind: "img", removable: false }
+      }
+      if (bound.values.some((v) => v === "source")) {
+        return { kind: "source", removable: false }
+      }
+    }
+  }
+
+  return { kind: "none" }
 }
 
 function decodeHtmlCharacterReferences(input) {
@@ -210,10 +255,98 @@ export function canonicalizeAssetUrl(url) {
   return normalizeAssetUrl(normalized.slice(0, queryOrHashIndex))
 }
 
+function normalizeHttpOrigin(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl.trim())
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null
+    }
+    return parsed.origin.toLowerCase()
+  } catch {
+    return null
+  }
+}
+
+function normalizeFullHttpCanonicalUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl.trim())
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null
+    }
+    return canonicalizeAssetUrl(
+      `${parsed.origin.toLowerCase()}${parsed.pathname}`
+    )
+  } catch {
+    return null
+  }
+}
+
+function uncertainPatternMatchesCanonicalUrl(pattern, canonicalUrl) {
+  if (!canonicalUrl) return false
+  if (pattern.kind === "any") return true
+
+  const targetOrigin = normalizeHttpOrigin(canonicalUrl)
+  const targetNormalized =
+    normalizeFullHttpCanonicalUrl(canonicalUrl) ?? canonicalUrl
+
+  if (pattern.kind === "origin") {
+    if (!targetOrigin) return true
+    return targetOrigin === pattern.origin
+  }
+
+  if (pattern.kind === "exact") {
+    if (pattern.canonicalUrl === canonicalUrl) return true
+    const decoded = canonicalizeAssetUrl(
+      decodeHtmlCharacterReferences(pattern.canonicalUrl)
+    )
+    if (decoded === canonicalUrl) return true
+    const patternNorm = normalizeFullHttpCanonicalUrl(decoded)
+    return patternNorm !== null && patternNorm === targetNormalized
+  }
+
+  const prefixes = [pattern.prefix]
+  const decoded = decodeHtmlCharacterReferences(pattern.prefix)
+  if (decoded !== pattern.prefix) prefixes.push(decoded)
+  const lowerTarget = targetNormalized.toLowerCase()
+  for (const prefix of prefixes) {
+    const trimmed = prefix.trimStart()
+    if (!trimmed) return true
+    const lowerPrefix = trimmed.toLowerCase()
+    if (
+      lowerTarget.startsWith(lowerPrefix) ||
+      `${lowerTarget}/`.startsWith(lowerPrefix)
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+function dedupeUncertainPatterns(patterns) {
+  const seen = new Set()
+  const out = []
+  for (const p of patterns) {
+    if (p.kind === "any") return [{ kind: "any" }]
+    const key =
+      p.kind === "exact"
+        ? `exact:${p.canonicalUrl}`
+        : p.kind === "origin"
+          ? `origin:${p.origin}`
+          : `prefix:${p.prefix}`
+    if (!seen.has(key)) {
+      seen.add(key)
+      out.push(p)
+    }
+  }
+  return out
+}
+
 function createEmptyEnv() {
   return {
     values: new Map(),
     objects: new Map(),
+    componentAliases: new Map(),
+    definedBindings: new Set(),
     shadowed: new Set(),
   }
 }
@@ -231,6 +364,8 @@ function withShadowedBindings(env, names) {
   return {
     values: env.values,
     objects: env.objects,
+    componentAliases: env.componentAliases,
+    definedBindings: env.definedBindings,
     shadowed: nextShadowed,
   }
 }
@@ -262,6 +397,38 @@ function collectPatternBindingNames(node, out) {
       } else if (prop.type === "Property") {
         collectPatternBindingNames(prop.value, out)
       }
+    }
+  }
+}
+
+function collectHoistedVarNames(node, out, visited = new Set()) {
+  if (!node || typeof node !== "object" || visited.has(node)) return
+  visited.add(node)
+  if (Array.isArray(node)) {
+    for (const item of node) collectHoistedVarNames(item, out, visited)
+    return
+  }
+  if (
+    node.type === "FunctionDeclaration" ||
+    node.type === "FunctionExpression" ||
+    node.type === "ArrowFunctionExpression"
+  ) {
+    return
+  }
+  if (
+    node.type === "VariableDeclaration" &&
+    node.kind === "var" &&
+    Array.isArray(node.declarations)
+  ) {
+    for (const d of node.declarations) {
+      collectPatternBindingNames(d.id, out)
+    }
+  }
+  for (const key of Object.keys(node)) {
+    if (key === "loc" || key === "start" || key === "end") continue
+    const val = node[key]
+    if (val && typeof val === "object") {
+      collectHoistedVarNames(val, out, visited)
     }
   }
 }
@@ -352,11 +519,14 @@ function applyJsUnaryOp(operator, v) {
 }
 
 function dedupePrimitives(values) {
-  const unique = [...new Set(values)]
-  if (unique.length > MAX_CANDIDATE_BRANCHES) {
-    return {
-      values: unique.slice(0, MAX_CANDIDATE_BRANCHES),
-      truncated: true,
+  const unique = []
+  for (const v of values) {
+    if (!unique.some((existing) => Object.is(existing, v))) {
+      if (unique.length < MAX_CANDIDATE_BRANCHES) {
+        unique.push(v)
+      } else {
+        return { values: unique, truncated: true }
+      }
     }
   }
   return { values: unique, truncated: false }
@@ -384,9 +554,6 @@ function evaluateEstreeValues(expr, env) {
     if (env.shadowed.has(expr.name)) {
       return { values: [], isExactSingle: false, isComplete: false }
     }
-    if (expr.name === "undefined") {
-      return { values: [undefined], isExactSingle: true, isComplete: true }
-    }
     const bound = env.values.get(expr.name)
     if (bound) {
       return {
@@ -394,6 +561,12 @@ function evaluateEstreeValues(expr, env) {
         isExactSingle: false,
         isComplete: bound.isComplete,
       }
+    }
+    if (env.definedBindings.has(expr.name)) {
+      return { values: [], isExactSingle: false, isComplete: false }
+    }
+    if (expr.name === "undefined") {
+      return { values: [undefined], isExactSingle: true, isComplete: true }
     }
     return { values: [], isExactSingle: false, isComplete: false }
   }
@@ -404,8 +577,8 @@ function evaluateEstreeValues(expr, env) {
     typeof expr.object.name === "string" &&
     !env.shadowed.has(expr.object.name)
   ) {
-    const objMap = env.objects.get(expr.object.name)
-    if (objMap) {
+    const objEntry = env.objects.get(expr.object.name)
+    if (objEntry) {
       let propName = null
       if (
         !expr.computed &&
@@ -420,7 +593,18 @@ function evaluateEstreeValues(expr, env) {
         }
       }
       if (propName !== null) {
-        const val = objMap.get(propName)
+        const val = objEntry.props.get(propName)
+        if (objEntry.hasDynamicOverride) {
+          const combined = dedupePrimitives([
+            ...(val?.values ?? []),
+            ...objEntry.dynamicValues,
+          ])
+          return {
+            values: combined.values,
+            isExactSingle: false,
+            isComplete: false,
+          }
+        }
         if (val) {
           return {
             values: [...val.values],
@@ -624,6 +808,105 @@ function evaluateEstreeValues(expr, env) {
   return { values: [], isExactSingle: false, isComplete: false }
 }
 
+function buildPatternFromStringPrefix(rawPrefix) {
+  const trimmed = rawPrefix.trimStart()
+  if (!trimmed) return { kind: "any" }
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    const afterScheme = trimmed.slice(trimmed.indexOf("://") + 3)
+    if (/[/?#]/.test(afterScheme)) {
+      if (trimmed.includes("?") || trimmed.includes("#")) {
+        const exactNorm = normalizeFullHttpCanonicalUrl(trimmed)
+        if (exactNorm) return { kind: "exact", canonicalUrl: exactNorm }
+      }
+      const origin = normalizeHttpOrigin(trimmed)
+      if (origin) return { kind: "origin", origin }
+      return { kind: "any" }
+    }
+    return { kind: "prefix", prefix: trimmed.toLowerCase() }
+  }
+
+  return { kind: "any" }
+}
+
+function extractLeadingStringPrefix(expr, env) {
+  if (!expr || typeof expr !== "object") return null
+
+  const evaluated = evaluateEstreeValues(expr, env)
+  if (
+    evaluated.isComplete &&
+    evaluated.values.length === 1 &&
+    typeof evaluated.values[0] === "string"
+  ) {
+    return evaluated.values[0]
+  }
+
+  if (expr.type === "TemplateLiteral" && Array.isArray(expr.quasis)) {
+    const q0 = expr.quasis[0]?.value?.cooked ?? ""
+    if (q0.length > 0) return q0
+    if (Array.isArray(expr.expressions) && expr.expressions.length > 0) {
+      return extractLeadingStringPrefix(expr.expressions[0], env)
+    }
+    return null
+  }
+
+  if (expr.type === "BinaryExpression" && expr.operator === "+") {
+    const leftPrefix = extractLeadingStringPrefix(expr.left, env)
+    if (leftPrefix !== null) return leftPrefix
+    return null
+  }
+
+  return null
+}
+
+function buildUncertainPatternsFromExpr(expr, env, isSrcSet) {
+  if (isSrcSet || !expr || typeof expr !== "object") {
+    return [{ kind: "any" }]
+  }
+
+  if (expr.type === "ConditionalExpression") {
+    const testEval = evaluateEstreeValues(expr.test, env)
+    if (testEval.isComplete && testEval.values.length === 1) {
+      return buildUncertainPatternsFromExpr(
+        Boolean(testEval.values[0]) ? expr.consequent : expr.alternate,
+        env,
+        false
+      )
+    }
+    return dedupeUncertainPatterns([
+      ...buildUncertainPatternsFromExpr(expr.consequent, env, false),
+      ...buildUncertainPatternsFromExpr(expr.alternate, env, false),
+    ])
+  }
+
+  if (expr.type === "LogicalExpression") {
+    const leftEval = evaluateEstreeValues(expr.left, env)
+    if (leftEval.isComplete && leftEval.values.length === 1) {
+      const lv = leftEval.values[0]
+      if (expr.operator === "&&" && lv) {
+        return buildUncertainPatternsFromExpr(expr.right, env, false)
+      }
+      if (expr.operator === "||" && !lv) {
+        return buildUncertainPatternsFromExpr(expr.right, env, false)
+      }
+      if (expr.operator === "??" && (lv === null || lv === undefined)) {
+        return buildUncertainPatternsFromExpr(expr.right, env, false)
+      }
+    }
+    return dedupeUncertainPatterns([
+      ...buildUncertainPatternsFromExpr(expr.left, env, false),
+      ...buildUncertainPatternsFromExpr(expr.right, env, false),
+    ])
+  }
+
+  const prefix = extractLeadingStringPrefix(expr, env)
+  if (prefix !== null && prefix.length > 0) {
+    return [buildPatternFromStringPrefix(prefix)]
+  }
+
+  return [{ kind: "any" }]
+}
+
 function extractStringCandidates(valEval, isSrcSet) {
   const stringVals = valEval.values
     .filter((v) => typeof v === "string")
@@ -631,30 +914,13 @@ function extractStringCandidates(valEval, isSrcSet) {
     .filter(Boolean)
 
   if (!isSrcSet) {
-    const unique = [...new Set(stringVals)]
-    return {
-      urls: unique,
-      isExactSingleUrl:
-        valEval.isExactSingle &&
-        valEval.isComplete &&
-        unique.length === 1 &&
-        valEval.values.length === 1,
-    }
+    return { urls: [...new Set(stringVals)] }
   }
 
-  const parsedUrls = [
-    ...new Set(stringVals.flatMap((s) => parseSrcSetUrls(s)).filter(Boolean)),
-  ]
-  const canonicals = [
-    ...new Set(parsedUrls.map((u) => canonicalizeAssetUrl(u))),
-  ]
   return {
-    urls: parsedUrls,
-    isExactSingleUrl:
-      valEval.isExactSingle &&
-      valEval.isComplete &&
-      canonicals.length === 1 &&
-      parsedUrls.length > 0,
+    urls: [
+      ...new Set(stringVals.flatMap((s) => parseSrcSetUrls(s)).filter(Boolean)),
+    ],
   }
 }
 
@@ -686,22 +952,135 @@ function evaluatePropertyKey(prop, env) {
   return { kind: "dynamic" }
 }
 
-function collectStaticEnvFromProgram(program, env) {
+function collectMutatedIdentifiers(root, out, visited = new Set()) {
+  if (!root || typeof root !== "object" || visited.has(root)) return
+  visited.add(root)
+  if (Array.isArray(root)) {
+    for (const item of root) collectMutatedIdentifiers(item, out, visited)
+    return
+  }
+  if (root.type === "AssignmentExpression" && root.left) {
+    if (root.left.type === "Identifier" && typeof root.left.name === "string") {
+      out.add(root.left.name)
+    } else if (
+      root.left.type === "MemberExpression" &&
+      root.left.object?.type === "Identifier" &&
+      typeof root.left.object.name === "string"
+    ) {
+      out.add(root.left.object.name)
+    }
+  } else if (
+    root.type === "UnaryExpression" &&
+    root.operator === "delete" &&
+    root.argument?.type === "MemberExpression" &&
+    root.argument.object?.type === "Identifier" &&
+    typeof root.argument.object.name === "string"
+  ) {
+    out.add(root.argument.object.name)
+  } else if (root.type === "CallExpression" && Array.isArray(root.arguments)) {
+    for (const arg of root.arguments) {
+      if (arg?.type === "Identifier" && typeof arg.name === "string") {
+        out.add(arg.name)
+      }
+    }
+  }
+  for (const key of Object.keys(root)) {
+    if (key === "loc" || key === "start" || key === "end") continue
+    const val = root[key]
+    if (val && typeof val === "object") {
+      collectMutatedIdentifiers(val, out, visited)
+    }
+  }
+}
+
+function populateObjectEntryFromExpr(objExpr, env, entry) {
+  if (
+    objExpr.type !== "ObjectExpression" ||
+    !Array.isArray(objExpr.properties)
+  ) {
+    entry.hasDynamicOverride = true
+    return
+  }
+  for (const prop of objExpr.properties) {
+    if (prop.type === "SpreadElement") {
+      const arg = prop.argument
+      if (arg?.type === "ObjectExpression") {
+        populateObjectEntryFromExpr(arg, env, entry)
+      } else if (
+        arg?.type === "Identifier" &&
+        typeof arg.name === "string" &&
+        !env.shadowed.has(arg.name)
+      ) {
+        const refEntry = env.objects.get(arg.name)
+        if (refEntry) {
+          for (const [k, v] of refEntry.props.entries()) {
+            entry.props.set(k, v)
+          }
+          if (refEntry.hasDynamicOverride) {
+            entry.hasDynamicOverride = true
+            entry.dynamicValues.push(...refEntry.dynamicValues)
+          }
+        } else {
+          entry.hasDynamicOverride = true
+        }
+      } else {
+        entry.hasDynamicOverride = true
+      }
+      continue
+    }
+
+    if (prop.type === "Property") {
+      const keyInfo = evaluatePropertyKey(prop, env)
+      const valEval = evaluateEstreeValues(prop.value, env)
+      if (keyInfo.kind === "exact") {
+        entry.props.set(keyInfo.name, valEval)
+      } else {
+        entry.hasDynamicOverride = true
+        entry.dynamicValues.push(...valEval.values)
+      }
+    }
+  }
+}
+
+function collectStaticEnvFromProgram(program, env, mutatedIds) {
   if (!program || !Array.isArray(program.body)) return
   for (const stmt of program.body) {
-    if (env.values.size + env.objects.size >= MAX_STATIC_ENV_BINDINGS) return
+    if (stmt.type === "ImportDeclaration" && Array.isArray(stmt.specifiers)) {
+      for (const spec of stmt.specifiers) {
+        if (
+          spec.local?.type === "Identifier" &&
+          typeof spec.local.name === "string"
+        ) {
+          env.definedBindings.add(spec.local.name)
+        }
+      }
+      continue
+    }
+
     const decl =
       stmt.type === "ExportNamedDeclaration" ? stmt.declaration : stmt
+    if (!decl) continue
+
     if (
-      decl?.type === "VariableDeclaration" &&
-      decl.kind === "const" &&
+      (decl.type === "FunctionDeclaration" ||
+        decl.type === "ClassDeclaration") &&
+      decl.id?.type === "Identifier" &&
+      typeof decl.id.name === "string"
+    ) {
+      env.definedBindings.add(decl.id.name)
+      continue
+    }
+
+    if (
+      decl.type === "VariableDeclaration" &&
       Array.isArray(decl.declarations)
     ) {
       for (const declarator of decl.declarations) {
-        if (env.values.size + env.objects.size >= MAX_STATIC_ENV_BINDINGS) {
-          return
-        }
+        collectPatternBindingNames(declarator.id, env.definedBindings)
+
         if (
+          decl.kind !== "const" ||
+          env.values.size + env.objects.size >= MAX_STATIC_ENV_BINDINGS ||
           declarator.id?.type !== "Identifier" ||
           typeof declarator.id.name !== "string" ||
           !declarator.init
@@ -709,24 +1088,24 @@ function collectStaticEnvFromProgram(program, env) {
           continue
         }
         const varName = declarator.id.name
+
         if (
-          declarator.init.type === "ObjectExpression" &&
-          Array.isArray(declarator.init.properties)
+          declarator.init.type === "Identifier" &&
+          declarator.init.name === "MdxBodyImage" &&
+          !env.definedBindings.has("MdxBodyImage")
         ) {
-          const propMap = new Map()
-          for (const prop of declarator.init.properties) {
-            if (prop.type !== "Property") continue
-            const keyInfo = evaluatePropertyKey(prop, env)
-            if (keyInfo.kind === "exact") {
-              const valEval = evaluateEstreeValues(prop.value, env)
-              if (valEval.values.length > 0 || valEval.isComplete) {
-                propMap.set(keyInfo.name, valEval)
-              }
-            }
+          env.componentAliases.set(varName, "MdxBodyImage")
+          continue
+        }
+
+        if (declarator.init.type === "ObjectExpression") {
+          const entry = {
+            props: new Map(),
+            hasDynamicOverride: mutatedIds.has(varName),
+            dynamicValues: [],
           }
-          if (propMap.size > 0) {
-            env.objects.set(varName, propMap)
-          }
+          populateObjectEntryFromExpr(declarator.init, env, entry)
+          env.objects.set(varName, entry)
           continue
         }
 
@@ -741,10 +1120,31 @@ function collectStaticEnvFromProgram(program, env) {
 
 function collectStaticEnvFromTree(tree) {
   const env = createEmptyEnv()
+  const mutatedIds = new Set()
+  visit(tree, (node) => {
+    if (node.data?.estree) {
+      collectMutatedIdentifiers(node.data.estree, mutatedIds)
+    }
+    if (Array.isArray(node.attributes)) {
+      for (const attr of node.attributes) {
+        if (attr.data?.estree) {
+          collectMutatedIdentifiers(attr.data.estree, mutatedIds)
+        }
+        if (
+          attr.value &&
+          typeof attr.value === "object" &&
+          attr.value.data?.estree
+        ) {
+          collectMutatedIdentifiers(attr.value.data.estree, mutatedIds)
+        }
+      }
+    }
+  })
+
   if (!Array.isArray(tree.children)) return env
   for (const child of tree.children) {
     if (child.type === "mdxjsEsm") {
-      collectStaticEnvFromProgram(child.data?.estree, env)
+      collectStaticEnvFromProgram(child.data?.estree, env, mutatedIds)
     }
   }
   return env
@@ -752,46 +1152,220 @@ function collectStaticEnvFromTree(tree) {
 
 function createInitialAttrState() {
   return {
-    srcUrls: [],
-    srcUncertain: false,
-    srcSetUrls: [],
-    srcSetUncertain: false,
+    srcBySpelling: new Map(),
+    srcSetBySpelling: new Map(),
+    spreadSrcUncertain: false,
+    spreadSrcPatterns: [],
+    spreadSrcSetUncertain: false,
+    spreadSrcSetPatterns: [],
+    extraUrls: [],
   }
 }
 
-function applySrcValueToState(state, expr, env, isSrcSet) {
+function cloneAttrState(state) {
+  return {
+    srcBySpelling: new Map(state.srcBySpelling),
+    srcSetBySpelling: new Map(state.srcSetBySpelling),
+    spreadSrcUncertain: state.spreadSrcUncertain,
+    spreadSrcPatterns: [...state.spreadSrcPatterns],
+    spreadSrcSetUncertain: state.spreadSrcSetUncertain,
+    spreadSrcSetPatterns: [...state.spreadSrcSetPatterns],
+    extraUrls: [...state.extraUrls],
+  }
+}
+
+function setAttrSlotLiteral(state, attrName, rawValue) {
+  const next = cloneAttrState(state)
+  const lower = attrName.toLowerCase()
+  const trimmed = rawValue.trim()
+
+  if (lower === "src") {
+    next.srcBySpelling.set(attrName, {
+      urls: trimmed ? [trimmed] : [],
+      uncertain: false,
+      patterns: [],
+    })
+    if (attrName === "src") {
+      next.spreadSrcUncertain = false
+      next.spreadSrcPatterns = []
+    }
+    return next
+  }
+
+  if (lower === "srcset") {
+    next.srcSetBySpelling.set(attrName, {
+      urls: trimmed ? parseSrcSetUrls(trimmed) : [],
+      uncertain: false,
+      patterns: [],
+    })
+    return next
+  }
+
+  return next
+}
+
+function applySrcExprToState(state, attrName, expr, env) {
+  const next = cloneAttrState(state)
+  const lower = attrName.toLowerCase()
+  const isSrcSet = lower === "srcset"
   const valEval = evaluateEstreeValues(expr, env)
   const extracted = extractStringCandidates(valEval, isSrcSet)
-  if (!isSrcSet) {
-    return {
-      ...state,
-      srcUrls: valEval.isComplete
-        ? extracted.urls
-        : [...new Set([...state.srcUrls, ...extracted.urls])],
-      srcUncertain: !valEval.isComplete,
-    }
-  }
-  return {
-    ...state,
-    srcSetUrls: valEval.isComplete
+  const patterns = !valEval.isComplete
+    ? buildUncertainPatternsFromExpr(expr, env, isSrcSet)
+    : []
+
+  const slotMap = isSrcSet ? next.srcSetBySpelling : next.srcBySpelling
+  const prevSlot = slotMap.get(attrName)
+  slotMap.set(attrName, {
+    urls: valEval.isComplete
       ? extracted.urls
-      : [...new Set([...state.srcSetUrls, ...extracted.urls])],
-    srcSetUncertain: !valEval.isComplete,
+      : [...new Set([...(prevSlot?.urls ?? []), ...extracted.urls])],
+    uncertain: !valEval.isComplete,
+    patterns,
+  })
+
+  if (!isSrcSet && attrName === "src" && valEval.isComplete) {
+    next.spreadSrcUncertain = false
+    next.spreadSrcPatterns = []
   }
+
+  return next
+}
+
+function applyEvaluatedPropToState(state, attrName, valEval) {
+  const next = cloneAttrState(state)
+  const lower = attrName.toLowerCase()
+  const isSrcSet = lower === "srcset"
+  const extracted = extractStringCandidates(valEval, isSrcSet)
+  const slotMap = isSrcSet ? next.srcSetBySpelling : next.srcBySpelling
+  const prevSlot = slotMap.get(attrName)
+  slotMap.set(attrName, {
+    urls: valEval.isComplete
+      ? extracted.urls
+      : [...new Set([...(prevSlot?.urls ?? []), ...extracted.urls])],
+    uncertain: !valEval.isComplete,
+    patterns: !valEval.isComplete ? [{ kind: "any" }] : [],
+  })
+  if (!isSrcSet && attrName === "src" && valEval.isComplete) {
+    next.spreadSrcUncertain = false
+    next.spreadSrcPatterns = []
+  }
+  return next
+}
+
+function markUnknownSpread(state) {
+  const next = cloneAttrState(state)
+  next.spreadSrcUncertain = true
+  next.spreadSrcPatterns = [{ kind: "any" }]
+  next.spreadSrcSetUncertain = true
+  next.spreadSrcSetPatterns = [{ kind: "any" }]
+  return next
 }
 
 function mergeBranchStates(a, b) {
+  const merged = createInitialAttrState()
+  const mergeMaps = (m1, m2, out) => {
+    const keys = new Set([...m1.keys(), ...m2.keys()])
+    for (const k of keys) {
+      const s1 = m1.get(k)
+      const s2 = m2.get(k)
+      out.set(k, {
+        urls: [...new Set([...(s1?.urls ?? []), ...(s2?.urls ?? [])])],
+        uncertain: Boolean(s1?.uncertain || s2?.uncertain),
+        patterns: dedupeUncertainPatterns([
+          ...(s1?.patterns ?? []),
+          ...(s2?.patterns ?? []),
+        ]),
+      })
+    }
+  }
+  mergeMaps(a.srcBySpelling, b.srcBySpelling, merged.srcBySpelling)
+  mergeMaps(a.srcSetBySpelling, b.srcSetBySpelling, merged.srcSetBySpelling)
+  merged.spreadSrcUncertain = a.spreadSrcUncertain || b.spreadSrcUncertain
+  merged.spreadSrcPatterns = dedupeUncertainPatterns([
+    ...a.spreadSrcPatterns,
+    ...b.spreadSrcPatterns,
+  ])
+  merged.spreadSrcSetUncertain =
+    a.spreadSrcSetUncertain || b.spreadSrcSetUncertain
+  merged.spreadSrcSetPatterns = dedupeUncertainPatterns([
+    ...a.spreadSrcSetPatterns,
+    ...b.spreadSrcSetPatterns,
+  ])
+  merged.extraUrls = [...new Set([...a.extraUrls, ...b.extraUrls])]
+  return merged
+}
+
+function finalizeImgState(state) {
+  const urls = []
+  let hasUncertainSrc = state.spreadSrcUncertain || state.spreadSrcSetUncertain
+  const uncertainPatterns = [
+    ...state.spreadSrcPatterns,
+    ...state.spreadSrcSetPatterns,
+  ]
+
+  for (const slot of state.srcBySpelling.values()) {
+    for (const u of slot.urls) urls.push(u)
+    if (slot.uncertain) {
+      hasUncertainSrc = true
+      uncertainPatterns.push(...slot.patterns)
+    }
+  }
+  for (const slot of state.srcSetBySpelling.values()) {
+    for (const u of slot.urls) urls.push(u)
+    if (slot.uncertain) {
+      hasUncertainSrc = true
+      uncertainPatterns.push(...slot.patterns)
+    }
+  }
+
   return {
-    srcUrls: [...new Set([...a.srcUrls, ...b.srcUrls])],
-    srcUncertain: a.srcUncertain || b.srcUncertain,
-    srcSetUrls: [...new Set([...a.srcSetUrls, ...b.srcSetUrls])],
-    srcSetUncertain: a.srcSetUncertain || b.srcSetUncertain,
+    urls: [...new Set([...urls, ...state.extraUrls])],
+    hasUncertainSrc,
+    uncertainPatterns: hasUncertainSrc
+      ? dedupeUncertainPatterns(
+          uncertainPatterns.length > 0 ? uncertainPatterns : [{ kind: "any" }]
+        )
+      : [],
   }
 }
 
 function applySpreadExpressionToImgState(expr, state, env) {
   if (!expr || typeof expr !== "object") {
-    return { ...state, srcUncertain: true }
+    return markUnknownSpread(state)
+  }
+
+  if (
+    expr.type === "Identifier" &&
+    typeof expr.name === "string" &&
+    !env.shadowed.has(expr.name)
+  ) {
+    const objEntry = env.objects.get(expr.name)
+    if (objEntry) {
+      let next = cloneAttrState(state)
+      for (const [key, valEval] of objEntry.props.entries()) {
+        const lower = key.toLowerCase()
+        if (lower === "src" || lower === "srcset") {
+          next = applyEvaluatedPropToState(next, key, valEval)
+        }
+      }
+      if (objEntry.hasDynamicOverride) {
+        const extraSrc = extractStringCandidates(
+          { values: objEntry.dynamicValues, isComplete: false },
+          false
+        ).urls
+        const extraSrcSet = extractStringCandidates(
+          { values: objEntry.dynamicValues, isComplete: false },
+          true
+        ).urls
+        next.extraUrls = [
+          ...new Set([...next.extraUrls, ...extraSrc, ...extraSrcSet]),
+        ]
+        next = markUnknownSpread(next)
+      }
+      return next
+    }
+    return markUnknownSpread(state)
   }
 
   if (expr.type === "ObjectExpression" && Array.isArray(expr.properties)) {
@@ -807,20 +1381,15 @@ function applySpreadExpressionToImgState(expr, state, env) {
           const valEval = evaluateEstreeValues(prop.value, env)
           const extraSrc = extractStringCandidates(valEval, false).urls
           const extraSrcSet = extractStringCandidates(valEval, true).urls
-          next = {
-            ...next,
-            srcUrls: [
-              ...new Set([...next.srcUrls, ...extraSrc, ...extraSrcSet]),
-            ],
-            srcUncertain: true,
-          }
+          next = markUnknownSpread(next)
+          next.extraUrls = [
+            ...new Set([...next.extraUrls, ...extraSrc, ...extraSrcSet]),
+          ]
           continue
         }
         const lowerKey = keyInfo.name.toLowerCase()
-        if (lowerKey === "src") {
-          next = applySrcValueToState(next, prop.value, env, false)
-        } else if (lowerKey === "srcset") {
-          next = applySrcValueToState(next, prop.value, env, true)
+        if (lowerKey === "src" || lowerKey === "srcset") {
+          next = applySrcExprToState(next, keyInfo.name, prop.value, env)
         }
       }
     }
@@ -876,65 +1445,46 @@ function applySpreadExpressionToImgState(expr, state, env) {
     )
   }
 
-  return { ...state, srcUncertain: true }
+  return markUnknownSpread(state)
 }
 
 function inspectJsxImgSrc(node, env) {
   if (
     (node.type !== "mdxJsxFlowElement" && node.type !== "mdxJsxTextElement") ||
-    !isImageTagName(node.name) ||
     !Array.isArray(node.attributes)
   ) {
-    return { urls: [], hasUncertainSrc: false }
+    return { urls: [], hasUncertainSrc: false, uncertainPatterns: [] }
+  }
+
+  if (resolveJsxImageTagKind(node.name, env).kind === "none") {
+    return { urls: [], hasUncertainSrc: false, uncertainPatterns: [] }
   }
 
   let state = createInitialAttrState()
-
   for (const attr of node.attributes) {
     if (attr.type === "mdxJsxAttribute" && typeof attr.name === "string") {
       const lowerAttr = attr.name.toLowerCase()
       if (lowerAttr !== "src" && lowerAttr !== "srcset") continue
-      const isSrcSet = lowerAttr === "srcset"
-
       if (typeof attr.value === "string") {
-        const trimmed = attr.value.trim()
-        if (!isSrcSet) {
-          state = {
-            ...state,
-            srcUrls: trimmed ? [trimmed] : [],
-            srcUncertain: false,
-          }
-        } else {
-          state = {
-            ...state,
-            srcSetUrls: trimmed ? parseSrcSetUrls(trimmed) : [],
-            srcSetUncertain: false,
-          }
-        }
+        state = setAttrSlotLiteral(state, attr.name, attr.value)
         continue
       }
-
       if (
         attr.value &&
         typeof attr.value === "object" &&
         attr.value.type === "mdxJsxAttributeValueExpression"
       ) {
         const expr = unwrapEstreeExpression(attr.value.data?.estree)
-        state = applySrcValueToState(state, expr, env, isSrcSet)
+        state = applySrcExprToState(state, attr.name, expr, env)
       }
       continue
     }
-
     if (attr.type === "mdxJsxExpressionAttribute") {
       const expr = unwrapEstreeExpression(attr.data?.estree)
       state = applySpreadExpressionToImgState(expr, state, env)
     }
   }
-
-  return {
-    urls: [...new Set([...state.srcUrls, ...state.srcSetUrls])],
-    hasUncertainSrc: state.srcUncertain || state.srcSetUncertain,
-  }
+  return finalizeImgState(state)
 }
 
 function getJsxIdentifierName(nameNode) {
@@ -955,59 +1505,39 @@ function inspectEstreeJsxImgElement(jsxEl, env) {
   if (
     !opening ||
     opening.type !== "JSXOpeningElement" ||
-    !isImageTagName(tagName)
+    resolveJsxImageTagKind(tagName, env).kind === "none"
   ) {
-    return { urls: [], hasUncertainSrc: false }
+    return { urls: [], hasUncertainSrc: false, uncertainPatterns: [] }
   }
 
   let state = createInitialAttrState()
-
   for (const attr of opening.attributes ?? []) {
     if (attr.type === "JSXAttribute") {
       const attrName = getJsxIdentifierName(attr.name)
       if (!attrName) continue
       const lowerAttr = attrName.toLowerCase()
       if (lowerAttr !== "src" && lowerAttr !== "srcset") continue
-      const isSrcSet = lowerAttr === "srcset"
-
       const val = attr.value
       if (val?.type === "Literal" && typeof val.value === "string") {
-        const trimmed = val.value.trim()
-        if (!isSrcSet) {
-          state = {
-            ...state,
-            srcUrls: trimmed ? [trimmed] : [],
-            srcUncertain: false,
-          }
-        } else {
-          state = {
-            ...state,
-            srcSetUrls: trimmed ? parseSrcSetUrls(trimmed) : [],
-            srcSetUncertain: false,
-          }
-        }
+        state = setAttrSlotLiteral(state, attrName, val.value)
       } else if (val?.type === "JSXExpressionContainer") {
-        state = applySrcValueToState(state, val.expression, env, isSrcSet)
+        state = applySrcExprToState(state, attrName, val.expression, env)
       }
       continue
     }
-
     if (attr.type === "JSXSpreadAttribute") {
       state = applySpreadExpressionToImgState(attr.argument, state, env)
     }
   }
-
-  return {
-    urls: [...new Set([...state.srcUrls, ...state.srcSetUrls])],
-    hasUncertainSrc: state.srcUncertain || state.srcSetUncertain,
-  }
+  return finalizeImgState(state)
 }
 
 function collectEstreeNestedImgInfo(estree, env) {
   const urls = []
   let hasUncertainSrc = false
+  const uncertainPatterns = []
   if (!estree || typeof estree !== "object") {
-    return { urls, hasUncertainSrc }
+    return { urls, hasUncertainSrc, uncertainPatterns }
   }
 
   const visited = new Set()
@@ -1030,6 +1560,9 @@ function collectEstreeNestedImgInfo(estree, env) {
       for (const p of node.params ?? []) {
         collectPatternBindingNames(p, shadowed)
       }
+      if (node.body) {
+        collectHoistedVarNames(node.body, shadowed)
+      }
       nextEnv = withShadowedBindings(currentEnv, shadowed)
     } else if (node.type === "BlockStatement" && Array.isArray(node.body)) {
       const shadowed = new Set()
@@ -1041,17 +1574,78 @@ function collectEstreeNestedImgInfo(estree, env) {
           for (const d of stmt.declarations) {
             collectPatternBindingNames(d.id, shadowed)
           }
-        } else if (stmt.type === "FunctionDeclaration" && stmt.id) {
+        } else if (
+          (stmt.type === "FunctionDeclaration" ||
+            stmt.type === "ClassDeclaration") &&
+          stmt.id
+        ) {
           collectPatternBindingNames(stmt.id, shadowed)
         }
       }
+      nextEnv = withShadowedBindings(currentEnv, shadowed)
+    } else if (
+      node.type === "ForStatement" &&
+      node.init?.type === "VariableDeclaration" &&
+      Array.isArray(node.init.declarations)
+    ) {
+      const shadowed = new Set()
+      for (const d of node.init.declarations) {
+        collectPatternBindingNames(d.id, shadowed)
+      }
+      nextEnv = withShadowedBindings(currentEnv, shadowed)
+    } else if (
+      (node.type === "ForInStatement" || node.type === "ForOfStatement") &&
+      node.left
+    ) {
+      const shadowed = new Set()
+      if (
+        node.left.type === "VariableDeclaration" &&
+        Array.isArray(node.left.declarations)
+      ) {
+        for (const d of node.left.declarations) {
+          collectPatternBindingNames(d.id, shadowed)
+        }
+      } else {
+        collectPatternBindingNames(node.left, shadowed)
+      }
+      nextEnv = withShadowedBindings(currentEnv, shadowed)
+    } else if (node.type === "CatchClause" && node.param) {
+      const shadowed = new Set()
+      collectPatternBindingNames(node.param, shadowed)
+      nextEnv = withShadowedBindings(currentEnv, shadowed)
+    } else if (node.type === "SwitchStatement" && Array.isArray(node.cases)) {
+      const shadowed = new Set()
+      for (const c of node.cases) {
+        if (Array.isArray(c.consequent)) {
+          for (const stmt of c.consequent) {
+            if (
+              stmt.type === "VariableDeclaration" &&
+              Array.isArray(stmt.declarations)
+            ) {
+              for (const d of stmt.declarations) {
+                collectPatternBindingNames(d.id, shadowed)
+              }
+            }
+          }
+        }
+      }
+      nextEnv = withShadowedBindings(currentEnv, shadowed)
+    } else if (
+      (node.type === "ClassDeclaration" || node.type === "ClassExpression") &&
+      node.id
+    ) {
+      const shadowed = new Set()
+      collectPatternBindingNames(node.id, shadowed)
       nextEnv = withShadowedBindings(currentEnv, shadowed)
     }
 
     if (node.type === "JSXElement") {
       const info = inspectEstreeJsxImgElement(node, nextEnv)
       for (const u of info.urls) urls.push(u)
-      if (info.hasUncertainSrc) hasUncertainSrc = true
+      if (info.hasUncertainSrc) {
+        hasUncertainSrc = true
+        uncertainPatterns.push(...info.uncertainPatterns)
+      }
     }
 
     for (const key of Object.keys(node)) {
@@ -1064,18 +1658,26 @@ function collectEstreeNestedImgInfo(estree, env) {
   }
 
   walk(estree, env)
-  return { urls, hasUncertainSrc }
+  return {
+    urls,
+    hasUncertainSrc,
+    uncertainPatterns: dedupeUncertainPatterns(uncertainPatterns),
+  }
 }
 
 function collectAllNestedEstreeImgInfo(node, env) {
   const urls = []
   let hasUncertainSrc = false
+  const uncertainPatterns = []
 
   const merge = (estree) => {
     if (!estree) return
     const info = collectEstreeNestedImgInfo(estree, env)
     for (const u of info.urls) urls.push(u)
-    if (info.hasUncertainSrc) hasUncertainSrc = true
+    if (info.hasUncertainSrc) {
+      hasUncertainSrc = true
+      uncertainPatterns.push(...info.uncertainPatterns)
+    }
   }
 
   if (
@@ -1103,12 +1705,35 @@ function collectAllNestedEstreeImgInfo(node, env) {
     }
   }
 
-  return { urls, hasUncertainSrc }
+  return {
+    urls,
+    hasUncertainSrc,
+    uncertainPatterns: dedupeUncertainPatterns(uncertainPatterns),
+  }
 }
 
 // ---------------------------------------------------------------------------
-// Real CommonMark + GFM + MDX fallback engine (mirror of src/lib/media/references.ts)
+// Tier 1 + Tier 2 fallback engine (mirror of src/lib/media/references.ts)
 // ---------------------------------------------------------------------------
+
+function tryRecoverMdxByClosingTags(source) {
+  let candidate = source
+  for (let i = 0; i < MAX_MDX_RECOVERY_ATTEMPTS; i += 1) {
+    try {
+      return mdxImageParser.parse(candidate)
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error)
+      const match = /Expected a closing tag for `<([A-Za-z][A-Za-z0-9._-]*)>`/.exec(
+        msg
+      )
+      if (!match?.[1]) {
+        return null
+      }
+      candidate = `${candidate}\n</${match[1]}>`
+    }
+  }
+  return null
+}
 
 function neutralizeStandaloneWrapperTags(source) {
   return source.replace(
@@ -1117,32 +1742,56 @@ function neutralizeStandaloneWrapperTags(source) {
   )
 }
 
-function findMarkdownCodeRanges(source) {
-  const neutralized = neutralizeStandaloneWrapperTags(source)
-  const tree = commonMarkFallbackParser.parse(neutralized)
+function extractFencedSubRangesFromCodeBlock(text, baseStart) {
   const ranges = []
+  let pos = 0
+  let openFence = null
 
-  visit(tree, (node) => {
-    const start = node.position?.start?.offset
-    const end = node.position?.end?.offset
-    if (start === undefined || end === undefined || start >= end) return
+  while (pos < text.length) {
+    const nl = text.indexOf("\n", pos)
+    const lineEnd = nl === -1 ? text.length : nl + 1
+    const rawLine = text.slice(pos, nl === -1 ? text.length : nl)
+    const stripped = rawLine
+      .replace(/^[ \t]*(?:(?:>[ \t]?)|(?:[-+*]|\d{1,9}[.)])[ \t]+)*/g, "")
+      .trimStart()
 
-    if (node.type === "inlineCode") {
-      ranges.push({ start, end })
-      return
-    }
-
-    if (node.type === "code") {
-      const firstLine = neutralized.slice(start, end).split(/\r?\n/, 1)[0] ?? ""
-      const strippedFirst = firstLine
-        .replace(/^[ \t]*(?:(?:>[ \t]?)|(?:[-+*]|\d{1,9}[.)])[ \t]+)*/g, "")
-        .trimStart()
-      if (/^(?:`{3,}|~{3,})/.test(strippedFirst)) {
-        ranges.push({ start, end })
+    if (openFence) {
+      const closeMatch = /^(`{3,}|~{3,})[ \t\r]*$/.exec(stripped)
+      if (
+        closeMatch &&
+        closeMatch[1][0] === openFence.char &&
+        closeMatch[1].length >= openFence.length
+      ) {
+        ranges.push({
+          start: baseStart + openFence.start,
+          end: baseStart + lineEnd,
+        })
+        openFence = null
+      }
+    } else {
+      const openMatch = /^(`{3,}|~{3,})(.*)$/.exec(stripped)
+      if (openMatch) {
+        const marker = openMatch[1]
+        const info = openMatch[2] ?? ""
+        const char = marker[0]
+        if (char === "~" || !info.includes("`")) {
+          openFence = { char, length: marker.length, start: pos }
+        }
       }
     }
-  })
+    pos = lineEnd
+  }
 
+  if (openFence) {
+    ranges.push({
+      start: baseStart + openFence.start,
+      end: baseStart + text.length,
+    })
+  }
+  return ranges
+}
+
+function mergeRanges(ranges) {
   if (ranges.length <= 1) return ranges
   ranges.sort((a, b) => a.start - b.start || a.end - b.end)
   const merged = [ranges[0]]
@@ -1156,6 +1805,49 @@ function findMarkdownCodeRanges(source) {
     }
   }
   return merged
+}
+
+function findMarkdownCodeRanges(source, options) {
+  const neutralized = neutralizeStandaloneWrapperTags(source)
+  const tree = commonMarkFallbackParser.parse(neutralized)
+  const ranges = []
+
+  visit(tree, (node) => {
+    const start = node.position?.start?.offset
+    const end = node.position?.end?.offset
+    if (start === undefined || end === undefined || start >= end) return
+
+    if (node.type === "inlineCode") {
+      if (!options?.fencesOnly) {
+        ranges.push({ start, end })
+      }
+      return
+    }
+
+    if (node.type === "code") {
+      const raw = neutralized.slice(start, end)
+      const firstLine = raw.split(/\r?\n/, 1)[0] ?? ""
+      const afterContainer = firstLine.replace(
+        /^[ \t]*(?:(?:>[ \t]?)|(?:[-+*]|\d{1,9}[.)])[ \t]+)*/g,
+        ""
+      )
+      const leadingIndent = afterContainer.match(/^[ \t]*/)?.[0] ?? ""
+      const indentSpaces = leadingIndent.replace(/\t/g, "    ").length
+      const strippedFirst = afterContainer.trimStart()
+
+      if (/^(?:`{3,}|~{3,})/.test(strippedFirst)) {
+        if (indentSpaces >= 4) {
+          for (const sub of extractFencedSubRangesFromCodeBlock(raw, start)) {
+            ranges.push(sub)
+          }
+        } else {
+          ranges.push({ start, end })
+        }
+      }
+    }
+  })
+
+  return mergeRanges(ranges)
 }
 
 function isOffsetInsideRanges(offset, ranges) {
@@ -1279,7 +1971,7 @@ function buildUnquotedTagSlice(source, start) {
 
 function parseStandaloneJsxImageTagAt(source, start, env) {
   const { text, map } = buildUnquotedTagSlice(source, start)
-  const hasLeadingSpaceAfterLt = /^<\s+/.test(text)
+  const needsExprWrapper = /^<(?:\s|\/\*)/.test(text)
 
   let gtCursor = 1
   let trials = 0
@@ -1294,7 +1986,7 @@ function parseStandaloneJsxImageTagAt(source, start, env) {
       ? candidate
       : `${candidate.slice(0, -1)} />`
 
-    const attempts = hasLeadingSpaceAfterLt
+    const attempts = needsExprWrapper
       ? [`{${selfClosing}}`]
       : [selfClosing, `{${selfClosing}}`]
 
@@ -1303,25 +1995,33 @@ function parseStandaloneJsxImageTagAt(source, start, env) {
         const tagTree = mdxImageParser.parse(attemptSource)
         const urls = []
         let hasUncertainSrc = false
+        const uncertainPatterns = []
         let foundImageElement = false
 
         visit(tagTree, (node) => {
           if (
-            (node.type === "mdxJsxFlowElement" ||
-              node.type === "mdxJsxTextElement") &&
-            isImageTagName(node.name)
+            node.type === "mdxJsxFlowElement" ||
+            node.type === "mdxJsxTextElement"
           ) {
-            foundImageElement = true
-            const jsxInfo = inspectJsxImgSrc(node, env)
-            for (const u of jsxInfo.urls) urls.push(u)
-            if (jsxInfo.hasUncertainSrc) hasUncertainSrc = true
+            if (resolveJsxImageTagKind(node.name, env).kind !== "none") {
+              foundImageElement = true
+              const jsxInfo = inspectJsxImgSrc(node, env)
+              for (const u of jsxInfo.urls) urls.push(u)
+              if (jsxInfo.hasUncertainSrc) {
+                hasUncertainSrc = true
+                uncertainPatterns.push(...jsxInfo.uncertainPatterns)
+              }
+            }
           }
           const nested = collectAllNestedEstreeImgInfo(node, env)
           if (nested.urls.length > 0 || nested.hasUncertainSrc) {
             foundImageElement = true
           }
           for (const u of nested.urls) urls.push(u)
-          if (nested.hasUncertainSrc) hasUncertainSrc = true
+          if (nested.hasUncertainSrc) {
+            hasUncertainSrc = true
+            uncertainPatterns.push(...nested.uncertainPatterns)
+          }
         })
 
         if (!foundImageElement && attemptSource.startsWith("{")) {
@@ -1329,7 +2029,10 @@ function parseStandaloneJsxImageTagAt(source, start, env) {
           const expr = unwrapEstreeExpression(first?.data?.estree)
           if (
             expr?.type === "JSXElement" &&
-            isImageTagName(getJsxIdentifierName(expr.openingElement?.name))
+            resolveJsxImageTagKind(
+              getJsxIdentifierName(expr.openingElement?.name),
+              env
+            ).kind !== "none"
           ) {
             foundImageElement = true
           }
@@ -1341,6 +2044,7 @@ function parseStandaloneJsxImageTagAt(source, start, env) {
             end: map[gtPos] + 1,
             urls,
             hasUncertainSrc,
+            uncertainPatterns: dedupeUncertainPatterns(uncertainPatterns),
           }
         }
       } catch {
@@ -1352,8 +2056,60 @@ function parseStandaloneJsxImageTagAt(source, start, env) {
   return { ok: false }
 }
 
+function maskMdxExpressionsWithBackticks(source, fenceRanges) {
+  if (!source.includes("`")) return source
+  const toMask = []
+  let i = 0
+  while (i < source.length) {
+    if (source[i] !== "{" || isOffsetInsideRanges(i, fenceRanges)) {
+      i += 1
+      continue
+    }
+    const slice = source.slice(i, Math.min(source.length, i + 256))
+    if (!slice.includes("`")) {
+      i += 1
+      continue
+    }
+    let matchedEnd = -1
+    let braceCursor = 1
+    let trials = 0
+    while (braceCursor < slice.length && trials < 16) {
+      const closeIdx = slice.indexOf("}", braceCursor)
+      if (closeIdx === -1) break
+      braceCursor = closeIdx + 1
+      trials += 1
+      const candidate = slice.slice(0, closeIdx + 1)
+      if (!candidate.includes("`")) continue
+      try {
+        const tree = mdxImageParser.parse(candidate)
+        const first = tree.children?.[0]
+        if (
+          first &&
+          (first.type === "mdxFlowExpression" ||
+            (first.type === "paragraph" &&
+              first.children?.length === 1 &&
+              first.children[0]?.type === "mdxTextExpression"))
+        ) {
+          matchedEnd = i + closeIdx + 1
+          break
+        }
+      } catch {
+        // Continue searching.
+      }
+    }
+    if (matchedEnd !== -1) {
+      toMask.push({ start: i, end: matchedEnd })
+      i = matchedEnd
+    } else {
+      i += 1
+    }
+  }
+  return toMask.length > 0 ? applyMaskedRanges(source, toMask) : source
+}
+
 function collectFallbackStaticEnv(source) {
   const env = createEmptyEnv()
+  const mutated = new Set()
   STANDALONE_CONST_LINE_RE.lastIndex = 0
   let match
   while ((match = STANDALONE_CONST_LINE_RE.exec(source)) !== null) {
@@ -1362,7 +2118,7 @@ function collectFallbackStaticEnv(source) {
       const tree = mdxImageParser.parse(match[0])
       for (const child of tree.children ?? []) {
         if (child.type === "mdxjsEsm") {
-          collectStaticEnvFromProgram(child.data?.estree, env)
+          collectStaticEnvFromProgram(child.data?.estree, env, mutated)
         }
       }
     } catch {
@@ -1385,7 +2141,7 @@ function extractRawHtmlImgUrls(text) {
   HTML_IMG_SRCSET_RE.lastIndex = 0
   while ((m = HTML_IMG_SRCSET_RE.exec(text)) !== null) {
     const raw = decodeHtmlCharacterReferences(
-      m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5] ?? ""
+      m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5] ?? m[6] ?? ""
     ).trim()
     for (const u of parseSrcSetUrls(raw)) {
       if (u) urls.push(u)
@@ -1468,10 +2224,84 @@ function scanMarkdownImages(source) {
   return urls
 }
 
+function collectFromParsedMdxTree(tree, addRef) {
+  const env = collectStaticEnvFromTree(tree)
+  const definitions = new Map()
+  let hasUncertainImgSrc = false
+  const uncertainPatterns = []
+
+  visit(tree, "definition", (def) => {
+    if (typeof def.identifier === "string" && typeof def.url === "string") {
+      const key = def.identifier.trim().toLowerCase()
+      if (key && !definitions.has(key)) {
+        definitions.set(key, def.url)
+      }
+    }
+  })
+
+  visit(tree, (node) => {
+    if (node.type === "image" && typeof node.url === "string") {
+      addRef(node.url)
+      return
+    }
+    if (
+      node.type === "imageReference" &&
+      typeof node.identifier === "string"
+    ) {
+      const resolved = definitions.get(node.identifier.trim().toLowerCase())
+      if (resolved) addRef(resolved)
+      return
+    }
+    if (
+      node.type === "mdxJsxFlowElement" ||
+      node.type === "mdxJsxTextElement"
+    ) {
+      const jsxInfo = inspectJsxImgSrc(node, env)
+      if (jsxInfo.hasUncertainSrc) {
+        hasUncertainImgSrc = true
+        uncertainPatterns.push(...jsxInfo.uncertainPatterns)
+      }
+      for (const u of jsxInfo.urls) addRef(u)
+
+      const nested = collectAllNestedEstreeImgInfo(node, env)
+      if (nested.hasUncertainSrc) {
+        hasUncertainImgSrc = true
+        uncertainPatterns.push(...nested.uncertainPatterns)
+      }
+      for (const u of nested.urls) addRef(u)
+      return
+    }
+    if (
+      node.type === "mdxjsEsm" ||
+      node.type === "mdxFlowExpression" ||
+      node.type === "mdxTextExpression"
+    ) {
+      const nested = collectAllNestedEstreeImgInfo(node, env)
+      if (nested.hasUncertainSrc) {
+        hasUncertainImgSrc = true
+        uncertainPatterns.push(...nested.uncertainPatterns)
+      }
+      for (const u of nested.urls) addRef(u)
+      return
+    }
+    if (node.type === "html" && typeof node.value === "string") {
+      for (const src of extractRawHtmlImgUrls(node.value)) {
+        addRef(src)
+      }
+    }
+  })
+
+  return {
+    hasUncertainImgSrc,
+    uncertainPatterns: dedupeUncertainPatterns(uncertainPatterns),
+  }
+}
+
 export function collectArticleMediaUrlReferences(content, cover) {
   const refsByUrl = new Map()
   let syntaxParseFailed = false
   let hasUncertainImgSrc = false
+  let uncertainPatterns = []
 
   const addRef = (rawUrl) => {
     const canonical = canonicalizeAssetUrl(rawUrl)
@@ -1490,218 +2320,241 @@ export function collectArticleMediaUrlReferences(content, cover) {
   if (typeof content === "string" && mayContainImageSyntax(content)) {
     try {
       const tree = mdxImageParser.parse(content)
-      const env = collectStaticEnvFromTree(tree)
-      const definitions = new Map()
-      visit(tree, "definition", (def) => {
-        if (typeof def.identifier === "string" && typeof def.url === "string") {
-          const key = def.identifier.trim().toLowerCase()
-          if (key && !definitions.has(key)) {
-            definitions.set(key, def.url)
-          }
-        }
-      })
-
-      visit(tree, (node) => {
-        if (node.type === "image" && typeof node.url === "string") {
-          addRef(node.url)
-          return
-        }
-        if (
-          node.type === "imageReference" &&
-          typeof node.identifier === "string"
-        ) {
-          const resolved = definitions.get(
-            node.identifier.trim().toLowerCase()
-          )
-          if (resolved) addRef(resolved)
-          return
-        }
-        if (
-          node.type === "mdxJsxFlowElement" ||
-          node.type === "mdxJsxTextElement"
-        ) {
-          const jsxInfo = inspectJsxImgSrc(node, env)
-          if (jsxInfo.hasUncertainSrc) hasUncertainImgSrc = true
-          for (const u of jsxInfo.urls) addRef(u)
-
-          const nested = collectAllNestedEstreeImgInfo(node, env)
-          if (nested.hasUncertainSrc) hasUncertainImgSrc = true
-          for (const u of nested.urls) addRef(u)
-          return
-        }
-        if (
-          node.type === "mdxjsEsm" ||
-          node.type === "mdxFlowExpression" ||
-          node.type === "mdxTextExpression"
-        ) {
-          const nested = collectAllNestedEstreeImgInfo(node, env)
-          if (nested.hasUncertainSrc) hasUncertainImgSrc = true
-          for (const u of nested.urls) addRef(u)
-          return
-        }
-        if (node.type === "html" && typeof node.value === "string") {
-          for (const src of extractRawHtmlImgUrls(node.value)) {
-            addRef(src)
-          }
-        }
-      })
+      const res = collectFromParsedMdxTree(tree, addRef)
+      hasUncertainImgSrc = res.hasUncertainImgSrc
+      uncertainPatterns = res.uncertainPatterns
     } catch {
       syntaxParseFailed = true
 
-      let working = content
-      let codeRanges = findMarkdownCodeRanges(working)
-      const preEnv = collectFallbackStaticEnv(
-        applyMaskedRanges(working, codeRanges)
-      )
+      const recoveredTree = tryRecoverMdxByClosingTags(content)
+      if (recoveredTree) {
+        const res = collectFromParsedMdxTree(recoveredTree, addRef)
+        hasUncertainImgSrc = res.hasUncertainImgSrc
+        uncertainPatterns = res.uncertainPatterns
 
-      IMAGE_TAG_START_RE.lastIndex = 0
-      let tagMatch
-      while ((tagMatch = IMAGE_TAG_START_RE.exec(working)) !== null) {
-        const start = tagMatch.index
-        if (isOffsetInsideRanges(start, codeRanges)) {
-          continue
-        }
-        const parsedTag = parseStandaloneJsxImageTagAt(content, start, preEnv)
-        if (parsedTag.ok) {
-          for (const u of parsedTag.urls) {
-            const decoded = decodeHtmlCharacterReferences(u).trim()
-            if (decoded) addRef(decoded)
-          }
-          if (parsedTag.hasUncertainSrc) {
-            hasUncertainImgSrc = true
-          }
-          const rawSlice = content.slice(start, parsedTag.end)
-          working = maskRangePreservingStructure(working, start, parsedTag.end)
+        const codeRanges = []
+        visit(recoveredTree, (node) => {
+          if (node.type !== "code" && node.type !== "inlineCode") return
+          const start = node.position?.start?.offset
+          const end = node.position?.end?.offset
           if (
-            rawSlice.includes("\n") ||
-            rawSlice.includes("`") ||
-            rawSlice.includes("~") ||
-            rawSlice.includes("|")
+            start === undefined ||
+            end === undefined ||
+            start >= content.length
           ) {
-            codeRanges = findMarkdownCodeRanges(working)
+            return
           }
-          IMAGE_TAG_START_RE.lastIndex = parsedTag.end
-        } else {
-          const fallbackSlice = content.slice(
-            start,
-            Math.min(content.length, start + 2048)
-          )
-          const rawUrls = extractRawHtmlImgUrls(fallbackSlice)
-          for (const u of rawUrls) addRef(u)
-          if (rawUrls.length === 0 || fallbackSlice.includes("{")) {
-            hasUncertainImgSrc = true
-          }
-        }
-      }
-
-      const nonCodeWorking = applyMaskedRanges(working, codeRanges)
-      const neutralizedForTree = neutralizeStandaloneWrapperTags(nonCodeWorking)
-      const tree = commonMarkFallbackParser.parse(neutralizedForTree)
-      const definitions = new Map()
-      visit(tree, "definition", (def) => {
-        if (typeof def.identifier === "string" && typeof def.url === "string") {
-          const key = def.identifier.trim().toLowerCase()
-          if (key && !definitions.has(key)) {
-            definitions.set(key, def.url)
-          }
-        }
-      })
-
-      let hasHtmlImageMarker = false
-      visit(tree, (node) => {
-        const recordedInNode = new Set()
-        const recordOnce = (rawUrl) => {
-          const decoded = decodeHtmlCharacterReferences(rawUrl).trim()
-          const canonical = canonicalizeAssetUrl(decoded)
-          if (canonical && !recordedInNode.has(canonical)) {
-            addRef(decoded)
-            recordedInNode.add(canonical)
-          }
-        }
-
-        if (node.type === "image" && typeof node.url === "string") {
-          recordOnce(node.url)
-          return
-        }
-        if (
-          node.type === "imageReference" &&
-          typeof node.identifier === "string"
-        ) {
-          const resolved = definitions.get(
-            node.identifier.trim().toLowerCase()
-          )
-          if (resolved) recordOnce(resolved)
-          return
-        }
-        if (
-          (node.type === "html" || node.type === "code") &&
-          typeof node.value === "string"
-        ) {
-          const decodedValue = decodeHtmlCharacterReferences(node.value)
-          if (node.value.includes("![") || decodedValue.includes("![")) {
-            hasHtmlImageMarker = true
-          }
-          const scanText = (text) => {
-            for (const src of extractRawHtmlImgUrls(text)) {
-              recordOnce(src)
-            }
-            ANGLE_BRACKET_URL_RE.lastIndex = 0
+          codeRanges.push({ start, end: Math.min(end, content.length) })
+        })
+        const nonCodeSource = applyMaskedRanges(
+          content,
+          mergeRanges(codeRanges)
+        )
+        if (nonCodeSource.includes("![")) {
+          const unquoted = nonCodeSource.replace(/^[ \t]*(?:>[ \t]?)+/gm, "")
+          const decoded = decodeHtmlCharacterReferences(unquoted)
+          for (const candidate of decoded !== unquoted
+            ? [unquoted, decoded]
+            : [unquoted]) {
+            MULTILINE_MD_DEF_RE.lastIndex = 0
             let match
-            while ((match = ANGLE_BRACKET_URL_RE.exec(text)) !== null) {
-              if (match[1]) recordOnce(match[1])
+            while ((match = MULTILINE_MD_DEF_RE.exec(candidate)) !== null) {
+              const url = decodeHtmlCharacterReferences(
+                match[1] ?? match[2] ?? ""
+              ).trim()
+              const canonical = canonicalizeAssetUrl(url)
+              if (canonical && !refsByUrl.has(canonical)) {
+                addRef(url)
+              }
             }
-            const strippedAngle = text.replace(ANGLE_BRACKET_URL_RE, " ")
-            RAW_HTTP_URL_RE.lastIndex = 0
-            while ((match = RAW_HTTP_URL_RE.exec(strippedAngle)) !== null) {
-              if (match[0]) recordOnce(match[0])
+          }
+        }
+      } else {
+        let working = content
+        let fenceRanges = findMarkdownCodeRanges(working, { fencesOnly: true })
+        const preEnv = collectFallbackStaticEnv(
+          applyMaskedRanges(working, fenceRanges)
+        )
+        working = maskMdxExpressionsWithBackticks(working, fenceRanges)
+        const initialInlineCodeRanges = findMarkdownCodeRanges(working)
+
+        IMAGE_TAG_START_RE.lastIndex = 0
+        let tagMatch
+        while ((tagMatch = IMAGE_TAG_START_RE.exec(working)) !== null) {
+          const start = tagMatch.index
+          if (
+            isOffsetInsideRanges(start, fenceRanges) ||
+            isOffsetInsideRanges(start, initialInlineCodeRanges)
+          ) {
+            continue
+          }
+          const parsedTag = parseStandaloneJsxImageTagAt(content, start, preEnv)
+          if (parsedTag.ok) {
+            for (const u of parsedTag.urls) {
+              const decoded = decodeHtmlCharacterReferences(u).trim()
+              if (decoded) addRef(decoded)
+            }
+            if (parsedTag.hasUncertainSrc) {
+              hasUncertainImgSrc = true
+              uncertainPatterns.push(...parsedTag.uncertainPatterns)
+            }
+            const rawSlice = content.slice(start, parsedTag.end)
+            working = maskRangePreservingStructure(
+              working,
+              start,
+              parsedTag.end
+            )
+            if (
+              rawSlice.includes("\n") &&
+              (rawSlice.includes("~~~") || rawSlice.includes("```"))
+            ) {
+              fenceRanges = findMarkdownCodeRanges(working, {
+                fencesOnly: true,
+              })
+            }
+            IMAGE_TAG_START_RE.lastIndex = parsedTag.end
+          } else {
+            const tagEndIdx = content.indexOf(">", start + 1)
+            const fallbackSlice = content.slice(
+              start,
+              tagEndIdx !== -1 && tagEndIdx - start <= 2048
+                ? tagEndIdx + 1
+                : Math.min(content.length, start + 2048)
+            )
+            const rawUrls = extractRawHtmlImgUrls(fallbackSlice)
+            for (const u of rawUrls) addRef(u)
+            const hasSrcAttr = /\bsrc\s*=/i.test(fallbackSlice)
+            const hasSrcSetAttr = /\bsrcset\s*=/i.test(fallbackSlice)
+            const hasDynamicBrace = fallbackSlice.includes("{")
+            const unclosedTag = tagEndIdx === -1
+            if (
+              rawUrls.length === 0 ||
+              hasDynamicBrace ||
+              unclosedTag ||
+              (hasSrcAttr && hasSrcSetAttr && rawUrls.length < 2)
+            ) {
+              hasUncertainImgSrc = true
+              uncertainPatterns.push({ kind: "any" })
             }
           }
-          scanText(node.value)
-          if (decodedValue !== node.value) {
-            scanText(decodedValue)
-          }
-        }
-      })
-
-      if (hasHtmlImageMarker && definitions.size > 0) {
-        for (const defUrl of definitions.values()) {
-          const decoded = decodeHtmlCharacterReferences(defUrl).trim()
-          const canonical = canonicalizeAssetUrl(decoded)
-          if (canonical && !refsByUrl.has(canonical)) {
-            addRef(decoded)
-          }
-        }
-      }
-
-      const unquotedNonCode = nonCodeWorking.replace(
-        /^[ \t]*(?:>[ \t]?)+/gm,
-        ""
-      )
-      const decodedUnquoted = decodeHtmlCharacterReferences(unquotedNonCode)
-      const crossNodeSources =
-        decodedUnquoted !== unquotedNonCode
-          ? [unquotedNonCode, decodedUnquoted]
-          : [unquotedNonCode]
-
-      for (const candidateSource of crossNodeSources) {
-        for (const rawUrl of scanMarkdownImages(candidateSource)) {
-          const url = decodeHtmlCharacterReferences(rawUrl).trim()
-          const canonical = canonicalizeAssetUrl(url)
-          if (canonical && !refsByUrl.has(canonical)) {
-            addRef(url)
-          }
         }
 
-        if (candidateSource.includes("![")) {
-          MULTILINE_MD_DEF_RE.lastIndex = 0
-          let match
-          while ((match = MULTILINE_MD_DEF_RE.exec(candidateSource)) !== null) {
-            const url = decodeHtmlCharacterReferences(
-              match[1] ?? match[2] ?? ""
-            ).trim()
+        const finalCodeRanges = findMarkdownCodeRanges(working)
+        const nonCodeWorking = applyMaskedRanges(working, finalCodeRanges)
+        const neutralizedForTree =
+          neutralizeStandaloneWrapperTags(nonCodeWorking)
+        const tree = commonMarkFallbackParser.parse(neutralizedForTree)
+        const definitions = new Map()
+        visit(tree, "definition", (def) => {
+          if (
+            typeof def.identifier === "string" &&
+            typeof def.url === "string"
+          ) {
+            const key = def.identifier.trim().toLowerCase()
+            if (key && !definitions.has(key)) {
+              definitions.set(key, def.url)
+            }
+          }
+        })
+
+        let hasHtmlImageMarker = false
+        visit(tree, (node) => {
+          const recordedInNode = new Set()
+          const recordOnce = (rawUrl) => {
+            const decoded = decodeHtmlCharacterReferences(rawUrl).trim()
+            const canonical = canonicalizeAssetUrl(decoded)
+            if (canonical && !recordedInNode.has(canonical)) {
+              addRef(decoded)
+              recordedInNode.add(canonical)
+            }
+          }
+
+          if (node.type === "image" && typeof node.url === "string") {
+            recordOnce(node.url)
+            return
+          }
+          if (
+            node.type === "imageReference" &&
+            typeof node.identifier === "string"
+          ) {
+            const resolved = definitions.get(
+              node.identifier.trim().toLowerCase()
+            )
+            if (resolved) recordOnce(resolved)
+            return
+          }
+          if (
+            (node.type === "html" || node.type === "code") &&
+            typeof node.value === "string"
+          ) {
+            const decodedValue = decodeHtmlCharacterReferences(node.value)
+            if (node.value.includes("![") || decodedValue.includes("![")) {
+              hasHtmlImageMarker = true
+            }
+            const scanText = (text) => {
+              for (const src of extractRawHtmlImgUrls(text)) {
+                recordOnce(src)
+              }
+              ANGLE_BRACKET_URL_RE.lastIndex = 0
+              let match
+              while ((match = ANGLE_BRACKET_URL_RE.exec(text)) !== null) {
+                if (match[1]) recordOnce(match[1])
+              }
+              const strippedAngle = text.replace(ANGLE_BRACKET_URL_RE, " ")
+              RAW_HTTP_URL_RE.lastIndex = 0
+              while ((match = RAW_HTTP_URL_RE.exec(strippedAngle)) !== null) {
+                if (match[0]) recordOnce(match[0])
+              }
+            }
+            scanText(node.value)
+            if (decodedValue !== node.value) {
+              scanText(decodedValue)
+            }
+          }
+        })
+
+        if (hasHtmlImageMarker && definitions.size > 0) {
+          for (const defUrl of definitions.values()) {
+            const decoded = decodeHtmlCharacterReferences(defUrl).trim()
+            const canonical = canonicalizeAssetUrl(decoded)
+            if (canonical && !refsByUrl.has(canonical)) {
+              addRef(decoded)
+            }
+          }
+        }
+
+        const unquotedNonCode = nonCodeWorking.replace(
+          /^[ \t]*(?:>[ \t]?)+/gm,
+          ""
+        )
+        const decodedUnquoted = decodeHtmlCharacterReferences(unquotedNonCode)
+        const crossNodeSources =
+          decodedUnquoted !== unquotedNonCode
+            ? [unquotedNonCode, decodedUnquoted]
+            : [unquotedNonCode]
+
+        for (const candidateSource of crossNodeSources) {
+          for (const rawUrl of scanMarkdownImages(candidateSource)) {
+            const url = decodeHtmlCharacterReferences(rawUrl).trim()
             const canonical = canonicalizeAssetUrl(url)
             if (canonical && !refsByUrl.has(canonical)) {
               addRef(url)
+            }
+          }
+
+          if (candidateSource.includes("![")) {
+            MULTILINE_MD_DEF_RE.lastIndex = 0
+            let match
+            while (
+              (match = MULTILINE_MD_DEF_RE.exec(candidateSource)) !== null
+            ) {
+              const url = decodeHtmlCharacterReferences(
+                match[1] ?? match[2] ?? ""
+              ).trim()
+              const canonical = canonicalizeAssetUrl(url)
+              if (canonical && !refsByUrl.has(canonical)) {
+                addRef(url)
+              }
             }
           }
         }
@@ -1725,6 +2578,7 @@ export function collectArticleMediaUrlReferences(content, cover) {
   }
 
   refsByUrl.parseFailed = syntaxParseFailed || hasUncertainImgSrc
+  refsByUrl.uncertainPatterns = dedupeUncertainPatterns(uncertainPatterns)
   return refsByUrl
 }
 
@@ -1747,13 +2601,221 @@ async function lockAndMatchAssets(tx, candidateUrls) {
   })
 }
 
+export async function syncArticleMediaReferencesInTx(
+  tx,
+  currentArticle,
+  options = {}
+) {
+  const {
+    precomputed = null,
+    enforceBlockedStatus = false,
+    assetIdByNormalizedUrl = null,
+  } = options
+
+  const refsByUrl =
+    precomputed ??
+    collectArticleMediaUrlReferences(
+      currentArticle.content,
+      currentArticle.cover
+    )
+  const desiredIncomplete = Boolean(refsByUrl.parseFailed)
+  const uncertainPatterns = Array.isArray(refsByUrl.uncertainPatterns)
+    ? refsByUrl.uncertainPatterns
+    : []
+  const needsIncompleteUpdate =
+    typeof currentArticle.mediaReferencesIncomplete === "boolean"
+      ? currentArticle.mediaReferencesIncomplete !== desiredIncomplete
+      : desiredIncomplete
+
+  if (desiredIncomplete && typeof tx.$executeRaw === "function") {
+    await tx.$executeRaw(
+      Prisma.sql`SELECT pg_advisory_xact_lock_shared(hashtext('media-incomplete-draft-guard'))`
+    )
+  }
+
+  const existingUnresolvedUrls = []
+  if (!refsByUrl.parseFailed && tx.unresolvedMediaReference?.findMany) {
+    const existingUnresolved = await tx.unresolvedMediaReference.findMany({
+      where: { articleId: currentArticle.id },
+      select: { publicUrl: true },
+    })
+    for (const row of existingUnresolved ?? []) {
+      const canonical = canonicalizeAssetUrl(row.publicUrl)
+      if (canonical) existingUnresolvedUrls.push(canonical)
+    }
+  }
+
+  const allUrlsToLock = [
+    ...new Set([...existingUnresolvedUrls, ...refsByUrl.keys()]),
+  ].sort()
+  if (allUrlsToLock.length > 0 && typeof tx.$executeRaw === "function") {
+    for (const url of allUrlsToLock) {
+      await tx.$executeRaw(
+        Prisma.sql`SELECT pg_advisory_xact_lock(hashtext('media-url:' || ${url}))`
+      )
+    }
+  }
+
+  let lookupMap = assetIdByNormalizedUrl
+  if (!lookupMap && refsByUrl.size > 0) {
+    const candidateUrls = [
+      ...new Set(
+        [...refsByUrl.keys()].flatMap((url) =>
+          url.endsWith("://") ? [url] : [url, `${url}/`]
+        )
+      ),
+    ]
+    const matchedAssets = await lockAndMatchAssets(tx, candidateUrls)
+    if (enforceBlockedStatus) {
+      for (const asset of matchedAssets) {
+        if (asset.status && BLOCKED_REFERENCE_STATUSES.has(asset.status)) {
+          throw new Error("MEDIA_ASSET_DELETING")
+        }
+      }
+    }
+    lookupMap = new Map(
+      matchedAssets.map((asset) => [
+        canonicalizeAssetUrl(asset.publicUrl),
+        asset.id,
+      ])
+    )
+  }
+
+  if (
+    enforceBlockedStatus &&
+    uncertainPatterns.length > 0 &&
+    typeof tx.mediaAsset?.findMany === "function"
+  ) {
+    const blockedAssets = await tx.mediaAsset.findMany({
+      where: {
+        status: { in: ["DELETING", "DELETE_FAILED", "DELETED"] },
+      },
+      select: {
+        id: true,
+        publicUrl: true,
+        status: true,
+      },
+    })
+    for (const blocked of blockedAssets ?? []) {
+      const canonicalBlocked = canonicalizeAssetUrl(blocked.publicUrl)
+      if (
+        canonicalBlocked &&
+        uncertainPatterns.some((pattern) =>
+          uncertainPatternMatchesCanonicalUrl(pattern, canonicalBlocked)
+        )
+      ) {
+        throw new Error("MEDIA_ASSET_DELETING")
+      }
+    }
+  }
+
+  const rows = []
+  const unresolvedRows = []
+
+  for (const [normalizedUrl, counts] of refsByUrl.entries()) {
+    const mediaAssetId = lookupMap?.get(normalizedUrl)
+    if (mediaAssetId) {
+      rows.push({
+        articleId: currentArticle.id,
+        mediaAssetId,
+        contentReferenceCount: counts.contentReferenceCount,
+        coverReference: counts.coverReference,
+      })
+    } else {
+      unresolvedRows.push({
+        articleId: currentArticle.id,
+        publicUrl: normalizedUrl,
+        contentReferenceCount: counts.contentReferenceCount,
+        coverReference: counts.coverReference,
+      })
+    }
+  }
+
+  if (refsByUrl.parseFailed) {
+    if (needsIncompleteUpdate && tx.article?.update) {
+      await tx.article.update({
+        where: { id: currentArticle.id },
+        data: { mediaReferencesIncomplete: true },
+      })
+    }
+    for (const row of rows) {
+      await tx.articleMediaReference.upsert({
+        where: {
+          articleId_mediaAssetId: {
+            articleId: row.articleId,
+            mediaAssetId: row.mediaAssetId,
+          },
+        },
+        create: row,
+        update: {
+          contentReferenceCount: row.contentReferenceCount,
+          ...(row.coverReference ? { coverReference: true } : {}),
+        },
+      })
+    }
+    if (tx.unresolvedMediaReference?.upsert) {
+      for (const row of unresolvedRows) {
+        await tx.unresolvedMediaReference.upsert({
+          where: {
+            articleId_publicUrl: {
+              articleId: row.articleId,
+              publicUrl: row.publicUrl,
+            },
+          },
+          create: row,
+          update: {
+            contentReferenceCount: row.contentReferenceCount,
+            ...(row.coverReference ? { coverReference: true } : {}),
+          },
+        })
+      }
+    }
+    return
+  }
+
+  if (needsIncompleteUpdate && tx.article?.update) {
+    await tx.article.update({
+      where: { id: currentArticle.id },
+      data: { mediaReferencesIncomplete: false },
+    })
+  }
+
+  if (tx.unresolvedMediaReference?.deleteMany) {
+    await tx.unresolvedMediaReference.deleteMany({
+      where: { articleId: currentArticle.id },
+    })
+  }
+  await tx.articleMediaReference.deleteMany({
+    where: { articleId: currentArticle.id },
+  })
+
+  if (rows.length > 0) {
+    await tx.articleMediaReference.createMany({ data: rows })
+  }
+  if (unresolvedRows.length > 0 && tx.unresolvedMediaReference?.createMany) {
+    await tx.unresolvedMediaReference.createMany({
+      data: unresolvedRows,
+      skipDuplicates: true,
+    })
+  }
+}
+
 export async function syncArticleMediaReferences(
   client,
   article,
   assetIdByNormalizedUrl
 ) {
+  // Pre-compute outside the DB transaction so heavy MDX parsing never eats
+  // into PostgreSQL/Prisma interactive transaction timeouts; inside the
+  // transaction we re-verify content/cover under `FOR NO KEY UPDATE`.
+  const precomputed = collectArticleMediaUrlReferences(
+    article.content,
+    article.cover
+  )
+
   await client.$transaction(async (tx) => {
     let currentArticle = article
+    let effectivePrecomputed = precomputed
     if (typeof tx.$queryRaw === "function") {
       const freshRows = await tx.$queryRaw(
         Prisma.sql`
@@ -1767,153 +2829,21 @@ export async function syncArticleMediaReferences(
         return
       }
       currentArticle = freshRows[0]
-    }
-
-    const refsByUrl = collectArticleMediaUrlReferences(
-      currentArticle.content,
-      currentArticle.cover
-    )
-    const desiredIncomplete = Boolean(refsByUrl.parseFailed)
-    const needsIncompleteUpdate =
-      typeof currentArticle.mediaReferencesIncomplete === "boolean"
-        ? currentArticle.mediaReferencesIncomplete !== desiredIncomplete
-        : desiredIncomplete
-
-    if (desiredIncomplete && typeof tx.$executeRaw === "function") {
-      await tx.$executeRaw(
-        Prisma.sql`SELECT pg_advisory_xact_lock_shared(hashtext('media-incomplete-draft-guard'))`
-      )
-    }
-
-    const existingUnresolvedUrls = []
-    if (!refsByUrl.parseFailed && tx.unresolvedMediaReference?.findMany) {
-      const existingUnresolved = await tx.unresolvedMediaReference.findMany({
-        where: { articleId: currentArticle.id },
-        select: { publicUrl: true },
-      })
-      for (const row of existingUnresolved ?? []) {
-        const canonical = canonicalizeAssetUrl(row.publicUrl)
-        if (canonical) existingUnresolvedUrls.push(canonical)
-      }
-    }
-
-    const allUrlsToLock = [
-      ...new Set([...existingUnresolvedUrls, ...refsByUrl.keys()]),
-    ].sort()
-    if (allUrlsToLock.length > 0 && typeof tx.$executeRaw === "function") {
-      for (const url of allUrlsToLock) {
-        await tx.$executeRaw(
-          Prisma.sql`SELECT pg_advisory_xact_lock(hashtext('media-url:' || ${url}))`
+      if (
+        currentArticle.content !== article.content ||
+        currentArticle.cover !== article.cover
+      ) {
+        effectivePrecomputed = collectArticleMediaUrlReferences(
+          currentArticle.content,
+          currentArticle.cover
         )
       }
     }
 
-    let lookupMap = assetIdByNormalizedUrl
-    if (!lookupMap && refsByUrl.size > 0) {
-      const candidateUrls = [
-        ...new Set(
-          [...refsByUrl.keys()].flatMap((url) =>
-            url.endsWith("://") ? [url] : [url, `${url}/`]
-          )
-        ),
-      ]
-      const matchedAssets = await lockAndMatchAssets(tx, candidateUrls)
-      lookupMap = new Map(
-        matchedAssets.map((asset) => [
-          canonicalizeAssetUrl(asset.publicUrl),
-          asset.id,
-        ])
-      )
-    }
-
-    const rows = []
-    const unresolvedRows = []
-
-    for (const [normalizedUrl, counts] of refsByUrl.entries()) {
-      const mediaAssetId = lookupMap?.get(normalizedUrl)
-      if (mediaAssetId) {
-        rows.push({
-          articleId: currentArticle.id,
-          mediaAssetId,
-          contentReferenceCount: counts.contentReferenceCount,
-          coverReference: counts.coverReference,
-        })
-      } else {
-        unresolvedRows.push({
-          articleId: currentArticle.id,
-          publicUrl: normalizedUrl,
-          contentReferenceCount: counts.contentReferenceCount,
-          coverReference: counts.coverReference,
-        })
-      }
-    }
-
-    if (refsByUrl.parseFailed) {
-      if (needsIncompleteUpdate && tx.article?.update) {
-        await tx.article.update({
-          where: { id: currentArticle.id },
-          data: { mediaReferencesIncomplete: true },
-        })
-      }
-      for (const row of rows) {
-        await tx.articleMediaReference.upsert({
-          where: {
-            articleId_mediaAssetId: {
-              articleId: row.articleId,
-              mediaAssetId: row.mediaAssetId,
-            },
-          },
-          create: row,
-          update: {
-            contentReferenceCount: row.contentReferenceCount,
-            ...(row.coverReference ? { coverReference: true } : {}),
-          },
-        })
-      }
-      if (tx.unresolvedMediaReference?.upsert) {
-        for (const row of unresolvedRows) {
-          await tx.unresolvedMediaReference.upsert({
-            where: {
-              articleId_publicUrl: {
-                articleId: row.articleId,
-                publicUrl: row.publicUrl,
-              },
-            },
-            create: row,
-            update: {
-              contentReferenceCount: row.contentReferenceCount,
-              ...(row.coverReference ? { coverReference: true } : {}),
-            },
-          })
-        }
-      }
-      return
-    }
-
-    if (needsIncompleteUpdate && tx.article?.update) {
-      await tx.article.update({
-        where: { id: currentArticle.id },
-        data: { mediaReferencesIncomplete: false },
-      })
-    }
-
-    if (tx.unresolvedMediaReference?.deleteMany) {
-      await tx.unresolvedMediaReference.deleteMany({
-        where: { articleId: currentArticle.id },
-      })
-    }
-    await tx.articleMediaReference.deleteMany({
-      where: { articleId: currentArticle.id },
+    await syncArticleMediaReferencesInTx(tx, currentArticle, {
+      precomputed: effectivePrecomputed,
+      enforceBlockedStatus: false,
+      assetIdByNormalizedUrl: assetIdByNormalizedUrl ?? null,
     })
-
-    if (rows.length > 0) {
-      await tx.articleMediaReference.createMany({ data: rows })
-    }
-    if (unresolvedRows.length > 0 && tx.unresolvedMediaReference?.createMany) {
-      await tx.unresolvedMediaReference.createMany({
-        data: unresolvedRows,
-        skipDuplicates: true,
-      })
-    }
   })
 }
