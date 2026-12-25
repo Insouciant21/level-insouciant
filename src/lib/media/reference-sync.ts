@@ -225,12 +225,43 @@ export async function syncArticleMediaReferences(
     })
   }
 
-  // When MDX parsing succeeded, replace all existing references cleanly.
-  // Delete UnresolvedMediaReference FIRST, then ArticleMediaReference SECOND so
-  // lock order matches set-based promotion (DELETE Unresolved -> INSERT Resolved):
-  // if a concurrent promotion holds a lock on UnresolvedMediaReference, we block
-  // until it commits and then cleanly see & delete its newly promoted row instead
-  // of hitting P2002 or leaving stale refs behind.
+  // Acquire ALL URL advisory locks FIRST (for both existing unresolved refs of
+  // this article and newly referenced URLs), then lock MediaAsset rows FOR SHARE,
+  // THEN delete UnresolvedMediaReference -> ArticleMediaReference.
+  // This matches the EXACT global lock order of upsertProjectedMediaAsset and
+  // finalizeRemotePurgedAsset: (1) URL advisory lock -> (2) MediaAsset -> (3) Unresolved -> (4) Resolved,
+  // eliminating 40P01 deadlocks regardless of whether edit or projection starts first!
+  const existingUnresolvedUrls: string[] = []
+  if (!parseFailed && txWithOptionalModels.unresolvedMediaReference?.findMany) {
+    const existingUnresolved =
+      await txWithOptionalModels.unresolvedMediaReference.findMany({
+        where: { articleId: article.id },
+        select: { publicUrl: true },
+      })
+    for (const row of existingUnresolved ?? []) {
+      const canonical = canonicalizeAssetUrl(row.publicUrl)
+      if (canonical) {
+        existingUnresolvedUrls.push(canonical)
+      }
+    }
+  }
+
+  const allUrlsToLock = [...new Set([...existingUnresolvedUrls, ...refsByUrl.keys()])]
+  if (allUrlsToLock.length > 0) {
+    await lockUnresolvedUrls(tx, allUrlsToLock)
+  }
+
+  const candidateUrls = buildCandidatePublicUrls(refsByUrl.keys())
+  const matchedAssets = await lockAndFindMatchedAssets(tx, candidateUrls)
+
+  for (const asset of matchedAssets) {
+    if (asset.status && BLOCKED_REFERENCE_STATUSES.has(asset.status)) {
+      throw new Error("MEDIA_ASSET_DELETING")
+    }
+  }
+
+  // Now that URL locks & MediaAsset FOR SHARE locks are held in canonical global
+  // order, safely replace UnresolvedMediaReference -> ArticleMediaReference.
   if (!parseFailed) {
     if (txWithOptionalModels.unresolvedMediaReference?.deleteMany) {
       await txWithOptionalModels.unresolvedMediaReference.deleteMany({
@@ -247,43 +278,11 @@ export async function syncArticleMediaReferences(
     return
   }
 
-  const candidateUrls = buildCandidatePublicUrls(refsByUrl.keys())
-  let matchedAssets = await lockAndFindMatchedAssets(tx, candidateUrls)
-
-  for (const asset of matchedAssets) {
-    if (asset.status && BLOCKED_REFERENCE_STATUSES.has(asset.status)) {
-      throw new Error("MEDIA_ASSET_DELETING")
-    }
-  }
-
   const matchedByCanonical = new Map<string, { id: string }>()
   for (const asset of matchedAssets) {
     matchedByCanonical.set(canonicalizeAssetUrl(asset.publicUrl), {
       id: asset.id,
     })
-  }
-
-  // Check if any URLs are unmatched; if so, take advisory URL locks and re-check
-  // MediaAsset once to close the concurrent projection window before writing
-  // UnresolvedMediaReference rows.
-  const initiallyUnmatched = [...refsByUrl.keys()].filter(
-    (url) => !matchedByCanonical.has(url)
-  )
-  if (initiallyUnmatched.length > 0) {
-    const locked = await lockUnresolvedUrls(tx, initiallyUnmatched)
-    if (locked) {
-      const recheckCandidates = buildCandidatePublicUrls(initiallyUnmatched)
-      const lateMatched = await lockAndFindMatchedAssets(tx, recheckCandidates)
-      for (const asset of lateMatched) {
-        if (asset.status && BLOCKED_REFERENCE_STATUSES.has(asset.status)) {
-          throw new Error("MEDIA_ASSET_DELETING")
-        }
-        matchedByCanonical.set(canonicalizeAssetUrl(asset.publicUrl), {
-          id: asset.id,
-        })
-      }
-      matchedAssets = [...matchedAssets, ...lateMatched]
-    }
   }
 
   const resolvedRows: Array<{

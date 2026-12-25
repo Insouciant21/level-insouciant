@@ -24,6 +24,7 @@ import { invalidatePublicPages } from "@/server/public-page-cache"
 import { canonicalizeAssetUrl } from "@/lib/media/reference-sync"
 import {
   decodeHtmlCharacterReferences,
+  extractFallbackImageReferences,
   stripExcludedCodeRanges,
 } from "@/lib/media/references"
 import {
@@ -31,6 +32,7 @@ import {
   buildArticleRewrites,
   finalizeRemotePurgedAsset,
   isPrismaRecordNotFound,
+  isRetryableTransactionConflict,
 } from "@/lib/media/purge-cleanup"
 import {
   normalizeMediaServiceError,
@@ -102,6 +104,7 @@ export type DeleteMediaResult = {
   status: "DELETED" | "DELETE_FAILED" | "TRASHED"
   affectedArticleCount: number
   cachePurged?: boolean | null
+  pendingReferenceCleanup?: boolean
 }
 
 const localListableAssetStatuses: MediaAssetStatus[] = [
@@ -476,16 +479,18 @@ export async function restoreMediaAsset(
     throw normalizeMediaServiceError(error)
   }
 
-  return prisma.$transaction(async (tx) => {
-    const record = await upsertProjectedMediaAsset(tx, remoteAsset)
-    if (!record) {
-      throw new Error("MEDIA_ASSET_NOT_FOUND")
-    }
-    const linkedCount = await tx.articleMediaReference.count({
-      where: { mediaAssetId: record.id },
+  return runWithConflictRetry(() =>
+    prisma.$transaction(async (tx) => {
+      const record = await upsertProjectedMediaAsset(tx, remoteAsset)
+      if (!record) {
+        throw new Error("MEDIA_ASSET_NOT_FOUND")
+      }
+      const linkedCount = await tx.articleMediaReference.count({
+        where: { mediaAssetId: record.id },
+      })
+      return toMediaAssetSummary(record, linkedCount)
     })
-    return toMediaAssetSummary(record, linkedCount)
-  })
+  )
 }
 
 function normalizePurgeWorkerError(error: unknown): Error {
@@ -500,6 +505,23 @@ function normalizePurgeWorkerError(error: unknown): Error {
     return new Error("MEDIA_PURGE_FORBIDDEN")
   }
   return normalizeMediaServiceError(error)
+}
+
+async function runWithConflictRetry<T>(
+  work: () => Promise<T>,
+  maxAttempts = 3
+): Promise<T> {
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      return await work()
+    } catch (error) {
+      if (isRetryableTransactionConflict(error) && attempt < maxAttempts - 1) {
+        continue
+      }
+      throw error
+    }
+  }
+  throw new Error("MEDIA_REQUEST_FAILED")
 }
 
 function incompleteDraftReferencesUrl(
@@ -521,15 +543,33 @@ function incompleteDraftReferencesUrl(
     !mayMatchRaw &&
     (incomplete.content.includes("&") || incomplete.content.includes("\\")) &&
     decodeHtmlCharacterReferences(incomplete.content).includes(canonicalUrl)
-  if (!mayMatchRaw && !mayMatchDecoded) {
-    return false
+
+  if (mayMatchRaw || mayMatchDecoded) {
+    const nonCodeContent = stripExcludedCodeRanges(incomplete.content)
+    if (
+      nonCodeContent.includes(canonicalUrl) ||
+      decodeHtmlCharacterReferences(nonCodeContent).includes(canonicalUrl)
+    ) {
+      return true
+    }
   }
 
-  const nonCodeContent = stripExcludedCodeRanges(incomplete.content)
-  return (
-    nonCodeContent.includes(canonicalUrl) ||
-    decodeHtmlCharacterReferences(nonCodeContent).includes(canonicalUrl)
-  )
+  // If the incomplete draft contains a JSX `<img ... {...}` expression (such as
+  // static string concatenation `src={"https://..." + "a.png"}` or template
+  // interpolation where the full URL is not contiguous in raw text), evaluate
+  // its standalone `<img>` expressions via the unified fallback extractor.
+  if (
+    incomplete.content.includes("{") &&
+    incomplete.content.toLowerCase().includes("<img")
+  ) {
+    for (const ref of extractFallbackImageReferences(incomplete.content)) {
+      if (canonicalizeAssetUrl(ref.url) === canonicalUrl) {
+        return true
+      }
+    }
+  }
+
+  return false
 }
 
 function isExplicitPreR2PurgeRejection(code: string): boolean {
@@ -556,9 +596,11 @@ export async function deleteMediaAsset(
         throw normalizeMediaServiceError(error)
       }
 
-      await prisma.$transaction(async (tx) => {
-        await upsertProjectedMediaAsset(tx, remoteAsset)
-      })
+      await runWithConflictRetry(() =>
+        prisma.$transaction(async (tx) => {
+          await upsertProjectedMediaAsset(tx, remoteAsset)
+        })
+      )
 
       return {
         assetId: id,
@@ -577,8 +619,10 @@ export async function deleteMediaAsset(
     }
 
     if (remoteAsset.status === "DELETED") {
-      const projectedDeleted = await prisma.$transaction(async (tx) =>
-        upsertProjectedMediaAsset(tx, remoteAsset)
+      const projectedDeleted = await runWithConflictRetry(() =>
+        prisma.$transaction(async (tx) =>
+          upsertProjectedMediaAsset(tx, remoteAsset)
+        )
       )
       if (!projectedDeleted) {
         return {
@@ -612,8 +656,10 @@ export async function deleteMediaAsset(
 
     // 2. Project authoritative remote state locally (which also resolves pending
     //    UnresolvedMediaReference rows for this URL under advisory URL lock).
-    const projectedAsset = await prisma.$transaction(async (tx) =>
-      upsertProjectedMediaAsset(tx, remoteAsset)
+    const projectedAsset = await runWithConflictRetry(() =>
+      prisma.$transaction(async (tx) =>
+        upsertProjectedMediaAsset(tx, remoteAsset)
+      )
     )
     if (!projectedAsset) {
       throw new Error("MEDIA_ASSET_NOT_FOUND")
@@ -1035,8 +1081,10 @@ export async function retryMediaAssetDeletion(
     }
 
     if (remoteAsset.status === "DELETED") {
-      const projectedDeleted = await prisma.$transaction(async (tx) =>
-        upsertProjectedMediaAsset(tx, remoteAsset)
+      const projectedDeleted = await runWithConflictRetry(() =>
+        prisma.$transaction(async (tx) =>
+          upsertProjectedMediaAsset(tx, remoteAsset)
+        )
       )
       return finalizeRemotePurgedAsset({
         id,
@@ -1067,9 +1115,11 @@ export async function retryMediaAssetDeletion(
     // while in flight), project it and abort this blind retry so the caller runs
     // full purge validation against the new version!
     if (remoteAsset.version !== asset.remoteVersion) {
-      await prisma.$transaction(async (tx) => {
-        await upsertProjectedMediaAsset(tx, remoteAsset)
-      })
+      await runWithConflictRetry(() =>
+        prisma.$transaction(async (tx) => {
+          await upsertProjectedMediaAsset(tx, remoteAsset)
+        })
+      )
       throw new Error("MEDIA_ASSET_VERSION_CONFLICT")
     }
 

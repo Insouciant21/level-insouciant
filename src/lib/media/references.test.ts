@@ -386,5 +386,89 @@ describe("MDX image references", () => {
     expect(removedJsx.removed).toBe(2)
     expect(countImageReference(removedJsx.source, firstImageUrl)).toBe(0)
     expect(countImageReference(removedJsx.source, secondImageUrl)).toBe(1)
+
+    // Round 9 P1: computed property override must NOT delete the live image when
+    // deleting the overridden URL!
+    const computedOverride = `<img src="${firstImageUrl}" {...{ ["src"]: "${secondImageUrl}" }} />`
+    expect(extractImageReferences(computedOverride)).toEqual([
+      { url: secondImageUrl, count: 1 },
+    ])
+    expect(removeImageReferences(computedOverride, firstImageUrl)).toEqual({
+      source: computedOverride,
+      removed: 0,
+    })
+
+    // Round 9 P1: interpolated static template literal & conditional & nested JSX expression
+    const interpolatedTemplate = `<img src={\`https://cdn.example.com/images/\${"first"}.png\`} />`
+    expect(extractImageReferences(interpolatedTemplate)).toEqual([
+      { url: firstImageUrl, count: 1 },
+    ])
+    expect(removeImageReferences(interpolatedTemplate, firstImageUrl).removed).toBe(1)
+
+    const conditionalSrc = `<img src={true ? "${firstImageUrl}" : ""} />`
+    expect(extractImageReferences(conditionalSrc)).toEqual([
+      { url: firstImageUrl, count: 1 },
+    ])
+    expect(() => removeImageReferences(conditionalSrc, firstImageUrl)).toThrow(
+      "MEDIA_REFERENCE_REWRITE_FAILED"
+    )
+
+    const nestedExpressionImg = `{true && <img src="${firstImageUrl}" />}`
+    expect(extractImageReferences(nestedExpressionImg)).toEqual([
+      { url: firstImageUrl, count: 1 },
+    ])
+    expect(() => removeImageReferences(nestedExpressionImg, firstImageUrl)).toThrow(
+      "MEDIA_REFERENCE_REWRITE_FAILED"
+    )
+
+    // Round 9 P1: list continuation fence, `- > ~~~js`, multi-line JSX tag ticks,
+    // Setext heading boundary, GFM table cell boundary, static concat & `1 > 0` in broken draft
+    const listContFence = [
+      "<div>",
+      "",
+      "- item",
+      "  ~~~js",
+      "  let k = 1",
+      "",
+      `![real](${firstImageUrl})`,
+    ].join("\n")
+    expect(extractFallbackImageReferences(listContFence)).toEqual([
+      { url: firstImageUrl, count: 1 },
+    ])
+
+    const listQuoteFenceDemo = [
+      "<div>",
+      "",
+      "- > ~~~js",
+      "  > ![demo](https:&#47;&#47;img.test/post/demo.png)",
+      "  > ~~~",
+    ].join("\n")
+    expect(extractFallbackImageReferences(listQuoteFenceDemo)).toEqual([])
+
+    const multilineTagAndBoundaries = [
+      "<div>",
+      "",
+      "<img",
+      `  data-a="\`" src="${firstImageUrl}" data-b="\`"`,
+      "/>",
+      "",
+      "`unclosed",
+      "===",
+      `![after-setext](${secondImageUrl})`,
+      "`unclosed",
+      "",
+      "| `left | ![in-table](https://img.test/post/table.png) | `right |",
+      "",
+      "    <img alt={1 > 0 ? \"a\" : \"b\"}",
+      '  src={"https://img.test/post/" + "concat.png"}',
+      "    />",
+    ].join("\n")
+    const r9Urls = extractFallbackImageReferences(multilineTagAndBoundaries).map(
+      (r) => r.url
+    )
+    expect(r9Urls).toContain(firstImageUrl)
+    expect(r9Urls).toContain(secondImageUrl)
+    expect(r9Urls).toContain("https://img.test/post/table.png")
+    expect(r9Urls).toContain("https://img.test/post/concat.png")
   })
 })

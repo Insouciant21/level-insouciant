@@ -116,6 +116,15 @@ const MediaAssetCard = memo(function MediaAssetCard({
         setError(message)
         onOperationError?.(message)
         onChanged()
+      } else if (result.pendingReferenceCleanup) {
+        const cacheHint =
+          result.cachePurged === false
+            ? "（CDN 缓存清除未成功，原图链接可能在边缘节点短期缓存）"
+            : ""
+        const message = `远端原图已删除，已清理 ${result.affectedArticleCount} 篇关联文章引用，仍有剩余引用待清理，请点击重试清理引用${cacheHint}。`
+        setError(message)
+        onOperationError?.(message)
+        onChanged()
       } else if (result.status === "TRASHED") {
         onChanged()
       } else {

@@ -206,6 +206,7 @@ export async function deleteMediaAsset(
   status: string
   affectedArticleCount: number
   cachePurged?: boolean | null
+  pendingReferenceCleanup?: boolean
 }> {
   const params = new URLSearchParams()
   if (options?.retry) params.set("retry", "1")

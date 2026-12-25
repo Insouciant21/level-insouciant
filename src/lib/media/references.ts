@@ -20,15 +20,28 @@ type EstreeNode = {
   operator?: string
   left?: EstreeNode
   right?: EstreeNode
+  test?: EstreeNode
+  consequent?: EstreeNode
+  alternate?: EstreeNode
   expression?: EstreeNode
   expressions?: EstreeNode[]
   argument?: EstreeNode
   quasis?: Array<{ value?: { cooked?: string | null; raw?: string } }>
   properties?: EstreeNode[]
   key?: EstreeNode
-  name?: string
+  name?: string | EstreeNode
   computed?: boolean
   body?: EstreeNode[]
+  openingElement?: EstreeNode
+  attributes?: EstreeNode[]
+  children?: EstreeNode[]
+  declarations?: EstreeNode[]
+  init?: EstreeNode
+  callee?: EstreeNode
+  arguments?: EstreeNode[]
+  elements?: Array<EstreeNode | null>
+  object?: EstreeNode
+  property?: EstreeNode
 }
 
 type MdxJsxAttribute = {
@@ -55,12 +68,11 @@ type MdxNode = {
   attributes?: MdxJsxAttribute[]
   children?: MdxNode[]
   position?: MdxPosition
+  data?: { estree?: EstreeNode }
 }
 
 // Match real `src=` attribute ONLY when preceded by whitespace or end of a
 // quoted attribute value — NEVER after `-` (e.g. `data-src=...`) or identifier chars!
-// Supports quoted HTML attributes, unquoted attributes, and static JSX string/template
-// literal expressions (`src={"..."}`, `src={'...'}`, `src={`...`}`).
 const HTML_IMG_SRC_RE =
   /<img\b(?:[^>"']|"[^"]*"|'[^']*')*?(?:[\s"'])src\s*=\s*(?:\{\s*(?:"([^"]+)"|'([^']+)'|`([^`$]+)`)\s*\}|"([^"]+)"|'([^']+)'|([^\s"'=<>`{}]+))/gi
 const ANGLE_BRACKET_URL_RE = /<(https?:\/\/[^<>\r\n]+)>/gi
@@ -166,53 +178,6 @@ export function decodeHtmlCharacterReferences(input: string): string {
 
 const commonMarkFallbackParser = unified().use(remarkParse).use(remarkGfm)
 
-function parseContainerPrefix(line: string): {
-  quoteDepth: number
-  afterQuotes: string
-  afterContainers: string
-  hasListMarker: boolean
-  listContentIndent: number
-} {
-  let quoteDepth = 0
-  let rest = line
-  while (true) {
-    const match = /^[ \t]*>[ \t]?/.exec(rest)
-    if (!match) break
-    quoteDepth += 1
-    rest = rest.slice(match[0].length)
-  }
-  const afterQuotes = rest
-
-  let hasListMarker = false
-  let listContentIndent = 0
-  let inner = afterQuotes
-  while (true) {
-    const listMatch = /^([ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+)/.exec(inner)
-    if (!listMatch) break
-    hasListMarker = true
-    listContentIndent += listMatch[1]!.length
-    inner = inner.slice(listMatch[1]!.length)
-  }
-
-  return {
-    quoteDepth,
-    afterQuotes,
-    afterContainers: inner,
-    hasListMarker,
-    listContentIndent,
-  }
-}
-
-function stripQuoteLevels(line: string, count: number): string {
-  let rest = line
-  for (let i = 0; i < count; i += 1) {
-    const match = /^[ \t]*>[ \t]?/.exec(rest)
-    if (!match) break
-    rest = rest.slice(match[0].length)
-  }
-  return rest
-}
-
 function countLeadingSpaces(text: string): number {
   let count = 0
   for (let i = 0; i < text.length; i += 1) {
@@ -225,6 +190,72 @@ function countLeadingSpaces(text: string): number {
     }
   }
   return count
+}
+
+/**
+ * Parses arbitrary nested blockquote (`>`) and list (`- `, `1. `) container
+ * prefixes in ANY order (including `> - `, `- > `, `> 1. > `).
+ */
+function parseContainerPrefix(line: string): {
+  quoteDepth: number
+  afterQuotes: string
+  afterContainers: string
+  hasListMarker: boolean
+  listContentIndent: number
+  leadingQuoteDepthBeforeList: number
+} {
+  let quoteDepth = 0
+  let leadingQuoteDepthBeforeList = 0
+  let hasListMarker = false
+  let listContentIndent = 0
+  let rest = line
+
+  while (true) {
+    const qMatch = /^[ \t]*>[ \t]?/.exec(rest)
+    if (qMatch) {
+      quoteDepth += 1
+      if (!hasListMarker) {
+        leadingQuoteDepthBeforeList += 1
+      }
+      rest = rest.slice(qMatch[0].length)
+      continue
+    }
+    const lMatch = /^([ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+)/.exec(rest)
+    if (lMatch) {
+      hasListMarker = true
+      listContentIndent += countLeadingSpaces(lMatch[1]!) + (lMatch[1]!.length - countLeadingSpaces(lMatch[1]!))
+      rest = rest.slice(lMatch[1]!.length)
+      continue
+    }
+    break
+  }
+
+  // Also compute pure leading-quotes-only remainder for non-list checks
+  let afterQuotes = line
+  for (let i = 0; i < leadingQuoteDepthBeforeList; i += 1) {
+    const qMatch = /^[ \t]*>[ \t]?/.exec(afterQuotes)
+    if (!qMatch) break
+    afterQuotes = afterQuotes.slice(qMatch[0].length)
+  }
+
+  return {
+    quoteDepth,
+    afterQuotes,
+    afterContainers: rest,
+    hasListMarker,
+    listContentIndent,
+    leadingQuoteDepthBeforeList,
+  }
+}
+
+function stripQuoteLevels(line: string, count: number): string {
+  let rest = line
+  for (let i = 0; i < count; i += 1) {
+    const match = /^[ \t]*>[ \t]?/.exec(rest)
+    if (!match) break
+    rest = rest.slice(match[0].length)
+  }
+  return rest
 }
 
 function countPrecedingBackslashes(text: string, index: number): number {
@@ -240,6 +271,7 @@ function isBlockBoundaryLine(line: string): boolean {
   if (/^[ \t]*$/.test(afterQuotes)) return true
   if (/^[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+/.test(afterQuotes)) return true
   if (/^[ \t]*#{1,6}(?:[ \t]|$)/.test(afterQuotes)) return true
+  if (/^[ \t]*(?:={2,}|-{2,})[ \t]*$/.test(afterQuotes)) return true
   if (/^[ \t]*<\/?[A-Za-z]/.test(afterQuotes)) return true
   return false
 }
@@ -284,6 +316,32 @@ function findHtmlOrJsxTagEnd(text: string, start: number): number {
   return -1
 }
 
+function isTableRowLine(line: string): boolean {
+  const { afterQuotes } = parseContainerPrefix(line)
+  const trimmed = afterQuotes.trim()
+  if (!trimmed.includes("|")) return false
+  let unescapedPipes = 0
+  for (let i = 0; i < trimmed.length; i += 1) {
+    if (trimmed[i] === "|" && countPrecedingBackslashes(trimmed, i) % 2 === 0) {
+      unescapedPipes += 1
+    }
+  }
+  return unescapedPipes >= 2 || trimmed.startsWith("|") || trimmed.endsWith("|")
+}
+
+function splitUnescapedPipes(line: string): string[] {
+  const cells: string[] = []
+  let start = 0
+  for (let i = 0; i < line.length; i += 1) {
+    if (line[i] === "|" && countPrecedingBackslashes(line, i) % 2 === 0) {
+      cells.push(line.slice(start, i))
+      start = i + 1
+    }
+  }
+  cells.push(line.slice(start))
+  return cells
+}
+
 function stripInlineCodeSpansFromSegment(segment: string): string {
   if (!segment.includes("`")) {
     return segment
@@ -291,12 +349,9 @@ function stripInlineCodeSpansFromSegment(segment: string): string {
   let out = ""
   let i = 0
   while (i < segment.length) {
-    // Preserve backticks inside HTML/JSX tag attributes & expressions (e.g.
-    // `<img data-a="`" src="..." data-b="`" />` or `<img src={`https://...`} />`).
-    if (
-      segment[i] === "<" &&
-      /^<\/?[A-Za-z]/.test(segment.slice(i, i + 3))
-    ) {
+    // Preserve backticks inside HTML/JSX tag attributes & expressions (single-line
+    // or multi-line, e.g. `<img\n  data-a="`" src="..." data-b="`"\n/>`).
+    if (segment[i] === "<" && /^<\/?[A-Za-z]/.test(segment.slice(i, i + 3))) {
       const tagEnd = findHtmlOrJsxTagEnd(segment, i)
       if (tagEnd !== -1) {
         out += segment.slice(i, tagEnd)
@@ -350,11 +405,13 @@ function stripInlineCodeSpansFromSegment(segment: string): string {
 
 /**
  * Container-aware MDX fence + inline-code stripper.
- * Handles top-level fences, JSX-adjacent fences (`<div>\n~~~js`), list fences
- * (`- ~~~js`, `1. ~~~js`, `> - ~~~js`), blockquoted fences (`> ~~~md`), longer
- * closing fences, escaped backticks (`\``), and block-boundary inline-code
- * segmentation so unmatched backticks in separate list items or JSX blocks can
- * never pair across blocks and erase real images.
+ * Handles:
+ * - top-level, JSX-adjacent (`<div>\n~~~js`), blockquoted (`> ~~~md`),
+ *   list-item (`- ~~~js`, `1. ~~~js`), continuation-line list fences
+ *   (`- item\n  ~~~js`), and nested `- > ~~~js` fences;
+ * - multi-line HTML/JSX tags (preserving `data-a="`" src="..." data-b="`"` across lines);
+ * - escaped backticks (`\``), Setext heading boundaries (`===`/`---`), GFM table
+ *   cell boundaries (`|`), and list-item/tag block boundaries.
  */
 export function stripExcludedCodeRanges(source: string): string {
   const lines = source.split(/\r?\n/)
@@ -363,9 +420,11 @@ export function stripExcludedCodeRanges(source: string): string {
     char: "`" | "~"
     length: number
     quoteDepth: number
+    leadingQuoteDepth: number
     listFence: boolean
     listMinIndent: number
   } | null = null
+  let activeList: { quoteDepth: number; minIndent: number } | null = null
 
   for (const line of lines) {
     const parsed = parseContainerPrefix(line)
@@ -374,12 +433,13 @@ export function stripExcludedCodeRanges(source: string): string {
       if (parsed.quoteDepth < openFence.quoteDepth) {
         openFence = null
       } else {
-        const inner = stripQuoteLevels(line, openFence.quoteDepth)
-        const isBlankInner = /^[ \t]*$/.test(inner)
-        const innerIndent = countLeadingSpaces(inner)
+        const afterLeadingQuotes = stripQuoteLevels(
+          line,
+          openFence.leadingQuoteDepth
+        )
+        const isBlankInner = /^[ \t]*$/.test(afterLeadingQuotes)
+        const innerIndent = countLeadingSpaces(afterLeadingQuotes)
 
-        // A non-blank line indented LESS than the list item's content column
-        // exits the list item and closes any unclosed fence opened inside it.
         if (
           openFence.listFence &&
           !isBlankInner &&
@@ -387,7 +447,11 @@ export function stripExcludedCodeRanges(source: string): string {
         ) {
           openFence = null
         } else {
-          const closeMatch = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(inner)
+          const strippedForClose = afterLeadingQuotes.replace(
+            /^[ \t]*(?:>[ \t]?)+/,
+            ""
+          )
+          const closeMatch = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(strippedForClose)
           if (
             closeMatch &&
             closeMatch[1]![0] === openFence.char &&
@@ -401,6 +465,24 @@ export function stripExcludedCodeRanges(source: string): string {
       }
     }
 
+    // Track active list container across continuation lines (e.g. `- item\n  ~~~js`).
+    if (parsed.hasListMarker) {
+      activeList = {
+        quoteDepth: parsed.leadingQuoteDepthBeforeList,
+        minIndent: parsed.listContentIndent,
+      }
+    } else if (activeList) {
+      const innerAfterListQuotes = stripQuoteLevels(line, activeList.quoteDepth)
+      const isBlank = /^[ \t]*$/.test(innerAfterListQuotes)
+      if (
+        parsed.leadingQuoteDepthBeforeList < activeList.quoteDepth ||
+        (!isBlank &&
+          countLeadingSpaces(innerAfterListQuotes) < activeList.minIndent)
+      ) {
+        activeList = null
+      }
+    }
+
     const fenceTarget = parsed.hasListMarker
       ? parsed.afterContainers
       : parsed.afterQuotes
@@ -410,12 +492,22 @@ export function stripExcludedCodeRanges(source: string): string {
       const info = openMatch[2]!
       const char = marker[0] as "`" | "~"
       if (char === "~" || !info.includes("`")) {
+        const insideContinuationList =
+          !parsed.hasListMarker &&
+          activeList !== null &&
+          parsed.leadingQuoteDepthBeforeList >= activeList.quoteDepth &&
+          countLeadingSpaces(parsed.afterQuotes) >= activeList.minIndent
         openFence = {
           char,
           length: marker.length,
           quoteDepth: parsed.quoteDepth,
-          listFence: parsed.hasListMarker,
-          listMinIndent: parsed.hasListMarker ? parsed.listContentIndent : 0,
+          leadingQuoteDepth: parsed.leadingQuoteDepthBeforeList,
+          listFence: parsed.hasListMarker || insideContinuationList,
+          listMinIndent: parsed.hasListMarker
+            ? parsed.listContentIndent
+            : insideContinuationList
+              ? activeList!.minIndent
+              : 0,
         }
         outLines.push("")
         continue
@@ -425,8 +517,8 @@ export function stripExcludedCodeRanges(source: string): string {
     outLines.push(line)
   }
 
-  // Group non-fence lines into safe inline segments that NEVER cross blank lines,
-  // list item boundaries, headings, blockquote depth changes, or standalone JSX tags.
+  // Group non-fence lines into safe inline segments preserving multi-line JSX/HTML
+  // tags while never pairing backticks across block/Setext/list/table-cell boundaries.
   const finalLines: string[] = []
   let segment: string[] = []
   let segmentQuoteDepth = -1
@@ -439,8 +531,56 @@ export function stripExcludedCodeRanges(source: string): string {
     segmentQuoteDepth = -1
   }
 
-  for (const line of outLines) {
-    const { quoteDepth } = parseContainerPrefix(line)
+  for (let idx = 0; idx < outLines.length; idx += 1) {
+    const line = outLines[idx]!
+    const { quoteDepth, afterQuotes } = parseContainerPrefix(line)
+
+    // Preserve multi-line opening HTML/JSX tags (`<img\n  data-a="`" src="..."\n/>`)
+    // as a single unit so attributes on continuation lines keep their tag context!
+    const trimmedAfterQuotes = afterQuotes.trimStart()
+    if (/^<[A-Za-z]/.test(trimmedAfterQuotes)) {
+      const tagStartInLine = line.indexOf("<")
+      if (tagStartInLine !== -1 && findHtmlOrJsxTagEnd(line, tagStartInLine) === -1) {
+        flushSegment()
+        const tagLines: string[] = [line]
+        let closed = false
+        while (idx + 1 < outLines.length) {
+          const nextLine = outLines[idx + 1]!
+          if (/^[ \t]*$/.test(nextLine)) {
+            break
+          }
+          idx += 1
+          tagLines.push(nextLine)
+          const joined = tagLines.join("\n")
+          if (findHtmlOrJsxTagEnd(joined, tagStartInLine) !== -1) {
+            closed = true
+            break
+          }
+        }
+        const joined = tagLines.join("\n")
+        if (closed) {
+          finalLines.push(
+            ...stripInlineCodeSpansFromSegment(joined).split("\n")
+          )
+        } else {
+          // Unclosed multi-line tag (e.g. broken draft): emit verbatim without
+          // letting backticks in attributes erase URLs.
+          finalLines.push(...tagLines)
+        }
+        continue
+      }
+    }
+
+    // GFM table rows: inline code spans cannot cross unescaped `|` cell separators.
+    if (isTableRowLine(line)) {
+      flushSegment()
+      const cells = splitUnescapedPipes(line)
+      finalLines.push(
+        cells.map((cell) => stripInlineCodeSpansFromSegment(cell)).join("|")
+      )
+      continue
+    }
+
     if (isBlockBoundaryLine(line)) {
       flushSegment()
       finalLines.push(stripInlineCodeSpansFromSegment(line))
@@ -475,7 +615,6 @@ function scanMarkdownImages(source: string): string[] {
       continue
     }
 
-    // Walk balanced `[...]` alt text
     let depth = 1
     let j = i + 2
     while (j < source.length && depth > 0) {
@@ -496,7 +635,6 @@ function scanMarkdownImages(source: string): string[] {
       continue
     }
 
-    // Skip whitespace/newlines after `(`
     let k = j + 1
     while (k < source.length && /\s/.test(source[k]!)) {
       k += 1
@@ -529,6 +667,76 @@ function scanMarkdownImages(source: string): string[] {
     }
 
     i = j + 1
+  }
+  return urls
+}
+
+/**
+ * Extracts all `<img ...>` tags using balanced quote/brace scanning (`findHtmlOrJsxTagEnd`)
+ * and parses each tag individually via `parseMdxTree` so broken outer MDX documents
+ * still reuse the exact ESTree static evaluator (handling `alt={1 > 0 ? "a" : "b"}`,
+ * `src={"https://..." + "a.png"}`, template literals, conditionals, and spreads).
+ */
+function extractUrlsFromStandaloneImgTags(source: string): string[] {
+  const urls: string[] = []
+  const lower = source.toLowerCase()
+  let cursor = 0
+  while (cursor < source.length) {
+    const idx = lower.indexOf("<img", cursor)
+    if (idx === -1) break
+    const nextChar = source[idx + 4]
+    if (nextChar && !/[\s/>]/.test(nextChar)) {
+      cursor = idx + 4
+      continue
+    }
+    const end = findHtmlOrJsxTagEnd(source, idx)
+    if (end === -1) {
+      cursor = idx + 4
+      continue
+    }
+    const rawTag = source.slice(idx, end)
+    cursor = end
+
+    // Normalize non-self-closing `<img ...>` to `<img ... />` for MDX parsing.
+    const selfClosingTag = rawTag.endsWith("/>")
+      ? rawTag
+      : `${rawTag.slice(0, -1)} />`
+
+    let parsedOk = false
+    try {
+      const tagTree = parseMdxTree(selfClosingTag) as MdxNode
+      visitAllNodes(tagTree, (node) => {
+        const jsxInfo = inspectJsxImgSrc(node)
+        for (const u of jsxInfo.urls) {
+          const decoded = decodeHtmlCharacterReferences(u).trim()
+          if (decoded) {
+            urls.push(decoded)
+          }
+        }
+      })
+      parsedOk = true
+    } catch {
+      parsedOk = false
+    }
+
+    if (!parsedOk) {
+      // Fallback regex extraction on this isolated tag slice
+      const decodedTag = decodeHtmlCharacterReferences(rawTag)
+      for (const candidateTag of decodedTag !== rawTag
+        ? [rawTag, decodedTag]
+        : [rawTag]) {
+        HTML_IMG_SRC_RE.lastIndex = 0
+        let m: RegExpExecArray | null
+        while ((m = HTML_IMG_SRC_RE.exec(candidateTag)) !== null) {
+          const src = decodeHtmlCharacterReferences(
+            m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5] ?? m[6] ?? ""
+          ).trim()
+          if (src) {
+            urls.push(src)
+          }
+        }
+      }
+    }
   }
   return urls
 }
@@ -567,9 +775,6 @@ export function extractFallbackImageReferences(source: string): MediaReference[]
       }
     }
 
-    // All real fenced code blocks were already removed in `nonCodeSource`, so any
-    // remaining `code` node is an indented block (which MDX treats as normal
-    // content, not code).
     const isIndentedCodeNode = node.type === "code"
     if (
       (node.type === "html" || isIndentedCodeNode) &&
@@ -638,33 +843,31 @@ export function extractFallbackImageReferences(source: string): MediaReference[]
   }
 
   // Container-aware cross-node multi-line fallback: strip leading blockquote `>`
-  // prefixes so multi-line Markdown images, JSX `<img>` tags, and link definitions
-  // inside blockquotes match cleanly without touching fenced code or inline code.
+  // prefixes so multi-line Markdown images, JSX `<img>` tags (including static
+  // concatenation / comparison expressions), and link definitions inside
+  // blockquotes match cleanly without touching fenced code or inline code.
   const unquotedNonCode = nonCodeSource.replace(/^[ \t]*(?:>[ \t]?)+/gm, "")
   const decodedUnquoted = decodeHtmlCharacterReferences(unquotedNonCode)
+
+  for (const tagUrl of extractUrlsFromStandaloneImgTags(unquotedNonCode)) {
+    if (tagUrl && !references.has(tagUrl)) {
+      recordUrl(tagUrl)
+    }
+  }
+  if (decodedUnquoted !== unquotedNonCode) {
+    for (const tagUrl of extractUrlsFromStandaloneImgTags(decodedUnquoted)) {
+      if (tagUrl && !references.has(tagUrl)) {
+        recordUrl(tagUrl)
+      }
+    }
+  }
+
   const crossNodeSources =
     decodedUnquoted !== unquotedNonCode
       ? [unquotedNonCode, decodedUnquoted]
       : [unquotedNonCode]
 
   for (const candidateSource of crossNodeSources) {
-    HTML_IMG_SRC_RE.lastIndex = 0
-    let match: RegExpExecArray | null
-    while ((match = HTML_IMG_SRC_RE.exec(candidateSource)) !== null) {
-      const src = decodeHtmlCharacterReferences(
-        match[1] ??
-          match[2] ??
-          match[3] ??
-          match[4] ??
-          match[5] ??
-          match[6] ??
-          ""
-      ).trim()
-      if (src && !references.has(src)) {
-        recordUrl(src)
-      }
-    }
-
     for (const rawUrl of scanMarkdownImages(candidateSource)) {
       const url = decodeHtmlCharacterReferences(rawUrl).trim()
       if (url && !references.has(url)) {
@@ -674,6 +877,7 @@ export function extractFallbackImageReferences(source: string): MediaReference[]
 
     if (candidateSource.includes("![")) {
       MULTILINE_MD_DEF_RE.lastIndex = 0
+      let match: RegExpExecArray | null
       while ((match = MULTILINE_MD_DEF_RE.exec(candidateSource)) !== null) {
         const url = decodeHtmlCharacterReferences(
           match[1] ?? match[2] ?? ""
@@ -736,29 +940,130 @@ function collectDefinitions(tree: MdxNode): Map<string, string> {
   return definitions
 }
 
-function evaluateStaticEstreeString(expr: EstreeNode | undefined): string | null {
-  if (!expr || typeof expr !== "object") return null
-  if (expr.type === "Literal" && typeof expr.value === "string") {
-    return expr.value
+type EstreeStringEval = {
+  values: string[]
+  isExactSingle: boolean
+  hasDynamic: boolean
+}
+
+const MAX_CANDIDATE_BRANCHES = 16
+
+function evaluateEstreeStringCandidates(
+  expr: EstreeNode | undefined
+): EstreeStringEval {
+  if (!expr || typeof expr !== "object") {
+    return { values: [], isExactSingle: false, hasDynamic: true }
   }
-  if (
-    expr.type === "TemplateLiteral" &&
-    Array.isArray(expr.expressions) &&
-    expr.expressions.length === 0 &&
-    Array.isArray(expr.quasis) &&
-    expr.quasis.length === 1
-  ) {
-    const cooked = expr.quasis[0]?.value?.cooked
-    return typeof cooked === "string" ? cooked : null
+
+  if (expr.type === "Literal") {
+    if (typeof expr.value === "string") {
+      return { values: [expr.value], isExactSingle: true, hasDynamic: false }
+    }
+    if (expr.value === null || expr.value === undefined || expr.value === false) {
+      return { values: [], isExactSingle: false, hasDynamic: false }
+    }
+    return { values: [], isExactSingle: false, hasDynamic: true }
   }
-  if (expr.type === "BinaryExpression" && expr.operator === "+") {
-    const left = evaluateStaticEstreeString(expr.left)
-    const right = evaluateStaticEstreeString(expr.right)
-    if (left !== null && right !== null) {
-      return left + right
+
+  if (expr.type === "TemplateLiteral" && Array.isArray(expr.quasis)) {
+    const expressions = Array.isArray(expr.expressions) ? expr.expressions : []
+    if (expressions.length === 0 && expr.quasis.length === 1) {
+      const cooked = expr.quasis[0]?.value?.cooked
+      if (typeof cooked === "string") {
+        return { values: [cooked], isExactSingle: true, hasDynamic: false }
+      }
+      return { values: [], isExactSingle: false, hasDynamic: true }
+    }
+
+    let combinations: string[] = [expr.quasis[0]?.value?.cooked ?? ""]
+    let allExactSingle = true
+    let hasDynamic = false
+
+    for (let i = 0; i < expressions.length; i += 1) {
+      const sub = evaluateEstreeStringCandidates(expressions[i])
+      const tail = expr.quasis[i + 1]?.value?.cooked ?? ""
+      if (!sub.isExactSingle) {
+        allExactSingle = false
+      }
+      if (sub.hasDynamic || sub.values.length === 0) {
+        hasDynamic = true
+        return { values: [], isExactSingle: false, hasDynamic: true }
+      }
+      const nextCombos: string[] = []
+      for (const prefix of combinations) {
+        for (const part of sub.values) {
+          if (nextCombos.length < MAX_CANDIDATE_BRANCHES) {
+            nextCombos.push(prefix + part + tail)
+          }
+        }
+      }
+      combinations = nextCombos
+    }
+
+    return {
+      values: combinations,
+      isExactSingle: allExactSingle && combinations.length === 1,
+      hasDynamic,
     }
   }
-  return null
+
+  if (expr.type === "BinaryExpression" && expr.operator === "+") {
+    const left = evaluateEstreeStringCandidates(expr.left)
+    const right = evaluateEstreeStringCandidates(expr.right)
+    if (left.hasDynamic || right.hasDynamic || left.values.length === 0 || right.values.length === 0) {
+      return { values: [], isExactSingle: false, hasDynamic: true }
+    }
+    const combined: string[] = []
+    for (const l of left.values) {
+      for (const r of right.values) {
+        if (combined.length < MAX_CANDIDATE_BRANCHES) {
+          combined.push(l + r)
+        }
+      }
+    }
+    return {
+      values: combined,
+      isExactSingle:
+        left.isExactSingle && right.isExactSingle && combined.length === 1,
+      hasDynamic: false,
+    }
+  }
+
+  if (expr.type === "ConditionalExpression") {
+    const cons = evaluateEstreeStringCandidates(expr.consequent)
+    const alt = evaluateEstreeStringCandidates(expr.alternate)
+    const merged = [...new Set([...cons.values, ...alt.values])].slice(
+      0,
+      MAX_CANDIDATE_BRANCHES
+    )
+    return {
+      values: merged,
+      isExactSingle: false,
+      hasDynamic: cons.hasDynamic || alt.hasDynamic || true,
+    }
+  }
+
+  if (expr.type === "LogicalExpression") {
+    const left = evaluateEstreeStringCandidates(expr.left)
+    const right = evaluateEstreeStringCandidates(expr.right)
+    const merged = [...new Set([...left.values, ...right.values])].slice(
+      0,
+      MAX_CANDIDATE_BRANCHES
+    )
+    return {
+      values: merged,
+      isExactSingle: false,
+      hasDynamic: true,
+    }
+  }
+
+  if (expr.type === "SequenceExpression" && Array.isArray(expr.expressions) && expr.expressions.length > 0) {
+    return evaluateEstreeStringCandidates(
+      expr.expressions[expr.expressions.length - 1]
+    )
+  }
+
+  return { values: [], isExactSingle: false, hasDynamic: true }
 }
 
 function unwrapEstreeExpression(estree: EstreeNode | undefined): EstreeNode | undefined {
@@ -772,75 +1077,121 @@ function unwrapEstreeExpression(estree: EstreeNode | undefined): EstreeNode | un
   return undefined
 }
 
-function getPropertyKeyName(prop: EstreeNode): string | null {
-  if (prop.computed) return null
-  if (prop.key?.type === "Identifier" && typeof prop.key.name === "string") {
-    return prop.key.name
+function evaluatePropertyKey(prop: EstreeNode): {
+  kind: "exact"
+  name: string
+} | {
+  kind: "dynamic"
+} {
+  if (!prop.computed) {
+    if (prop.key?.type === "Identifier" && typeof prop.key.name === "string") {
+      return { kind: "exact", name: prop.key.name }
+    }
+    if (prop.key?.type === "Literal" && typeof prop.key.value === "string") {
+      return { kind: "exact", name: prop.key.value }
+    }
+    return { kind: "dynamic" }
   }
-  if (prop.key?.type === "Literal" && typeof prop.key.value === "string") {
-    return prop.key.value
+  const evaluated = evaluateEstreeStringCandidates(prop.key)
+  if (evaluated.isExactSingle && evaluated.values.length === 1) {
+    return { kind: "exact", name: evaluated.values[0]! }
   }
-  return null
+  return { kind: "dynamic" }
 }
 
-type JsxImgSrcResult =
-  | { kind: "none" }
-  | { kind: "static"; url: string }
-  | { kind: "dynamic" }
+type JsxImgSrcInfo = {
+  /** All candidate URLs that this <img> element may display (including conditional branches). */
+  urls: string[]
+  /** Single unambiguous static src URL that is safe to remove by removing this <img> node. */
+  removableUrl: string | null
+  /** True when the <img> has dynamic/uncertain src or computed keys that may override src. */
+  hasUncertainSrc: boolean
+}
 
-function inspectObjectSpreadForSrc(
+function applyObjectSpreadToImgSrc(
   objExpr: EstreeNode,
-  current: JsxImgSrcResult
-): JsxImgSrcResult {
-  let resolved = current
+  state: JsxImgSrcInfo
+): JsxImgSrcInfo {
+  let next = state
   for (const prop of objExpr.properties ?? []) {
     if (prop.type === "SpreadElement") {
       if (
         prop.argument?.type === "ObjectExpression" &&
         Array.isArray(prop.argument.properties)
       ) {
-        resolved = inspectObjectSpreadForSrc(prop.argument, resolved)
+        next = applyObjectSpreadToImgSrc(prop.argument, next)
       } else {
-        resolved = { kind: "dynamic" }
+        // Unknown spread may override `src` — cannot safely remove node by old URL!
+        next = {
+          urls: next.urls,
+          removableUrl: null,
+          hasUncertainSrc: true,
+        }
       }
       continue
     }
-    if (prop.type === "Property" && getPropertyKeyName(prop) === "src") {
-      const staticVal = evaluateStaticEstreeString(
-        prop.value as EstreeNode | undefined
-      )
-      if (staticVal !== null) {
-        const trimmed = staticVal.trim()
-        if (trimmed) {
-          resolved = { kind: "static", url: trimmed }
+    if (prop.type === "Property") {
+      const keyInfo = evaluatePropertyKey(prop)
+      if (keyInfo.kind === "dynamic") {
+        const valEval = evaluateEstreeStringCandidates(
+          prop.value as EstreeNode | undefined
+        )
+        const extraUrls = valEval.values.map((v) => v.trim()).filter(Boolean)
+        next = {
+          urls: [...new Set([...next.urls, ...extraUrls])],
+          removableUrl: null,
+          hasUncertainSrc: true,
         }
-      } else {
-        resolved = { kind: "dynamic" }
+        continue
+      }
+      if (keyInfo.name === "src") {
+        const valEval = evaluateEstreeStringCandidates(
+          prop.value as EstreeNode | undefined
+        )
+        const trimmed = valEval.values.map((v) => v.trim()).filter(Boolean)
+        if (valEval.isExactSingle && trimmed.length === 1) {
+          // Exact override of `src`: replaces earlier `src`!
+          next = {
+            urls: [trimmed[0]!],
+            removableUrl: trimmed[0]!,
+            hasUncertainSrc: false,
+          }
+        } else {
+          next = {
+            urls: [...new Set([...next.urls, ...trimmed])],
+            removableUrl: null,
+            hasUncertainSrc: true,
+          }
+        }
       }
     }
   }
-  return resolved
+  return next
 }
 
-function inspectJsxImgSrc(node: MdxNode): JsxImgSrcResult {
+function inspectJsxImgSrc(node: MdxNode): JsxImgSrcInfo {
   if (
     (node.type !== "mdxJsxFlowElement" && node.type !== "mdxJsxTextElement") ||
     typeof node.name !== "string" ||
     node.name.toLowerCase() !== "img" ||
     !Array.isArray(node.attributes)
   ) {
-    return { kind: "none" }
+    return { urls: [], removableUrl: null, hasUncertainSrc: false }
   }
 
-  let resolved: JsxImgSrcResult = { kind: "none" }
+  let state: JsxImgSrcInfo = {
+    urls: [],
+    removableUrl: null,
+    hasUncertainSrc: false,
+  }
 
   for (const attr of node.attributes) {
     if (attr.type === "mdxJsxAttribute" && attr.name === "src") {
       if (typeof attr.value === "string") {
         const trimmed = attr.value.trim()
-        if (trimmed) {
-          resolved = { kind: "static", url: trimmed }
-        }
+        state = trimmed
+          ? { urls: [trimmed], removableUrl: trimmed, hasUncertainSrc: false }
+          : { urls: [], removableUrl: null, hasUncertainSrc: false }
         continue
       }
       if (
@@ -849,14 +1200,20 @@ function inspectJsxImgSrc(node: MdxNode): JsxImgSrcResult {
         attr.value.type === "mdxJsxAttributeValueExpression"
       ) {
         const expr = unwrapEstreeExpression(attr.value.data?.estree)
-        const staticVal = evaluateStaticEstreeString(expr)
-        if (staticVal !== null) {
-          const trimmed = staticVal.trim()
-          if (trimmed) {
-            resolved = { kind: "static", url: trimmed }
+        const valEval = evaluateEstreeStringCandidates(expr)
+        const trimmed = valEval.values.map((v) => v.trim()).filter(Boolean)
+        if (valEval.isExactSingle && trimmed.length === 1) {
+          state = {
+            urls: [trimmed[0]!],
+            removableUrl: trimmed[0]!,
+            hasUncertainSrc: false,
           }
         } else {
-          resolved = { kind: "dynamic" }
+          state = {
+            urls: [...new Set(trimmed)],
+            removableUrl: null,
+            hasUncertainSrc: true,
+          }
         }
       }
       continue
@@ -865,19 +1222,142 @@ function inspectJsxImgSrc(node: MdxNode): JsxImgSrcResult {
     if (attr.type === "mdxJsxExpressionAttribute") {
       const expr = unwrapEstreeExpression(attr.data?.estree)
       if (expr?.type === "ObjectExpression" && Array.isArray(expr.properties)) {
-        resolved = inspectObjectSpreadForSrc(expr, resolved)
+        state = applyObjectSpreadToImgSrc(expr, state)
       } else {
-        resolved = { kind: "dynamic" }
+        state = {
+          urls: state.urls,
+          removableUrl: null,
+          hasUncertainSrc: true,
+        }
       }
     }
   }
 
-  return resolved
+  return state
 }
 
-function getJsxImgSrc(node: MdxNode): string | null {
-  const result = inspectJsxImgSrc(node)
-  return result.kind === "static" ? result.url : null
+function getJsxIdentifierName(nameNode: string | EstreeNode | undefined): string | null {
+  if (
+    nameNode &&
+    typeof nameNode === "object" &&
+    nameNode.type === "JSXIdentifier" &&
+    typeof nameNode.name === "string"
+  ) {
+    return nameNode.name
+  }
+  return null
+}
+
+function inspectEstreeJsxImgElement(jsxEl: EstreeNode): JsxImgSrcInfo {
+  const opening = jsxEl.openingElement
+  const tagName = opening ? getJsxIdentifierName(opening.name) : null
+  if (
+    !opening ||
+    opening.type !== "JSXOpeningElement" ||
+    !tagName ||
+    tagName.toLowerCase() !== "img"
+  ) {
+    return { urls: [], removableUrl: null, hasUncertainSrc: false }
+  }
+
+  let state: JsxImgSrcInfo = {
+    urls: [],
+    removableUrl: null,
+    hasUncertainSrc: false,
+  }
+
+  for (const attr of opening.attributes ?? []) {
+    if (
+      attr.type === "JSXAttribute" &&
+      getJsxIdentifierName(attr.name) === "src"
+    ) {
+      const val = attr.value as EstreeNode | undefined
+      if (val?.type === "Literal" && typeof val.value === "string") {
+        const trimmed = val.value.trim()
+        state = trimmed
+          ? { urls: [trimmed], removableUrl: trimmed, hasUncertainSrc: false }
+          : { urls: [], removableUrl: null, hasUncertainSrc: false }
+      } else if (val?.type === "JSXExpressionContainer") {
+        const valEval = evaluateEstreeStringCandidates(val.expression)
+        const trimmed = valEval.values.map((v) => v.trim()).filter(Boolean)
+        if (valEval.isExactSingle && trimmed.length === 1) {
+          state = {
+            urls: [trimmed[0]!],
+            removableUrl: trimmed[0]!,
+            hasUncertainSrc: false,
+          }
+        } else {
+          state = {
+            urls: [...new Set(trimmed)],
+            removableUrl: null,
+            hasUncertainSrc: true,
+          }
+        }
+      }
+      continue
+    }
+
+    if (attr.type === "JSXSpreadAttribute") {
+      const arg = attr.argument
+      if (arg?.type === "ObjectExpression" && Array.isArray(arg.properties)) {
+        state = applyObjectSpreadToImgSrc(arg, state)
+      } else {
+        state = {
+          urls: state.urls,
+          removableUrl: null,
+          hasUncertainSrc: true,
+        }
+      }
+    }
+  }
+
+  return state
+}
+
+/**
+ * Walks an ESTree AST inside `mdxFlowExpression` / `mdxTextExpression` (e.g.
+ * `{true && <img src="https://..." />}` or `{<img src="..." />}`) to collect
+ * all nested JSX `<img>` URLs and flag uncertain/expression-wrapped images.
+ */
+function collectEstreeNestedImgInfo(estree: EstreeNode | undefined): {
+  urls: string[]
+  hasUncertainSrc: boolean
+} {
+  const urls: string[] = []
+  let hasUncertainSrc = false
+  if (!estree || typeof estree !== "object") {
+    return { urls, hasUncertainSrc }
+  }
+
+  const visited = new Set<unknown>()
+  const walk = (node: unknown) => {
+    if (!node || typeof node !== "object" || visited.has(node)) return
+    visited.add(node)
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item)
+      return
+    }
+    const rec = node as EstreeNode
+    if (rec.type === "JSXElement") {
+      const info = inspectEstreeJsxImgElement(rec)
+      for (const u of info.urls) {
+        urls.push(u)
+      }
+      if (info.hasUncertainSrc) {
+        hasUncertainSrc = true
+      }
+    }
+    for (const key of Object.keys(rec)) {
+      if (key === "loc" || key === "start" || key === "end") continue
+      const val = (rec as Record<string, unknown>)[key]
+      if (val && typeof val === "object") {
+        walk(val)
+      }
+    }
+  }
+
+  walk(estree)
+  return { urls, hasUncertainSrc }
 }
 
 function getNodeImageUrls(
@@ -896,9 +1376,12 @@ function getNodeImageUrls(
     return resolved ? [resolved] : []
   }
 
-  const jsxSrc = getJsxImgSrc(node)
-  if (jsxSrc) {
-    return [jsxSrc]
+  if (node.type === "mdxJsxFlowElement" || node.type === "mdxJsxTextElement") {
+    return inspectJsxImgSrc(node).urls
+  }
+
+  if (node.type === "mdxFlowExpression" || node.type === "mdxTextExpression") {
+    return collectEstreeNestedImgInfo(node.data?.estree).urls
   }
 
   if (node.type === "html" && typeof node.value === "string") {
@@ -989,9 +1472,6 @@ function getStandaloneParagraphRange(
       ancestor.type === "blockquote" || ancestor.type === "listItem"
   )
 
-  // Inside a blockquote (`> `) or list item (`- ` / `1. `), NEVER strip trailing
-  // line breaks — otherwise the following block (e.g. `<div>` or a fence) gets
-  // pulled onto the empty `> ` or `- ` prefix and breaks MDX syntax!
   if (insideContainer || !/^[\t ]*$/.test(leadingText)) {
     return { start: paragraphStart, end: paragraphEnd }
   }
@@ -1045,9 +1525,12 @@ function isRemovableTargetNode(
     return resolved ? matchesTargetUrl(resolved, targetCanonical) : false
   }
 
-  const jsxSrc = getJsxImgSrc(node)
-  if (jsxSrc) {
-    return matchesTargetUrl(jsxSrc, targetCanonical)
+  if (node.type === "mdxJsxFlowElement" || node.type === "mdxJsxTextElement") {
+    const info = inspectJsxImgSrc(node)
+    return (
+      info.removableUrl !== null &&
+      matchesTargetUrl(info.removableUrl, targetCanonical)
+    )
   }
 
   return false
@@ -1063,9 +1546,18 @@ export function extractImageReferencesDetailed(source: string): {
   let hasDynamicImgSrc = false
 
   visitAllNodes(tree, (node) => {
-    const jsxResult = inspectJsxImgSrc(node)
-    if (jsxResult.kind === "dynamic") {
-      hasDynamicImgSrc = true
+    if (node.type === "mdxJsxFlowElement" || node.type === "mdxJsxTextElement") {
+      if (inspectJsxImgSrc(node).hasUncertainSrc) {
+        hasDynamicImgSrc = true
+      }
+    } else if (
+      node.type === "mdxFlowExpression" ||
+      node.type === "mdxTextExpression"
+    ) {
+      const nested = collectEstreeNestedImgInfo(node.data?.estree)
+      if (nested.hasUncertainSrc) {
+        hasDynamicImgSrc = true
+      }
     }
 
     const urls = getNodeImageUrls(node, definitions)
@@ -1138,8 +1630,32 @@ export function removeImageReferences(
   const definitions = collectDefinitions(tree)
   const ranges: Array<{ start: number; end: number }> = []
   let removed = 0
+  let hasUnremovableTargetMatch = false
 
   visitAllNodes(tree, (node, parentNode, ancestors) => {
+    // Detect unremovable references to targetCanonical (e.g. conditional JSX src,
+    // computed-key override uncertainty, or `{true && <img src="..." />}` inside
+    // an expression) and refuse to silently drop or corrupt them!
+    if (node.type === "mdxJsxFlowElement" || node.type === "mdxJsxTextElement") {
+      const info = inspectJsxImgSrc(node)
+      const mentionsTarget = info.urls.some((u) =>
+        matchesTargetUrl(u, targetCanonical)
+      )
+      if (mentionsTarget && info.removableUrl === null) {
+        hasUnremovableTargetMatch = true
+        return
+      }
+    } else if (
+      node.type === "mdxFlowExpression" ||
+      node.type === "mdxTextExpression"
+    ) {
+      const nested = collectEstreeNestedImgInfo(node.data?.estree)
+      if (nested.urls.some((u) => matchesTargetUrl(u, targetCanonical))) {
+        hasUnremovableTargetMatch = true
+        return
+      }
+    }
+
     if (!isRemovableTargetNode(node, definitions, targetCanonical)) {
       return
     }
@@ -1169,6 +1685,10 @@ export function removeImageReferences(
     ranges.push(getOffsets(node))
   })
 
+  if (hasUnremovableTargetMatch) {
+    throw new Error("MEDIA_REFERENCE_REWRITE_FAILED")
+  }
+
   const uniqueRanges = [
     ...new Map(
       ranges.map((range) => [`${range.start}:${range.end}`, range])
@@ -1190,7 +1710,8 @@ export function removeImageReferences(
       const remainingDefs = collectDefinitions(reparsed)
       let remainingMatches = 0
       visitAllNodes(reparsed, (node) => {
-        if (isRemovableTargetNode(node, remainingDefs, targetCanonical)) {
+        const urls = getNodeImageUrls(node, remainingDefs)
+        if (urls.some((u) => matchesTargetUrl(u, targetCanonical))) {
           remainingMatches += 1
         }
       })

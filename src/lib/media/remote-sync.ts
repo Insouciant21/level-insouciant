@@ -768,12 +768,14 @@ async function runIncrementalSync(maxPages: number): Promise<SyncRemoteMediaResu
     // Non-fatal housekeeping.
   }
 
-  // Step C: Bounded background cleanup so interactive listMediaAssets / sync calls
-  // stay fast (< ~1s extra budget) while steadily draining deleted-asset references.
+  // Step C: Strictly time-bounded non-blocking background cleanup so interactive
+  // listMediaAssets / sync calls always stay well under 1s while steadily draining
+  // deleted-asset references across subsequent calls.
   await reconcilePendingDeletedAssetCleanups({
-    maxAssets: 5,
-    maxDurationMs: 1_000,
-    maxBatchesPerAsset: 2,
+    maxAssets: 3,
+    maxDurationMs: 800,
+    maxBatchesPerAsset: 1,
+    batchSize: 10,
   })
 
   // Record completion timestamp AFTER cleanup finishes so the 5s auto-sync
