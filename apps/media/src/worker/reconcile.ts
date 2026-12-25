@@ -22,25 +22,36 @@ async function verifyR2ObjectForSession(
   bucket: R2Bucket,
   session: UploadSessionRow,
   head: R2Object
-): Promise<boolean> {
-  if (head.size !== session.expected_size) return false
-  if (head.httpMetadata?.contentType !== session.mime_type) return false
-  if (head.customMetadata?.sessionId !== session.id) return false
+): Promise<"valid" | "invalid" | "read_error"> {
+  if (head.size !== session.expected_size) return "invalid"
+  if (head.httpMetadata?.contentType !== session.mime_type) return "invalid"
+  if (head.customMetadata?.sessionId !== session.id) return "invalid"
 
   const headerLength = Math.min(head.size, 64)
-  if (headerLength <= 0) return false
+  if (headerLength <= 0) return "invalid"
 
-  const ranged = await bucket.get(session.object_key, {
-    range: { offset: 0, length: headerLength },
-  })
-  if (!ranged) return false
+  let ranged: R2ObjectBody | null
+  try {
+    ranged = await bucket.get(session.object_key, {
+      range: { offset: 0, length: headerLength },
+    })
+  } catch {
+    return "read_error"
+  }
+  if (!ranged) return "read_error"
 
-  const headerBytes = new Uint8Array(await ranged.arrayBuffer())
+  let headerBytes: Uint8Array
+  try {
+    headerBytes = new Uint8Array(await ranged.arrayBuffer())
+  } catch {
+    return "read_error"
+  }
+
   try {
     validateImageSignature(headerBytes, session.mime_type as AcceptedImageMime)
-    return true
+    return "valid"
   } catch {
-    return false
+    return "invalid"
   }
 }
 
@@ -60,7 +71,6 @@ export async function reconcileStaleUploadSessions(
     now.getTime() + CLEANUP_BACKOFF_MS
   ).toISOString()
 
-  // Separate bounded batches prevent failing cleanups from starving PENDING or UPLOADING sessions.
   const [pendingRes, uploadingRes, cleanupRes] = await env.DB.batch([
     env.DB.prepare(
       `SELECT * FROM upload_sessions
@@ -108,18 +118,52 @@ export async function reconcileStaleUploadSessions(
   }
 
   for (const session of uploadingSessions) {
-    const head = await env.BUCKET.head(session.object_key)
+    const expectedLease = session.lease_expires_at ?? ""
+    const expectedError = session.error_code ?? ""
+
+    let head: R2Object | null
+    try {
+      head = await env.BUCKET.head(session.object_key)
+    } catch {
+      // Transient R2 read error: back off without counting as an empty HEAD or aborting the batch.
+      await env.DB.prepare(
+        `UPDATE upload_sessions
+         SET lease_expires_at = ?, updated_at = ?
+         WHERE id = ? AND status = 'UPLOADING'
+           AND updated_at = ? AND COALESCE(lease_expires_at, '') = ?`
+      )
+        .bind(
+          cleanupBackoffIso,
+          nowIso,
+          session.id,
+          session.updated_at,
+          expectedLease
+        )
+        .run()
+        .catch(() => undefined)
+      continue
+    }
 
     if (!head) {
-      // Never finalize FAILED on a single empty HEAD — an in-flight R2 write whose ack was lost
-      // may land shortly after. Require one full re-check window before terminal FAILED.
+      // CAS against updated_at, lease_expires_at, and error_code so a stale empty HEAD
+      // can NEVER overwrite a lease renewed concurrently by an in-flight PUT / buffered upload.
       if (session.error_code !== "RECONCILE_HEAD_MISS_1") {
         await env.DB.prepare(
           `UPDATE upload_sessions
            SET error_code = 'RECONCILE_HEAD_MISS_1', lease_expires_at = ?, updated_at = ?
-           WHERE id = ? AND status = 'UPLOADING'`
+           WHERE id = ? AND status = 'UPLOADING'
+             AND updated_at = ?
+             AND COALESCE(lease_expires_at, '') = ?
+             AND COALESCE(error_code, '') = ?`
         )
-          .bind(recheckAtIso, nowIso, session.id)
+          .bind(
+            recheckAtIso,
+            nowIso,
+            session.id,
+            session.updated_at,
+            expectedLease,
+            expectedError
+          )
           .run()
         continue
       }
@@ -127,9 +171,12 @@ export async function reconcileStaleUploadSessions(
       const res = await env.DB.prepare(
         `UPDATE upload_sessions
          SET status = 'FAILED', error_code = 'MEDIA_UPLOAD_EXPIRED', updated_at = ?
-         WHERE id = ? AND status = 'UPLOADING'`
+         WHERE id = ? AND status = 'UPLOADING'
+           AND error_code = 'RECONCILE_HEAD_MISS_1'
+           AND updated_at = ?
+           AND COALESCE(lease_expires_at, '') = ?`
       )
-        .bind(nowIso, session.id)
+        .bind(nowIso, session.id, session.updated_at, expectedLease)
         .run()
       if ((res.meta?.changes ?? 0) > 0) {
         failed += 1
@@ -137,13 +184,32 @@ export async function reconcileStaleUploadSessions(
       continue
     }
 
-    const validObject = await verifyR2ObjectForSession(
+    const verification = await verifyR2ObjectForSession(
       env.BUCKET,
       session,
       head
     )
 
-    if (validObject) {
+    if (verification === "read_error") {
+      await env.DB.prepare(
+        `UPDATE upload_sessions
+         SET lease_expires_at = ?, updated_at = ?
+         WHERE id = ? AND status = 'UPLOADING'
+           AND updated_at = ? AND COALESCE(lease_expires_at, '') = ?`
+      )
+        .bind(
+          cleanupBackoffIso,
+          nowIso,
+          session.id,
+          session.updated_at,
+          expectedLease
+        )
+        .run()
+        .catch(() => undefined)
+      continue
+    }
+
+    if (verification === "valid") {
       const publicUrl = buildPublicUrl(env.PUBLIC_BASE_URL, session.object_key)
       const searchText = normalizeSearchText(
         session.display_name,
@@ -246,24 +312,62 @@ export async function reconcileStaleUploadSessions(
   }
 
   for (const session of cleanupSessions) {
-    const head = await env.BUCKET.head(session.object_key)
+    const expectedLease = session.lease_expires_at ?? ""
+    const expectedError = session.error_code ?? ""
+
+    let head: R2Object | null
+    try {
+      head = await env.BUCKET.head(session.object_key)
+    } catch {
+      // Back off this single cleanup item and continue processing remaining cleanups and purges.
+      await env.DB.prepare(
+        `UPDATE upload_sessions
+         SET lease_expires_at = ?, updated_at = ?
+         WHERE id = ? AND status = 'CLEANUP_PENDING'
+           AND updated_at = ? AND COALESCE(lease_expires_at, '') = ?`
+      )
+        .bind(
+          cleanupBackoffIso,
+          nowIso,
+          session.id,
+          session.updated_at,
+          expectedLease
+        )
+        .run()
+        .catch(() => undefined)
+      continue
+    }
+
     if (!head) {
       if (session.error_code !== "CLEANUP_HEAD_MISS_1") {
         await env.DB.prepare(
           `UPDATE upload_sessions
            SET error_code = 'CLEANUP_HEAD_MISS_1', lease_expires_at = ?, updated_at = ?
-           WHERE id = ? AND status = 'CLEANUP_PENDING'`
+           WHERE id = ? AND status = 'CLEANUP_PENDING'
+             AND updated_at = ?
+             AND COALESCE(lease_expires_at, '') = ?
+             AND COALESCE(error_code, '') = ?`
         )
-          .bind(recheckAtIso, nowIso, session.id)
+          .bind(
+            recheckAtIso,
+            nowIso,
+            session.id,
+            session.updated_at,
+            expectedLease,
+            expectedError
+          )
           .run()
         continue
       }
       const res = await env.DB.prepare(
         `UPDATE upload_sessions
          SET status = 'FAILED', error_code = 'MEDIA_UPLOAD_EXPIRED', updated_at = ?
-         WHERE id = ? AND status = 'CLEANUP_PENDING'`
+         WHERE id = ? AND status = 'CLEANUP_PENDING'
+           AND error_code = 'CLEANUP_HEAD_MISS_1'
+           AND updated_at = ?
+           AND COALESCE(lease_expires_at, '') = ?`
       )
-        .bind(nowIso, session.id)
+        .bind(nowIso, session.id, session.updated_at, expectedLease)
         .run()
       if ((res.meta?.changes ?? 0) > 0) {
         failed += 1
@@ -275,7 +379,6 @@ export async function reconcileStaleUploadSessions(
       try {
         await env.BUCKET.delete(session.object_key)
       } catch {
-        // Back off next retry so failing cleanups do not starve the queue.
         await env.DB.prepare(
           `UPDATE upload_sessions
            SET lease_expires_at = ?, updated_at = ?

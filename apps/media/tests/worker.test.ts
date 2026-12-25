@@ -861,4 +861,227 @@ describe("media worker core", () => {
     } satisfies Partial<UploadStreamError>)
     expect(canceled).toBe(true)
   })
+
+  it("handles Round 3 race/stream regressions: stale HEAD CAS vs lease renewal, delayed trailing byte, errored short stream, and per-item HEAD failure backoff", async () => {
+    const pastIso = new Date(Date.now() - 20 * 60_000).toISOString()
+
+    // 1. Stale second empty HEAD must NOT overwrite a concurrently renewed lease!
+    const casKey = "images/2026/12/cas-renew.png"
+    await env.DB.prepare(
+      `INSERT INTO upload_sessions (
+        id, token_digest, asset_id, object_key, original_filename,
+        display_name, mime_type, expected_size, created_by,
+        status, error_code, expires_at, lease_expires_at, created_at, updated_at
+      ) VALUES ('sess-cas', 'd-cas', 'asset-cas', ?, 'cas.png', 'cas.png', 'image/png', 128, 'tok-1', 'UPLOADING', 'RECONCILE_HEAD_MISS_1', ?, ?, ?, ?)`
+    )
+      .bind(casKey, pastIso, pastIso, pastIso, pastIso)
+      .run()
+
+    const renewedAt = new Date().toISOString()
+    const renewedLease = new Date(Date.now() + 2 * 60_000).toISOString()
+    const racingHeadBucket = {
+      async head(key: string) {
+        if (key === casKey) {
+          // Simulate an in-flight PUT/buffered upload renewing the lease while reconcile's HEAD is in flight.
+          await env.DB.prepare(
+            `UPDATE upload_sessions
+             SET error_code = 'MEDIA_REQUEST_FAILED', lease_expires_at = ?, updated_at = ?
+             WHERE id = 'sess-cas' AND status = 'UPLOADING'`
+          )
+            .bind(renewedLease, renewedAt)
+            .run()
+          return null
+        }
+        return env.BUCKET.head(key)
+      },
+      get: (k: string, opts?: R2GetOptions) => env.BUCKET.get(k, opts),
+      delete: (k: string) => env.BUCKET.delete(k),
+    } as unknown as R2Bucket
+
+    const raceSummary = await reconcileStaleUploadSessions({
+      ...env,
+      BUCKET: racingHeadBucket,
+    })
+    expect(raceSummary.failed).toBe(0)
+    const afterRace = await env.DB.prepare(
+      `SELECT status, error_code, lease_expires_at FROM upload_sessions WHERE id = 'sess-cas'`
+    ).first<{
+      status: string
+      error_code: string | null
+      lease_expires_at: string | null
+    }>()
+    expect(afterRace).toEqual({
+      status: "UPLOADING",
+      error_code: "MEDIA_REQUEST_FAILED",
+      lease_expires_at: renewedLease,
+    })
+
+    // Late R2 object lands and is recovered once the renewed lease expires
+    await env.BUCKET.put(casKey, makePngBytes(128), {
+      httpMetadata: { contentType: "image/png" },
+      customMetadata: { sessionId: "sess-cas", assetId: "asset-cas" },
+    })
+    const recoveredAfterRenew = await reconcileStaleUploadSessions(
+      env,
+      new Date(Date.now() + 5 * 60_000)
+    )
+    expect(recoveredAfterRenew.recovered).toBe(1)
+    expect(
+      (
+        await env.DB.prepare(
+          `SELECT status FROM assets WHERE id = 'asset-cas'`
+        ).first<{ status: string }>()
+      )?.status
+    ).toBe("ACTIVE")
+    await env.BUCKET.delete(casKey)
+
+    // 2. Delayed oversized trailing byte after full expectedSize MUST reject with 400 and NEVER commit to R2
+    const delayedOversizeKey = "images/2026/12/delayed-oversize.png"
+    const full128 = makePngBytes(128)
+    const delayedOversizeBody = new ReadableStream({
+      type: "bytes",
+      async start(controller) {
+        controller.enqueue(full128.subarray(0, 64))
+        controller.enqueue(full128.subarray(64, 128))
+        await new Promise((resolve) => setTimeout(resolve, 25))
+        controller.enqueue(new Uint8Array([0x42]))
+        controller.close()
+      },
+    })
+    await expect(
+      streamValidatedImageToR2({
+        body: delayedOversizeBody,
+        bucket: env.BUCKET,
+        objectKey: delayedOversizeKey,
+        assetId: "a-over",
+        sessionId: "s-over",
+        expectedSize: 128,
+        expectedMime: "image/png",
+        cacheControl: "public, max-age=86400",
+      })
+    ).rejects.toMatchObject({
+      name: "UploadStreamError",
+      code: "MEDIA_UPLOAD_SIZE_MISMATCH",
+      status: 400,
+    } satisfies Partial<UploadStreamError>)
+    expect(await env.BUCKET.head(delayedOversizeKey)).toBeNull()
+
+    // 3. Client short stream aborting via controller.error() MUST return 400 MEDIA_UPLOAD_SIZE_MISMATCH (not 500)
+    const erroredShortKey = "images/2026/12/errored-short.png"
+    const erroredShortBody = new ReadableStream({
+      type: "bytes",
+      async start(controller) {
+        controller.enqueue(makePngBytes(85))
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        controller.error(new Error("client connection reset"))
+      },
+    })
+    await expect(
+      streamValidatedImageToR2({
+        body: erroredShortBody,
+        bucket: env.BUCKET,
+        objectKey: erroredShortKey,
+        assetId: "a-eshort",
+        sessionId: "s-eshort",
+        expectedSize: 128,
+        expectedMime: "image/png",
+        cacheControl: "public, max-age=86400",
+      })
+    ).rejects.toMatchObject({
+      name: "UploadStreamError",
+      code: "MEDIA_UPLOAD_SIZE_MISMATCH",
+      status: 400,
+    } satisfies Partial<UploadStreamError>)
+    expect(await env.BUCKET.head(erroredShortKey)).toBeNull()
+
+    // Also when all 128 bytes arrived (final byte held) and client errors instead of clean EOF
+    const erroredAtBoundaryKey = "images/2026/12/errored-boundary.png"
+    const erroredBoundaryBody = new ReadableStream({
+      type: "bytes",
+      async start(controller) {
+        controller.enqueue(makePngBytes(128))
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        controller.error(new Error("client reset before eof"))
+      },
+    })
+    await expect(
+      streamValidatedImageToR2({
+        body: erroredBoundaryBody,
+        bucket: env.BUCKET,
+        objectKey: erroredAtBoundaryKey,
+        assetId: "a-ebound",
+        sessionId: "s-ebound",
+        expectedSize: 128,
+        expectedMime: "image/png",
+        cacheControl: "public, max-age=86400",
+      })
+    ).rejects.toMatchObject({
+      name: "UploadStreamError",
+      code: "MEDIA_UPLOAD_SIZE_MISMATCH",
+      status: 400,
+    } satisfies Partial<UploadStreamError>)
+    expect(await env.BUCKET.head(erroredAtBoundaryKey)).toBeNull()
+
+    // 4. Single-item BUCKET.head() throw in CLEANUP_PENDING backs off ONLY that item and does NOT abort batch
+    const badHeadKey = "images/2026/12/head-throws.png"
+    const goodCleanupKey = "images/2026/12/good-cleanup.png"
+    const purgeOkKey = "images/2026/12/purge-still-runs.png"
+    await env.BUCKET.put(goodCleanupKey, new Uint8Array(128), {
+      httpMetadata: { contentType: "image/png" },
+      customMetadata: { sessionId: "sess-good-c", assetId: "a-good-c" },
+    })
+    await env.BUCKET.put(purgeOkKey, makePngBytes(128), {
+      httpMetadata: { contentType: "image/png" },
+    })
+
+    const earlierIso = new Date(Date.now() - 30 * 60_000).toISOString()
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO upload_sessions (
+          id, token_digest, asset_id, object_key, original_filename,
+          display_name, mime_type, expected_size, created_by,
+          status, expires_at, lease_expires_at, created_at, updated_at
+        ) VALUES ('sess-bad-head', 'd-bh', 'a-bh', ?, 'bh.png', 'bh.png', 'image/png', 128, 'tok-1', 'CLEANUP_PENDING', ?, ?, ?, ?)`
+      ).bind(badHeadKey, earlierIso, earlierIso, earlierIso, earlierIso),
+      env.DB.prepare(
+        `INSERT INTO upload_sessions (
+          id, token_digest, asset_id, object_key, original_filename,
+          display_name, mime_type, expected_size, created_by,
+          status, expires_at, lease_expires_at, created_at, updated_at
+        ) VALUES ('sess-good-c', 'd-gc', 'a-gc', ?, 'gc.png', 'gc.png', 'image/png', 128, 'tok-1', 'CLEANUP_PENDING', ?, ?, ?, ?)`
+      ).bind(goodCleanupKey, pastIso, pastIso, pastIso, pastIso),
+      env.DB.prepare(
+        `INSERT INTO assets (
+          id, display_name, object_key, public_url, original_filename,
+          mime_type, size_bytes, status, version, search_text, created_at, updated_at, trashed_at
+        ) VALUES ('asset-batch-pf', 'bpf.png', ?, 'https://pic-staging.moeblue.top/images/2026/12/purge-still-runs.png', 'bpf.png', 'image/png', 128, 'PURGE_FAILED', 2, 'bpf.png', ?, ?, ?)`
+      ).bind(purgeOkKey, pastIso, pastIso, pastIso),
+    ])
+
+    const flakyHeadBucket = {
+      async head(key: string) {
+        if (key === badHeadKey) throw new Error("transient r2 head outage")
+        return env.BUCKET.head(key)
+      },
+      get: (k: string, opts?: R2GetOptions) => env.BUCKET.get(k, opts),
+      delete: (k: string) => env.BUCKET.delete(k),
+    } as unknown as R2Bucket
+
+    const batchRes = await reconcileStaleUploadSessions({
+      ...env,
+      BUCKET: flakyHeadBucket,
+    })
+    expect(batchRes.failed).toBe(1) // sess-good-c cleaned up!
+    expect(batchRes.purged).toBe(1) // asset-batch-pf purged!
+    expect(await env.BUCKET.head(goodCleanupKey)).toBeNull()
+    expect(await env.BUCKET.head(purgeOkKey)).toBeNull()
+
+    const backedOff = await env.DB.prepare(
+      `SELECT status, lease_expires_at FROM upload_sessions WHERE id = 'sess-bad-head'`
+    ).first<{ status: string; lease_expires_at: string | null }>()
+    expect(backedOff?.status).toBe("CLEANUP_PENDING")
+    expect(new Date(backedOff!.lease_expires_at!).getTime()).toBeGreaterThan(
+      Date.now() + 5 * 60_000
+    )
+  })
 })

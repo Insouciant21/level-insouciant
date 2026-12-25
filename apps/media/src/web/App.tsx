@@ -69,7 +69,7 @@ export function App() {
       )
   }, [])
 
-  const loadAssets = useCallback(async () => {
+  const loadAssets = useCallback(async (options?: { invalidateOnError?: boolean }) => {
     if (tab !== "library" && tab !== "trash") {
       abortControllerRef.current?.abort()
       requestIdRef.current += 1
@@ -103,6 +103,9 @@ export function App() {
     } catch (err) {
       if (controller.signal.aborted || reqId !== requestIdRef.current) return
       const msg = err instanceof Error ? err.message : "加载图片失败"
+      if (options?.invalidateOnError) {
+        setLoadedViewKey(null)
+      }
       setLoadError(msg)
       notify(msg)
     } finally {
@@ -140,11 +143,16 @@ export function App() {
     const nextName = window.prompt("输入新的图片显示名称", asset.displayName)
     if (!nextName || nextName.trim() === asset.displayName) return
     try {
-      const updated = await renameAdminAsset(asset.id, nextName.trim())
-      setItems((curr) =>
-        curr.map((item) => (item.id === updated.id ? updated : item))
-      )
+      await renameAdminAsset(asset.id, nextName.trim())
       notify("已更新名称")
+      // Always refresh the current active view instead of patching stale state by ID,
+      // preventing delayed rename responses from rolling back newer versions or search filters.
+      if (
+        activeTabRef.current === "library" ||
+        activeTabRef.current === "trash"
+      ) {
+        void loadAssetsRef.current()
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : "重命名失败")
     }
@@ -199,6 +207,14 @@ export function App() {
       }
     } catch (err) {
       notify(err instanceof Error ? err.message : "彻底删除失败")
+      // Re-fetch authoritative server state because a failed purge may have moved
+      // the asset to PURGE_FAILED (where restore/rename are no longer valid).
+      if (
+        activeTabRef.current === "library" ||
+        activeTabRef.current === "trash"
+      ) {
+        void loadAssetsRef.current({ invalidateOnError: true })
+      }
     }
   }
 

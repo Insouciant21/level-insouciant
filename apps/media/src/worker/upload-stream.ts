@@ -7,17 +7,19 @@ export class UploadStreamError extends Error {
   readonly code: string
   readonly status: 400 | 409 | 500
   readonly ambiguousR2State: boolean
+  readonly cleanupOnly: boolean
 
   constructor(
     code: string,
     status: 400 | 409 | 500,
-    options?: { ambiguousR2State?: boolean }
+    options?: { ambiguousR2State?: boolean; cleanupOnly?: boolean }
   ) {
     super(code)
     this.name = "UploadStreamError"
     this.code = code
     this.status = status
     this.ambiguousR2State = options?.ambiguousR2State ?? false
+    this.cleanupOnly = options?.cleanupOnly ?? false
   }
 }
 
@@ -86,8 +88,14 @@ export async function streamValidatedImageToR2(input: {
   }
 
   if (expectedSize === header.byteLength) {
-    const trailing = await reader.read(new Uint8Array(1))
-    if (!trailing.done && trailing.value && trailing.value.byteLength > 0) {
+    try {
+      const trailing = await reader.read(new Uint8Array(1))
+      if (!trailing.done && trailing.value && trailing.value.byteLength > 0) {
+        await reader.cancel().catch(() => undefined)
+        throw new UploadStreamError("MEDIA_UPLOAD_SIZE_MISMATCH", 400)
+      }
+    } catch (error) {
+      if (error instanceof UploadStreamError) throw error
       await reader.cancel().catch(() => undefined)
       throw new UploadStreamError("MEDIA_UPLOAD_SIZE_MISMATCH", 400)
     }
@@ -113,31 +121,54 @@ export async function streamValidatedImageToR2(input: {
   const abortController = new AbortController()
   let activeWriter: WritableStreamDefaultWriter<Uint8Array> | null = null
   let forwardedBytes = header.byteLength
+  let heldTailByte: Uint8Array | null = null
   let upstreamEndedNormally = false
+  let upstreamErroredBeforeSize = false
+  let downstreamErrored = false
   let sizeExceeded = false
   let putRejectedBeforeUpstreamEnd = false
 
+  // Hold the final 1 byte until EOF (flush) so a delayed oversized trailing chunk
+  // can NEVER allow R2 to commit a full expectedSize object before rejection.
   const byteCounter = new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, controller) {
+      if (chunk.byteLength === 0) return
       forwardedBytes += chunk.byteLength
       if (forwardedBytes > expectedSize) {
         sizeExceeded = true
+        heldTailByte = null
         controller.error(
           new UploadStreamError("MEDIA_UPLOAD_SIZE_MISMATCH", 400)
         )
         return
       }
+      if (forwardedBytes === expectedSize) {
+        heldTailByte = chunk.slice(chunk.byteLength - 1)
+        if (chunk.byteLength > 1) {
+          controller.enqueue(chunk.subarray(0, chunk.byteLength - 1))
+        }
+        return
+      }
       controller.enqueue(chunk)
     },
-    flush() {
+    flush(controller) {
       upstreamEndedNormally = true
+      if (heldTailByte) {
+        const tail = heldTailByte
+        heldTailByte = null
+        controller.enqueue(tail)
+      }
     },
   })
 
   const putPromise = bucket
     .put(objectKey, fixed.readable, putOptions)
     .catch((err) => {
-      if (!upstreamEndedNormally && !sizeExceeded) {
+      if (
+        !upstreamEndedNormally &&
+        !upstreamErroredBeforeSize &&
+        !sizeExceeded
+      ) {
         putRejectedBeforeUpstreamEnd = true
       }
       abortController.abort(err)
@@ -170,14 +201,46 @@ export async function streamValidatedImageToR2(input: {
         .catch(() => undefined)
       throw abortController.signal.reason
     }
-    try {
-      await body
-        .pipeThrough(byteCounter, { signal: abortController.signal })
-        .pipeTo(fixed.writable, { signal: abortController.signal })
-    } catch (err) {
-      await fixed.writable.abort(err).catch(() => undefined)
-      throw err
-    }
+
+    // Split into two pipeTo hops with preventAbort on the upstream hop so a
+    // client-side source error rejects upstreamHop FIRST (before byteCounter
+    // aborts fixed.writable and causes bucket.put() to reject).
+    const upstreamHop = body
+      .pipeTo(byteCounter.writable, {
+        preventAbort: true,
+        signal: abortController.signal,
+      })
+      .catch((err) => {
+        if (
+          !abortController.signal.aborted &&
+          !downstreamErrored &&
+          !sizeExceeded &&
+          !upstreamEndedNormally
+        ) {
+          upstreamErroredBeforeSize = true
+        }
+        void byteCounter.writable.abort(err).catch(() => undefined)
+        void fixed.writable.abort(err).catch(() => undefined)
+        throw err
+      })
+
+    const downstreamHop = byteCounter.readable
+      .pipeTo(fixed.writable, { signal: abortController.signal })
+      .catch((err) => {
+        if (!upstreamErroredBeforeSize && !sizeExceeded) {
+          downstreamErrored = true
+          abortController.abort(err)
+        }
+        void fixed.writable.abort(err).catch(() => undefined)
+        throw err
+      })
+
+    const [upRes, downRes] = await Promise.allSettled([
+      upstreamHop,
+      downstreamHop,
+    ])
+    if (upRes.status === "rejected") throw upRes.reason
+    if (downRes.status === "rejected") throw downRes.reason
   }
 
   const [putResult, forwardResult] = await Promise.allSettled([
@@ -185,9 +248,12 @@ export async function streamValidatedImageToR2(input: {
     forward(),
   ])
 
-  // Exact byte-count proof:
-  // 1. Upstream sent too many bytes OR ended normally with fewer than expectedSize bytes -> 400 size mismatch.
-  if (sizeExceeded || (upstreamEndedNormally && forwardedBytes !== expectedSize)) {
+  // 1. Oversized stream or short stream (normal EOF or client-side source error before expectedSize) -> 400.
+  if (
+    sizeExceeded ||
+    upstreamErroredBeforeSize ||
+    (upstreamEndedNormally && forwardedBytes !== expectedSize)
+  ) {
     let cleanupFailed = false
     if (putResult.status === "fulfilled" && putResult.value) {
       try {
@@ -198,6 +264,7 @@ export async function streamValidatedImageToR2(input: {
     }
     throw new UploadStreamError("MEDIA_UPLOAD_SIZE_MISMATCH", 400, {
       ambiguousR2State: cleanupFailed,
+      cleanupOnly: cleanupFailed,
     })
   }
 
@@ -223,7 +290,7 @@ export async function streamValidatedImageToR2(input: {
     })
   }
 
-  // 4. Client stream aborted/errored before reaching expectedSize -> 400.
+  // 4. Fallback client stream abort before expectedSize -> 400.
   let cleanupFailed = false
   if (putResult.status === "fulfilled" && putResult.value) {
     try {
@@ -234,5 +301,6 @@ export async function streamValidatedImageToR2(input: {
   }
   throw new UploadStreamError("INVALID_MEDIA_FILE", 400, {
     ambiguousR2State: cleanupFailed,
+    cleanupOnly: cleanupFailed,
   })
 }

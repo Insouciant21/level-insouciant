@@ -270,8 +270,21 @@ export function createUploadRoutes() {
       const code = isStreamErr ? error.code : "MEDIA_REQUEST_FAILED"
       const status = isStreamErr ? error.status : 500
       const ambiguous = isStreamErr ? error.ambiguousR2State : true
+      const cleanupOnly = isStreamErr ? error.cleanupOnly : false
 
-      if (ambiguous) {
+      if (cleanupOnly) {
+        const nowErr = new Date()
+        const nowErrIso = nowErr.toISOString()
+        const backoffIso = new Date(nowErr.getTime() + 2 * 60 * 1000).toISOString()
+        await c.env.DB.prepare(
+          `UPDATE upload_sessions
+           SET status = 'CLEANUP_PENDING', error_code = ?, lease_expires_at = ?, updated_at = ?
+           WHERE id = ? AND status IN ('UPLOADING', 'FAILED')`
+        )
+          .bind(code, backoffIso, nowErrIso, session.id)
+          .run()
+          .catch(() => undefined)
+      } else if (ambiguous) {
         const nowErr = new Date()
         const nowErrIso = nowErr.toISOString()
         const recheckLeaseIso = new Date(
