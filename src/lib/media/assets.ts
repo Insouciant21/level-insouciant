@@ -29,6 +29,7 @@ import {
   mayContainImageSyntax,
   stripExcludedCodeRanges,
   uncertainPatternMatchesCanonicalUrl,
+  type UncertainUrlPattern,
 } from "@/lib/media/references"
 import {
   articleForMediaSelect,
@@ -527,16 +528,50 @@ async function runWithConflictRetry<T>(
   throw new Error("MEDIA_REQUEST_FAILED")
 }
 
+const MAX_INCOMPLETE_DRAFT_CACHE_ENTRIES = 500
+const incompleteDraftMdxCache = new Map<
+  string,
+  {
+    coverCanonical: string | null
+    exactCanonicals: Set<string>
+    uncertainPatterns: UncertainUrlPattern[]
+  }
+>()
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, 0)
+  })
+}
+
 function incompleteDraftReferencesUrl(
-  incomplete: { content: string; cover: string | null },
+  incomplete: { id?: string; version?: string; content: string; cover: string | null },
   canonicalUrl: string
 ): boolean {
-  if (
-    incomplete.cover !== null &&
-    canonicalizeAssetUrl(decodeHtmlCharacterReferences(incomplete.cover)) ===
-      canonicalUrl
-  ) {
+  const coverCanonical =
+    incomplete.cover !== null
+      ? canonicalizeAssetUrl(decodeHtmlCharacterReferences(incomplete.cover))
+      : null
+  if (coverCanonical !== null && coverCanonical === canonicalUrl) {
     return true
+  }
+
+  const cacheKey =
+    typeof incomplete.id === "string" &&
+    typeof incomplete.version === "string" &&
+    incomplete.version.length > 0
+      ? `${incomplete.id}:${incomplete.version}`
+      : null
+
+  if (cacheKey) {
+    const cached = incompleteDraftMdxCache.get(cacheKey)
+    if (cached) {
+      if (cached.coverCanonical === canonicalUrl) return true
+      if (cached.exactCanonicals.has(canonicalUrl)) return true
+      return cached.uncertainPatterns.some((pattern) =>
+        uncertainPatternMatchesCanonicalUrl(pattern, canonicalUrl)
+      )
+    }
   }
 
   if (mayContainImageSyntax(incomplete.content)) {
@@ -545,19 +580,30 @@ function incompleteDraftReferencesUrl(
     // (e.g. `<img src={...} />`, `<MdxBodyImage />`, `{< img ... />}`).
     try {
       const detailed = extractImageReferencesDetailed(incomplete.content)
-      for (const ref of detailed.references) {
-        if (canonicalizeAssetUrl(ref.url) === canonicalUrl) {
-          return true
+      const exactCanonicals = new Set(
+        detailed.references
+          .map((ref) => canonicalizeAssetUrl(ref.url))
+          .filter(Boolean)
+      )
+      if (cacheKey) {
+        if (incompleteDraftMdxCache.size >= MAX_INCOMPLETE_DRAFT_CACHE_ENTRIES) {
+          const oldestKey = incompleteDraftMdxCache.keys().next().value
+          if (oldestKey !== undefined) {
+            incompleteDraftMdxCache.delete(oldestKey)
+          }
         }
+        incompleteDraftMdxCache.set(cacheKey, {
+          coverCanonical,
+          exactCanonicals,
+          uncertainPatterns: detailed.uncertainPatterns,
+        })
       }
-      if (
-        detailed.uncertainPatterns.some((pattern) =>
-          uncertainPatternMatchesCanonicalUrl(pattern, canonicalUrl)
-        )
-      ) {
+      if (exactCanonicals.has(canonicalUrl)) {
         return true
       }
-      return false
+      return detailed.uncertainPatterns.some((pattern) =>
+        uncertainPatternMatchesCanonicalUrl(pattern, canonicalUrl)
+      )
     } catch {
       // Fall through to broken-draft fallback checks below.
     }
@@ -604,9 +650,10 @@ function incompleteDraftReferencesUrl(
 }
 
 /**
- * Pre-scans all `mediaReferencesIncomplete` drafts OUTSIDE any DB lock so
- * heavy incomplete articles (e.g. 21 × 154 KB drafts) never hold the exclusive
- * `media-incomplete-draft-guard` advisory lock and starve unrelated article saves.
+ * Pre-scans all `mediaReferencesIncomplete` drafts OUTSIDE any DB lock,
+ * yielding the Node.js event loop between drafts so concurrent same-process
+ * article saves & timers are never starved, and caching parsed valid-MDX draft
+ * summaries by `(id, version)`.
  * Returns a map of `articleId -> version` already verified safe for `canonicalUrl`.
  */
 async function precheckIncompleteDraftsOutsideLock(
@@ -618,7 +665,12 @@ async function precheckIncompleteDraftsOutsideLock(
     where: { mediaReferencesIncomplete: true },
     select: { id: true, version: true, content: true, cover: true },
   })
-  for (const draft of drafts ?? []) {
+  const list = drafts ?? []
+  for (let i = 0; i < list.length; i += 1) {
+    if (i > 0) {
+      await yieldToEventLoop()
+    }
+    const draft = list[i]!
     if (incompleteDraftReferencesUrl(draft, canonicalUrl)) {
       throw new Error(errorCode)
     }
@@ -686,7 +738,7 @@ async function verifyIncompleteDraftsUnderLock(
 
   const changedDrafts = await txOptional.article.findMany({
     where: { id: { in: changedOrNewIds } },
-    select: { id: true, content: true, cover: true },
+    select: { id: true, version: true, content: true, cover: true },
   })
   for (const draft of changedDrafts ?? []) {
     if (incompleteDraftReferencesUrl(draft, canonicalUrl)) {

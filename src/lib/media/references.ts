@@ -1,4 +1,5 @@
 import remarkGfm from "remark-gfm"
+import remarkMath from "remark-math"
 import remarkParse from "remark-parse"
 import { unified } from "unified"
 import { parseMdxTree } from "@/lib/mdx"
@@ -98,7 +99,7 @@ type EstreeValueEval = {
 
 type StaticObjectEntry = {
   props: Map<string, EstreeValueEval>
-  /** True when an unknown spread, dynamic computed key, or mutation may overwrite any key. */
+  /** True when an unknown spread, dynamic computed key, alias escape, or mutation may overwrite any key. */
   hasDynamicOverride: boolean
   /** Static values seen under dynamic keys (kept so known URLs remain protected). */
   dynamicValues: JsPrimitive[]
@@ -121,36 +122,24 @@ type JsxImgSrcInfo = {
   uncertainPatterns: UncertainUrlPattern[]
 }
 
-// Match Markdown images, explicit image tags (including whitespace/JSX comments
-// before tag name and `{` immediately after tag name such as `<img{...}/>`),
-// OR MDX modules that declare variables/functions alongside JSX tags (e.g.
-// `export const Picture = "img"\n\n<Picture src="..." />`).
-const IMAGE_TAG_PREFILTER_RE =
-  /!\[|<(?:\s|\/\*[\s\S]*?\*\/)*(?:img|mdxbodyimage|source)(?=[\s/>{]|\/\*|$)/i
-const MDX_DECL_RE =
-  /(?:^|\n)[ \t]*(?:export[ \t]+)?(?:const|let|var|function|import)[ \t]+/
-const ANY_JSX_TAG_RE = /<(?:\s|\/\*[\s\S]*?\*\/)*[A-Za-z]/
-
-const IMAGE_TAG_START_RE =
-  /<(?:\s|\/\*[\s\S]*?\*\/)*(?:img|mdxbodyimage|source)(?=[\s/>{]|\/\*)/gi
 const STANDALONE_NON_IMG_TAG_LINE_RE =
-  /^([ \t]*(?:(?:>[ \t]?)|(?:[-+*]|\d{1,9}[.)])[ \t]+)*)([ \t]*(?:<\/?(?!(?:img|mdxbodyimage|source)(?=[\s/>{]|\/\*))[A-Za-z][A-Za-z0-9._-]*\b[^\r\n>]*>[ \t]*)+)$/gim
+  /^([ \t]*(?:(?:>[ \t]?)|(?:[-+*]|\d{1,9}[.)])[ \t]+)*)([ \t]*(?:<\/?(?!(?:img|mdxbodyimage|source)(?=[\s/>{]|\/\*|\/\/))[A-Za-z][A-Za-z0-9._-]*\b[^\r\n>]*>[ \t]*)+)$/gim
 
 // Match real `src=` / `srcset=` attributes ONLY when preceded by whitespace or
 // end of a quoted attribute value — NEVER after `-` (e.g. `data-src=...`).
 // Supports quoted, JSX-braced, and unquoted HTML attribute values.
 const HTML_IMG_SRC_RE =
-  /<(?:\s|\/\*[\s\S]*?\*\/)*(?:img|mdxbodyimage|source)\b(?:[^>"']|"[^"]*"|'[^']*')*?(?:[\s"'])src\s*=\s*(?:\{\s*(?:"([^"]+)"|'([^']+)'|`([^`$]+)`)\s*\}|"([^"]+)"|'([^']+)'|([^\s"'=<>`{}]+))/gi
+  /<(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*(?:img|mdxbodyimage|source)\b(?:[^>"']|"[^"]*"|'[^']*')*?(?:[\s"'])src\s*=\s*(?:\{\s*(?:"([^"]+)"|'([^']+)'|`([^`$]+)`)\s*\}|"([^"]+)"|'([^']+)'|([^\s"'=<>`{}]+))/gi
 const HTML_IMG_SRCSET_RE =
-  /<(?:\s|\/\*[\s\S]*?\*\/)*(?:img|mdxbodyimage|source)\b(?:[^>"']|"[^"]*"|'[^']*')*?(?:[\s"'])srcset\s*=\s*(?:\{\s*(?:"([^"]+)"|'([^']+)'|`([^`$]+)`)\s*\}|"([^"]+)"|'([^']+)'|([^\s"'=<>`{}]+))/gi
+  /<(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*(?:img|mdxbodyimage|source)\b(?:[^>"']|"[^"]*"|'[^']*')*?(?:[\s"'])srcset\s*=\s*(?:\{\s*(?:"([^"]+)"|'([^']+)'|`([^`$]+)`)\s*\}|"([^"]+)"|'([^']+)'|([^\s"'=<>`{}]+))/gi
 const ANGLE_BRACKET_URL_RE = /<(https?:\/\/[^<>\r\n]+)>/gi
 const RAW_HTTP_URL_RE = /\bhttps?:\/\/[^\s"'<>()`]+/gi
 const MULTILINE_MD_DEF_RE =
   /^[ \t]*\[(?:\\[\s\S]|[^\[\]\\])+\]:[ \t]*\r?\n?[ \t]*(?:<(https?:\/\/[^<>\r\n]+)>|(https?:\/\/[^\s"'<>()`]+))/gm
 const CHAR_REF_RE = /&(?:#([0-9]+)|#[xX]([0-9a-fA-F]+)|([a-zA-Z][a-zA-Z0-9]+));/g
 const URL_BACKSLASH_ESCAPE_RE = /\\([:/._~?#&=+%@-])/g
-const STANDALONE_CONST_LINE_RE =
-  /^[ \t]*(?:export[ \t]+)?const[ \t]+[A-Za-z_$][A-Za-z0-9_$]*[ \t]*=.*$/gm
+const CONST_DECL_START_RE =
+  /(?:^|\n)[ \t]*(?:export\b[\s\S]{0,64}?)?\bconst\b/g
 
 const MAX_CANDIDATE_BRANCHES = 32
 const MAX_STATIC_ENV_BINDINGS = 128
@@ -202,13 +191,29 @@ const NAMED_CHARACTER_REFERENCES: Record<string, string> = {
   vert: "|",
 }
 
-const commonMarkFallbackParser = unified().use(remarkParse).use(remarkGfm)
+// Match the blog's Markdown + GFM + Math pipeline so inline math `$x`$` never
+// confuses CommonMark inline-code detection during Tier 2 fallback.
+const commonMarkFallbackParser = unified()
+  .use(remarkParse)
+  .use(remarkGfm)
+  .use(remarkMath, { singleDollarTextMath: true })
 
+/**
+ * Fast, broad pre-filter that skips pure Markdown prose with no `![` and no `<`
+ * (e.g. cover-only articles or giant plain lists) while delegating any JSX tag,
+ * comment, line break, or component alias to the real MDX parser.
+ */
 export function mayContainImageSyntax(content: string): boolean {
-  if (IMAGE_TAG_PREFILTER_RE.test(content)) {
-    return true
-  }
-  return MDX_DECL_RE.test(content) && ANY_JSX_TAG_RE.test(content)
+  if (content.includes("![")) return true
+  if (!content.includes("<")) return false
+  return (
+    /\b(?:src|srcset|img|mdxbodyimage|source|picture)\b/i.test(content) ||
+    content.includes("{")
+  )
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 }
 
 type ResolvedImageTagKind =
@@ -217,20 +222,78 @@ type ResolvedImageTagKind =
   | { kind: "mdxBodyImage"; removable: boolean }
   | { kind: "source"; removable: false }
 
+function evaluateStaticTagNameValues(
+  name: string,
+  env: StaticEnv
+): { values: JsPrimitive[]; uncertain: boolean; isComponentAlias: boolean } {
+  if (name.includes(".")) {
+    const parts = name.split(".")
+    if (parts.length === 2) {
+      const [objName, propName] = parts
+      if (objName && propName && !env.shadowed.has(objName)) {
+        const objEntry = env.objects.get(objName)
+        if (objEntry) {
+          const propVal = objEntry.props.get(propName)
+          if (objEntry.hasDynamicOverride) {
+            return {
+              values: [...(propVal?.values ?? []), ...objEntry.dynamicValues],
+              uncertain: true,
+              isComponentAlias: false,
+            }
+          }
+          if (propVal) {
+            return {
+              values: propVal.values,
+              uncertain: !propVal.isComplete,
+              isComponentAlias: false,
+            }
+          }
+        }
+      }
+    }
+    return { values: [], uncertain: false, isComponentAlias: false }
+  }
+
+  if (!env.shadowed.has(name)) {
+    if (env.componentAliases.get(name) === "MdxBodyImage") {
+      return { values: [], uncertain: false, isComponentAlias: true }
+    }
+    const bound = env.values.get(name)
+    if (bound) {
+      return {
+        values: bound.values,
+        uncertain: !bound.isComplete,
+        isComponentAlias: false,
+      }
+    }
+  }
+
+  return { values: [], uncertain: false, isComponentAlias: false }
+}
+
 /**
  * Resolves whether a JSX element tag name refers to an image-rendering element
- * in MDX (case-sensitive per React/JSX semantics!), honoring static string or
- * component aliases (`export const Picture = "img"`) and preventing auto-removal
- * when the article redefines `MdxBodyImage` or uses a custom/aliased component.
+ * in MDX (case-sensitive per React/JSX semantics!), honoring:
+ * - `content-prose.tsx`'s `remarkBodyImages` rewrite: when the article redefines
+ *   `MdxBodyImage`, ordinary MDX flow/text `<img>` elements route to the custom
+ *   component and MUST NOT be auto-removed!
+ * - Static string/object-member/component aliases (`export const Picture = "img"`,
+ *   `export const UI = { Picture: "img" }`, local `const Picture = "img"`).
  */
 function resolveJsxImageTagKind(
   name: string | null | undefined,
-  env: StaticEnv
+  env: StaticEnv,
+  context: "mdxElement" | "estreeJsx" = "mdxElement"
 ): ResolvedImageTagKind {
   if (!name) return { kind: "none" }
 
   if (name === "img") {
-    return { kind: "img", removable: true }
+    const redirectedToCustom =
+      context === "mdxElement" && env.definedBindings.has("MdxBodyImage")
+    return {
+      kind: "img",
+      removable: context === "mdxElement" && !redirectedToCustom,
+    }
   }
   if (name === "source") {
     return { kind: "source", removable: false }
@@ -238,35 +301,40 @@ function resolveJsxImageTagKind(
 
   if (name === "MdxBodyImage") {
     if (env.definedBindings.has("MdxBodyImage")) {
-      // Article redefined `MdxBodyImage` (e.g. `export const MdxBodyImage = ({children}) => <aside>{children}</aside>`).
-      // Never auto-remove it! Only treat as aliased image if it's a direct static alias to `"img"`.
       const val = env.values.get("MdxBodyImage")
-      if (val && val.values.some((v) => v === "img" || v === "source")) {
+      if (val && val.values.some((v) => v === "img")) {
         return { kind: "img", removable: false }
+      }
+      if (val && val.values.some((v) => v === "source")) {
+        return { kind: "source", removable: false }
       }
       return { kind: "none" }
     }
-    return { kind: "mdxBodyImage", removable: true }
+    return { kind: "mdxBodyImage", removable: context === "mdxElement" }
   }
 
-  // Static component alias like `export const Picture = "img"` or `export const MyImg = MdxBodyImage`.
-  if (!env.shadowed.has(name)) {
-    const compAlias = env.componentAliases.get(name)
-    if (compAlias === "MdxBodyImage") {
-      return { kind: "mdxBodyImage", removable: false }
-    }
-    const bound = env.values.get(name)
-    if (bound) {
-      if (bound.values.some((v) => v === "img")) {
-        return { kind: "img", removable: false }
-      }
-      if (bound.values.some((v) => v === "source")) {
-        return { kind: "source", removable: false }
-      }
-    }
+  const resolved = evaluateStaticTagNameValues(name, env)
+  if (resolved.isComponentAlias) {
+    return { kind: "mdxBodyImage", removable: false }
+  }
+  if (resolved.values.some((v) => v === "img") || resolved.uncertain) {
+    return { kind: "img", removable: false }
+  }
+  if (resolved.values.some((v) => v === "source")) {
+    return { kind: "source", removable: false }
   }
 
   return { kind: "none" }
+}
+
+function isPictureTagName(
+  name: string | null | undefined,
+  env: StaticEnv
+): boolean {
+  if (!name) return false
+  if (name === "picture") return true
+  const resolved = evaluateStaticTagNameValues(name, env)
+  return resolved.values.some((v) => v === "picture")
 }
 
 /**
@@ -383,10 +451,36 @@ export function normalizeReferenceUrl(url: string): string {
   return trimmed.replace(/([^:])\/+$/, "$1")
 }
 
+/**
+ * Browser-consistent HTTP(S) canonicalization shared across reference tracking,
+ * cover checks, URL advisory locks, MediaAsset matching, and MDX rewriting:
+ * - Lowercases scheme & hostname (`https://IMG.test` -> `https://img.test`)
+ * - Strips default ports (`:443` / `:80`)
+ * - Resolves dot segments (`sub/../a.png` -> `a.png`)
+ * - Preserves pathname case
+ * - Strips `?query`, `#hash`, and trailing `/`
+ */
 export function canonicalizeReferenceUrl(url: string): string {
   const normalized = normalizeReferenceUrl(url)
   if (!normalized || normalized.endsWith("://")) {
     return normalized
+  }
+
+  if (/^https?:\/\//i.test(normalized)) {
+    try {
+      const parsed = new URL(normalized)
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        const hadLiteralSpace = normalized.includes(" ")
+        const pathname = hadLiteralSpace
+          ? parsed.pathname.replace(/%20/g, " ")
+          : parsed.pathname
+        return normalizeReferenceUrl(
+          `${parsed.origin.toLowerCase()}${pathname}`
+        )
+      }
+    } catch {
+      // Fall through to string-based canonicalization for malformed URLs.
+    }
   }
 
   const queryOrHashIndex = normalized.search(/[?#]/)
@@ -409,14 +503,17 @@ function normalizeHttpOrigin(rawUrl: string): string | null {
   }
 }
 
-function normalizeFullHttpCanonicalUrl(rawUrl: string): string | null {
+function buildExplicitDefaultPortUrl(canonicalUrl: string): string | null {
   try {
-    const parsed = new URL(rawUrl.trim())
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return null
+    const parsed = new URL(canonicalUrl.trim())
+    if (parsed.port !== "") return null
+    if (parsed.protocol === "https:") {
+      return `https://${parsed.hostname.toLowerCase()}:443${parsed.pathname}`
     }
-    const base = `${parsed.origin.toLowerCase()}${parsed.pathname}`
-    return canonicalizeReferenceUrl(base)
+    if (parsed.protocol === "http:") {
+      return `http://${parsed.hostname.toLowerCase()}:80${parsed.pathname}`
+    }
+    return null
   } catch {
     return null
   }
@@ -429,9 +526,8 @@ export function uncertainPatternMatchesCanonicalUrl(
   if (!canonicalUrl) return false
   if (pattern.kind === "any") return true
 
-  const targetOrigin = normalizeHttpOrigin(canonicalUrl)
-  const targetNormalized =
-    normalizeFullHttpCanonicalUrl(canonicalUrl) ?? canonicalUrl
+  const targetNormalized = canonicalizeReferenceUrl(canonicalUrl)
+  const targetOrigin = normalizeHttpOrigin(targetNormalized)
 
   if (pattern.kind === "origin") {
     if (!targetOrigin) return true
@@ -439,20 +535,24 @@ export function uncertainPatternMatchesCanonicalUrl(
   }
 
   if (pattern.kind === "exact") {
-    if (pattern.canonicalUrl === canonicalUrl) return true
+    if (pattern.canonicalUrl === targetNormalized) return true
     const decoded = canonicalizeReferenceUrl(
       decodeHtmlCharacterReferences(pattern.canonicalUrl)
     )
-    if (decoded === canonicalUrl) return true
-    const patternNorm = normalizeFullHttpCanonicalUrl(decoded)
-    return patternNorm !== null && patternNorm === targetNormalized
+    return decoded === targetNormalized
   }
 
-  // `kind === "prefix"` (partial scheme/host prefix before first `/` after authority)
+  // `kind === "prefix"` (authority not yet terminated by `/`, `?`, or `#`):
+  // Compare against BOTH normalized URL AND explicit-default-port form (`:443`/`:80`)
+  // so `"https://img.test:443" + ...` and `"https://img.test:" + ...` match
+  // `"https://img.test/post/a.png"` while different domains/non-default ports don't.
   const prefixes = [pattern.prefix]
   const decoded = decodeHtmlCharacterReferences(pattern.prefix)
   if (decoded !== pattern.prefix) prefixes.push(decoded)
   const lowerTarget = targetNormalized.toLowerCase()
+  const lowerWithDefaultPort =
+    buildExplicitDefaultPortUrl(targetNormalized)?.toLowerCase() ?? null
+
   for (const prefix of prefixes) {
     const trimmed = prefix.trimStart()
     if (!trimmed) return true
@@ -460,6 +560,13 @@ export function uncertainPatternMatchesCanonicalUrl(
     if (
       lowerTarget.startsWith(lowerPrefix) ||
       `${lowerTarget}/`.startsWith(lowerPrefix)
+    ) {
+      return true
+    }
+    if (
+      lowerWithDefaultPort &&
+      (lowerWithDefaultPort.startsWith(lowerPrefix) ||
+        `${lowerWithDefaultPort}/`.startsWith(lowerPrefix))
     ) {
       return true
     }
@@ -495,6 +602,16 @@ function createEmptyEnv(): StaticEnv {
     componentAliases: new Map(),
     definedBindings: new Set(),
     shadowed: new Set(),
+  }
+}
+
+function cloneStaticEnvForBlock(env: StaticEnv): StaticEnv {
+  return {
+    values: new Map(env.values),
+    objects: new Map(env.objects),
+    componentAliases: new Map(env.componentAliases),
+    definedBindings: new Set(env.definedBindings),
+    shadowed: new Set(env.shadowed),
   }
 }
 
@@ -683,10 +800,6 @@ function applyJsUnaryOp(
   }
 }
 
-/**
- * Deduplicates JS primitives using `Object.is` so `-0` is preserved distinctly
- * from `+0` (preventing `1 / -0` from mis-evaluating to `+Infinity`).
- */
 function dedupePrimitives(values: JsPrimitive[]): {
   values: JsPrimitive[]
   truncated: boolean
@@ -729,7 +842,6 @@ function evaluateEstreeValues(
     if (env.shadowed.has(expr.name)) {
       return { values: [], isExactSingle: false, isComplete: false }
     }
-    // Check module's own binding FIRST (handles `export const undefined = "..."`).
     const bound = env.values.get(expr.name)
     if (bound) {
       return {
@@ -987,16 +1099,6 @@ function evaluateEstreeValues(
   return { values: [], isExactSingle: false, isComplete: false }
 }
 
-/**
- * Converts a known leading static string prefix of a dynamic URL expression
- * into a browser-normalized `UncertainUrlPattern`:
- * - Leading whitespace is trimmed.
- * - Complete `http(s)://host/` prefixes normalize to origin-level matching
- *   (`{ kind: "origin", origin }`) so uppercase hosts (`https://IMG.test/...`),
- *   default ports (`:443`), and relative dot segments (`sub/../` or `../a.png`)
- *   can never bypass protection while different origins stay cleanly disjoint.
- * - Prefixes containing `?` or `#` normalize via `new URL(...)` to exact match.
- */
 function buildPatternFromStringPrefix(rawPrefix: string): UncertainUrlPattern {
   const trimmed = rawPrefix.trimStart()
   if (!trimmed) return { kind: "any" }
@@ -1006,10 +1108,7 @@ function buildPatternFromStringPrefix(rawPrefix: string): UncertainUrlPattern {
     const hasAuthorityTerminator = /[/?#]/.test(afterScheme)
     if (hasAuthorityTerminator) {
       if (trimmed.includes("?") || trimmed.includes("#")) {
-        const exactNorm = normalizeFullHttpCanonicalUrl(trimmed)
-        if (exactNorm) {
-          return { kind: "exact", canonicalUrl: exactNorm }
-        }
+        return { kind: "exact", canonicalUrl: canonicalizeReferenceUrl(trimmed) }
       }
       const origin = normalizeHttpOrigin(trimmed)
       if (origin) {
@@ -1020,13 +1119,6 @@ function buildPatternFromStringPrefix(rawPrefix: string): UncertainUrlPattern {
     return { kind: "prefix", prefix: trimmed.toLowerCase() }
   }
 
-  // Partial prefix of `http://` or `https://` (e.g. `"https:"`)
-  const lower = trimmed.toLowerCase()
-  if ("https://".startsWith(lower) || "http://".startsWith(lower)) {
-    return { kind: "any" }
-  }
-
-  // Relative or protocol-relative prefix (e.g. `//img.test/...` or `/post/...`)
   return { kind: "any" }
 }
 
@@ -1179,52 +1271,115 @@ function unwrapEstreeExpression(
   return undefined
 }
 
-function collectMutatedIdentifiers(
+/**
+ * Sound escape / mutation analysis for static object constants:
+ * Marks an identifier as escaped/mutated if it appears ANYWHERE in a non-read-only
+ * position (aliasing `const alias = settings`, method calls `settings.update()`,
+ * passing to functions `Object.assign(settings, ...)`, assignments, `delete`,
+ * storing in another object/array, etc.). Only read-only property reads,
+ * `<img {...obj} />`, `{ ...obj }` shallow copies, and `<Obj.Prop />` are safe!
+ */
+function collectEscapedOrMutatedIdentifiers(
   root: unknown,
   out: Set<string>,
   visited = new Set<unknown>()
 ): void {
-  if (!root || typeof root !== "object" || visited.has(root)) return
-  visited.add(root)
-  if (Array.isArray(root)) {
-    for (const item of root) collectMutatedIdentifiers(item, out, visited)
-    return
-  }
-  const rec = root as EstreeNode
-  if (rec.type === "AssignmentExpression" && rec.left) {
-    if (rec.left.type === "Identifier" && typeof rec.left.name === "string") {
-      out.add(rec.left.name)
-    } else if (
-      rec.left.type === "MemberExpression" &&
-      rec.left.object?.type === "Identifier" &&
-      typeof rec.left.object.name === "string"
-    ) {
-      out.add(rec.left.object.name)
+  const walk = (
+    node: unknown,
+    parent: EstreeNode | null,
+    grandParent: EstreeNode | null,
+    keyInParent: string | null,
+    parentKeyInGrandParent: string | null
+  ) => {
+    if (!node || typeof node !== "object" || visited.has(node)) return
+    visited.add(node)
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        walk(item, parent, grandParent, keyInParent, parentKeyInGrandParent)
+      }
+      return
     }
-  } else if (
-    rec.type === "UnaryExpression" &&
-    rec.operator === "delete" &&
-    rec.argument?.type === "MemberExpression" &&
-    rec.argument.object?.type === "Identifier" &&
-    typeof rec.argument.object.name === "string"
-  ) {
-    out.add(rec.argument.object.name)
-  } else if (rec.type === "CallExpression" && Array.isArray(rec.arguments)) {
-    // Conservatively mark objects passed as arguments (e.g. Object.assign(obj, ...)) as potentially mutated.
-    for (const arg of rec.arguments) {
-      if (arg?.type === "Identifier" && typeof arg.name === "string") {
-        out.add(arg.name)
+
+    const rec = node as EstreeNode
+
+    if (rec.type === "Identifier" && typeof rec.name === "string" && parent) {
+      const isNonValuePosition =
+        (parent.type === "VariableDeclarator" && keyInParent === "id") ||
+        (parent.type === "Property" &&
+          keyInParent === "key" &&
+          !parent.computed) ||
+        (parent.type === "MemberExpression" &&
+          keyInParent === "property" &&
+          !parent.computed) ||
+        (parent.type === "FunctionDeclaration" && keyInParent === "id") ||
+        (parent.type === "FunctionExpression" && keyInParent === "id") ||
+        (parent.type === "ClassDeclaration" && keyInParent === "id") ||
+        (parent.type === "ClassExpression" && keyInParent === "id") ||
+        (parent.type === "ImportSpecifier" ||
+          parent.type === "ImportDefaultSpecifier" ||
+          parent.type === "ImportNamespaceSpecifier") ||
+        (parent.type === "ExportSpecifier" && keyInParent === "exported")
+
+      if (!isNonValuePosition) {
+        const isSafePropertyRead =
+          parent.type === "MemberExpression" &&
+          keyInParent === "object" &&
+          !(
+            grandParent?.type === "CallExpression" &&
+            parentKeyInGrandParent === "callee"
+          ) &&
+          !(
+            grandParent?.type === "AssignmentExpression" &&
+            parentKeyInGrandParent === "left"
+          ) &&
+          !(
+            grandParent?.type === "UpdateExpression" &&
+            parentKeyInGrandParent === "argument"
+          ) &&
+          !(
+            grandParent?.type === "UnaryExpression" &&
+            grandParent.operator === "delete" &&
+            parentKeyInGrandParent === "argument"
+          )
+
+        const isSafeJsxSpread =
+          parent.type === "JSXSpreadAttribute" && keyInParent === "argument"
+
+        const isSafeMdxExpressionSpread =
+          parent.type === "ExpressionStatement" &&
+          keyInParent === "expression" &&
+          grandParent?.type === "Program"
+
+        const isSafeObjSpread =
+          parent.type === "SpreadElement" &&
+          keyInParent === "argument" &&
+          grandParent?.type === "ObjectExpression"
+
+        const isSafeJsxMember =
+          parent.type === "JSXMemberExpression" && keyInParent === "object"
+
+        if (
+          !isSafePropertyRead &&
+          !isSafeJsxSpread &&
+          !isSafeMdxExpressionSpread &&
+          !isSafeObjSpread &&
+          !isSafeJsxMember
+        ) {
+          out.add(rec.name)
+        }
+      }
+    }
+
+    for (const key of Object.keys(rec)) {
+      if (key === "loc" || key === "start" || key === "end") continue
+      const val = (rec as Record<string, unknown>)[key]
+      if (val && typeof val === "object") {
+        walk(val, rec, parent, key, keyInParent)
       }
     }
   }
 
-  for (const key of Object.keys(rec)) {
-    if (key === "loc" || key === "start" || key === "end") continue
-    const val = (rec as Record<string, unknown>)[key]
-    if (val && typeof val === "object") {
-      collectMutatedIdentifiers(val, out, visited)
-    }
-  }
+  walk(root, null, null, null, null)
 }
 
 function populateObjectEntryFromExpr(
@@ -1274,8 +1429,6 @@ function populateObjectEntryFromExpr(
       if (keyInfo.kind === "exact") {
         entry.props.set(keyInfo.name, valEval)
       } else {
-        // Dynamic computed key (e.g. `[String("src")]: "a.png"`): could overwrite
-        // any earlier property; preserve its values and mark dynamic override!
         entry.hasDynamicOverride = true
         entry.dynamicValues.push(...valEval.values)
       }
@@ -1286,15 +1439,16 @@ function populateObjectEntryFromExpr(
 function collectStaticEnvFromProgram(
   program: EstreeNode | undefined,
   env: StaticEnv,
-  mutatedIds: Set<string>
+  escapedOrMutatedIds: Set<string>
 ): void {
   if (!program || !Array.isArray(program.body)) return
   for (const stmt of program.body) {
-    // Record ALL top-level module bindings so redefined names like `MdxBodyImage`
-    // or `undefined` are always tracked.
     if (stmt.type === "ImportDeclaration" && Array.isArray(stmt.specifiers)) {
       for (const spec of stmt.specifiers) {
-        if (spec.local?.type === "Identifier" && typeof spec.local.name === "string") {
+        if (
+          spec.local?.type === "Identifier" &&
+          typeof spec.local.name === "string"
+        ) {
           env.definedBindings.add(spec.local.name)
         }
       }
@@ -1306,7 +1460,8 @@ function collectStaticEnvFromProgram(
     if (!decl) continue
 
     if (
-      (decl.type === "FunctionDeclaration" || decl.type === "ClassDeclaration") &&
+      (decl.type === "FunctionDeclaration" ||
+        decl.type === "ClassDeclaration") &&
       decl.id?.type === "Identifier" &&
       typeof decl.id.name === "string"
     ) {
@@ -1344,7 +1499,7 @@ function collectStaticEnvFromProgram(
         if (declarator.init.type === "ObjectExpression") {
           const entry: StaticObjectEntry = {
             props: new Map(),
-            hasDynamicOverride: mutatedIds.has(varName),
+            hasDynamicOverride: escapedOrMutatedIds.has(varName),
             dynamicValues: [],
           }
           populateObjectEntryFromExpr(declarator.init, env, entry)
@@ -1363,22 +1518,28 @@ function collectStaticEnvFromProgram(
 
 function collectStaticEnvFromTree(tree: MdxNode): StaticEnv {
   const env = createEmptyEnv()
-  const mutatedIds = new Set<string>()
+  const escapedOrMutatedIds = new Set<string>()
   visitAllNodes(tree, (node) => {
     if (node.data?.estree) {
-      collectMutatedIdentifiers(node.data.estree, mutatedIds)
+      collectEscapedOrMutatedIdentifiers(node.data.estree, escapedOrMutatedIds)
     }
     if (Array.isArray(node.attributes)) {
       for (const attr of node.attributes) {
         if (attr.data?.estree) {
-          collectMutatedIdentifiers(attr.data.estree, mutatedIds)
+          collectEscapedOrMutatedIdentifiers(
+            attr.data.estree,
+            escapedOrMutatedIds
+          )
         }
         if (
           attr.value &&
           typeof attr.value === "object" &&
           attr.value.data?.estree
         ) {
-          collectMutatedIdentifiers(attr.value.data.estree, mutatedIds)
+          collectEscapedOrMutatedIdentifiers(
+            attr.value.data.estree,
+            escapedOrMutatedIds
+          )
         }
       }
     }
@@ -1387,7 +1548,7 @@ function collectStaticEnvFromTree(tree: MdxNode): StaticEnv {
   if (!Array.isArray(tree.children)) return env
   for (const child of tree.children) {
     if (child.type === "mdxjsEsm") {
-      collectStaticEnvFromProgram(child.data?.estree, env, mutatedIds)
+      collectStaticEnvFromProgram(child.data?.estree, env, escapedOrMutatedIds)
     }
   }
   return env
@@ -1414,7 +1575,6 @@ function evaluatePropertyKey(
 }
 
 type InternalAttrState = {
-  /** Tracks exact-case spellings (e.g. `src` vs `SRC`) separately so different-case JSX attrs never overwrite each other. */
   srcBySpelling: Map<
     string,
     {
@@ -1433,10 +1593,8 @@ type InternalAttrState = {
       patterns: UncertainUrlPattern[]
     }
   >
-  /** Set when an unknown spread or dynamic computed key may supply `src` (cleared ONLY when exact `src` overrides). */
   spreadSrcUncertain: boolean
   spreadSrcPatterns: UncertainUrlPattern[]
-  /** Set when an unknown spread or dynamic computed key may supply `srcSet` (cleared ONLY when exact `srcSet`/`srcset` overrides). */
   spreadSrcSetUncertain: boolean
   spreadSrcSetPatterns: UncertainUrlPattern[]
   extraUrls: string[]
@@ -1500,14 +1658,6 @@ function setAttrSlotLiteral(
       uncertain: false,
       patterns: [],
     })
-    if (attrName === "srcSet" || attrName === "srcset") {
-      // Only clear spread srcSet uncertainty when BOTH casings couldn't clash —
-      // conservatively clear spreadSrcSetUncertain ONLY on `srcSet` (React's canonical prop)
-      // when there is no conflicting lowercase `srcset` from spread, or keep
-      // simple: an explicit `srcSet` overrides `srcSet` in spread, NOT an unknown `srcset`!
-      // Wait: if spread was completely unknown, `{...unknown} srcSet="x"` could still carry `srcset` in HTML,
-      // so leave `spreadSrcSetUncertain` intact if it came from an unknown spread unless both are known.
-    }
     return next
   }
 
@@ -1563,7 +1713,9 @@ function applyEvaluatedPropToState(
     urls: valEval.isComplete
       ? extracted.urls
       : [...new Set([...(prevSlot?.urls ?? []), ...extracted.urls])],
-    exactSingle: valEval.isComplete && extracted.isExactSingleUrl,
+    // Values read via an external identifier object spread are NEVER treated as
+    // safe to auto-remove.
+    exactSingle: false,
     uncertain: !valEval.isComplete,
     patterns: !valEval.isComplete ? [{ kind: "any" }] : [],
   })
@@ -1658,8 +1810,6 @@ function finalizeImgState(
     }
   }
 
-  // Conflicting attribute spellings (e.g. `srcSet` + `srcset`, or `src` + `SRC`)
-  // must preserve BOTH candidates and NEVER allow automatic node removal!
   const hasSpellingConflict =
     state.srcBySpelling.size > 1 || state.srcSetBySpelling.size > 1
 
@@ -1862,7 +2012,7 @@ function inspectJsxImgSrc(node: MdxNode, env: StaticEnv): JsxImgSrcInfo {
     }
   }
 
-  const tagKind = resolveJsxImageTagKind(node.name, env)
+  const tagKind = resolveJsxImageTagKind(node.name, env, "mdxElement")
   if (tagKind.kind === "none") {
     return {
       urls: [],
@@ -1905,16 +2055,15 @@ function inspectJsxImgSrc(node: MdxNode, env: StaticEnv): JsxImgSrcInfo {
   return finalizeImgState(tagKind, hasChildren, state)
 }
 
-function getJsxIdentifierName(
-  nameNode: string | EstreeNode | undefined
-): string | null {
-  if (
-    nameNode &&
-    typeof nameNode === "object" &&
-    nameNode.type === "JSXIdentifier" &&
-    typeof nameNode.name === "string"
-  ) {
+function getJsxTagName(nameNode: string | EstreeNode | undefined): string | null {
+  if (!nameNode || typeof nameNode !== "object") return null
+  if (nameNode.type === "JSXIdentifier" && typeof nameNode.name === "string") {
     return nameNode.name
+  }
+  if (nameNode.type === "JSXMemberExpression") {
+    const left = getJsxTagName(nameNode.object)
+    const right = getJsxTagName(nameNode.property)
+    if (left && right) return `${left}.${right}`
   }
   return null
 }
@@ -1924,7 +2073,7 @@ function inspectEstreeJsxImgElement(
   env: StaticEnv
 ): JsxImgSrcInfo {
   const opening = jsxEl.openingElement
-  const tagName = opening ? getJsxIdentifierName(opening.name) : null
+  const tagName = opening ? getJsxTagName(opening.name) : null
   if (!opening || opening.type !== "JSXOpeningElement") {
     return {
       urls: [],
@@ -1934,7 +2083,7 @@ function inspectEstreeJsxImgElement(
     }
   }
 
-  const tagKind = resolveJsxImageTagKind(tagName, env)
+  const tagKind = resolveJsxImageTagKind(tagName, env, "estreeJsx")
   if (tagKind.kind === "none") {
     return {
       urls: [],
@@ -1948,7 +2097,7 @@ function inspectEstreeJsxImgElement(
 
   for (const attr of opening.attributes ?? []) {
     if (attr.type === "JSXAttribute") {
-      const attrName = getJsxIdentifierName(attr.name)
+      const attrName = getJsxTagName(attr.name)
       if (!attrName) continue
       const lowerAttr = attrName.toLowerCase()
       if (lowerAttr !== "src" && lowerAttr !== "srcset") continue
@@ -1986,6 +2135,9 @@ function collectEstreeNestedImgInfo(
     return { urls, hasUncertainSrc, uncertainPatterns }
   }
 
+  const escapedInEstree = new Set<string>()
+  collectEscapedOrMutatedIdentifiers(estree, escapedInEstree)
+
   const visited = new Set<unknown>()
   const walk = (node: unknown, currentEnv: StaticEnv) => {
     if (!node || typeof node !== "object" || visited.has(node)) return
@@ -2012,24 +2164,60 @@ function collectEstreeNestedImgInfo(
       }
       nextEnv = withShadowedBindings(currentEnv, shadowed)
     } else if (rec.type === "BlockStatement" && Array.isArray(rec.body)) {
-      const shadowed = new Set<string>()
+      // Evaluate local `const` bindings (e.g. `const Picture = "img"`) into a
+      // scoped child env while shadowing all non-const / unresolvable local
+      // bindings so outer module constants are never mistakenly substituted!
+      const blockEnv = cloneStaticEnvForBlock(currentEnv)
       for (const stmt of rec.body) {
         if (
           stmt.type === "VariableDeclaration" &&
           Array.isArray(stmt.declarations)
         ) {
           for (const d of stmt.declarations) {
-            collectPatternBindingNames(d.id, shadowed)
+            const boundNames = new Set<string>()
+            collectPatternBindingNames(d.id, boundNames)
+            for (const name of boundNames) {
+              blockEnv.shadowed.add(name)
+              blockEnv.values.delete(name)
+              blockEnv.objects.delete(name)
+              blockEnv.componentAliases.delete(name)
+            }
+            if (
+              stmt.kind === "const" &&
+              d.id?.type === "Identifier" &&
+              typeof d.id.name === "string" &&
+              d.init
+            ) {
+              const localName = d.id.name
+              if (d.init.type === "ObjectExpression") {
+                const entry: StaticObjectEntry = {
+                  props: new Map(),
+                  hasDynamicOverride: escapedInEstree.has(localName),
+                  dynamicValues: [],
+                }
+                populateObjectEntryFromExpr(d.init, blockEnv, entry)
+                blockEnv.shadowed.delete(localName)
+                blockEnv.objects.set(localName, entry)
+              } else {
+                const evalRes = evaluateEstreeValues(d.init, blockEnv)
+                if (evalRes.values.length > 0 || evalRes.isComplete) {
+                  blockEnv.shadowed.delete(localName)
+                  blockEnv.values.set(localName, evalRes)
+                }
+              }
+            }
           }
         } else if (
           (stmt.type === "FunctionDeclaration" ||
             stmt.type === "ClassDeclaration") &&
           stmt.id
         ) {
-          collectPatternBindingNames(stmt.id, shadowed)
+          const names = new Set<string>()
+          collectPatternBindingNames(stmt.id, names)
+          for (const n of names) blockEnv.shadowed.add(n)
         }
       }
-      nextEnv = withShadowedBindings(currentEnv, shadowed)
+      nextEnv = blockEnv
     } else if (
       rec.type === "ForStatement" &&
       rec.init?.type === "VariableDeclaration" &&
@@ -2169,16 +2357,9 @@ function collectAllNestedEstreeImgInfo(
 }
 
 // ---------------------------------------------------------------------------
-// Tier 1 (MDX container recovery) + Tier 2 (CommonMark+GFM+MDX O(N) fallback)
+// Tier 1 (MDX container recovery) + Tier 2 (CommonMark+GFM+Math+MDX O(N) fallback)
 // ---------------------------------------------------------------------------
 
-/**
- * Attempts to recover broken MDX drafts caused solely by unclosed JSX wrapper
- * tags (e.g. `<div>\n\n...`) by iteratively appending the exact closing tags
- * reported by `remark-mdx`. When this succeeds, the entire document is parsed
- * in ONE pass by the real MDX parser — handling MDX expressions like `{"`"}`,
- * 4-space indented fences, math, and 340+ `<img src={`...`} />` tags in O(N).
- */
 function tryRecoverMdxByClosingTags(source: string): MdxNode | null {
   let candidate = source
   for (let i = 0; i < MAX_MDX_RECOVERY_ATTEMPTS; i += 1) {
@@ -2206,12 +2387,6 @@ function neutralizeStandaloneWrapperTags(source: string): string {
   )
 }
 
-/**
- * Extracts ONLY genuine fenced code sub-ranges from a CommonMark `code` node.
- * Because MDX disables 4-space indented code blocks, an indented CommonMark
- * block like `    ~~~js\n    code\n    ~~~\n    ![real](...)` must ONLY exclude
- * the fenced lines 1–3, leaving line 4 (`![real](...)`) intact!
- */
 function extractFencedSubRangesFromCodeBlock(
   text: string,
   baseStart: number
@@ -2226,7 +2401,7 @@ function extractFencedSubRangesFromCodeBlock(
     const lineEnd = nl === -1 ? text.length : nl + 1
     const rawLine = text.slice(pos, nl === -1 ? text.length : nl)
     const stripped = rawLine
-      .replace(/^[ \t]*(?:(?:>[ \t]?)|(?:[-+*]|\d{1,9}[.)])[ \t]+)*/g, "")
+      .replace(/^(?:[ \t]*(?:(?:>[ \t]?)|(?:[-+*]|\d{1,9}[.)])[ \t]+))+/g, "")
       .trimStart()
 
     if (openFence) {
@@ -2236,7 +2411,10 @@ function extractFencedSubRangesFromCodeBlock(
         closeMatch[1]![0] === openFence.char &&
         closeMatch[1]!.length >= openFence.length
       ) {
-        ranges.push({ start: baseStart + openFence.start, end: baseStart + lineEnd })
+        ranges.push({
+          start: baseStart + openFence.start,
+          end: baseStart + lineEnd,
+        })
         openFence = null
       }
     } else {
@@ -2303,8 +2481,11 @@ function findMarkdownCodeRanges(
     if (node.type === "code") {
       const raw = neutralized.slice(start, end)
       const firstLine = raw.split(/\r?\n/, 1)[0] ?? ""
+      // Strip ONLY real container prefixes (`>`, `- `, `1. `), preserving raw
+      // 4-space indentation so indented code blocks starting with `~~~` are
+      // properly split into genuine fenced sub-ranges!
       const afterContainer = firstLine.replace(
-        /^[ \t]*(?:(?:>[ \t]?)|(?:[-+*]|\d{1,9}[.)])[ \t]+)*/g,
+        /^(?:[ \t]*(?:(?:>[ \t]?)|(?:[-+*]|\d{1,9}[.)])[ \t]+))+/g,
         ""
       )
       const leadingIndent = afterContainer.match(/^[ \t]*/)?.[0] ?? ""
@@ -2313,8 +2494,6 @@ function findMarkdownCodeRanges(
 
       if (/^(?:`{3,}|~{3,})/.test(strippedFirst)) {
         if (indentSpaces >= 4) {
-          // CommonMark parsed a 4-space indented block that started with `~~~`/```` ``` ````;
-          // scan only genuine fenced sub-ranges inside it so lines AFTER the closing fence survive!
           for (const sub of extractFencedSubRangesFromCodeBlock(raw, start)) {
             ranges.push(sub)
           }
@@ -2474,7 +2653,7 @@ function parseStandaloneJsxImageTagAt(
     }
   | { ok: false } {
   const { text, map } = buildUnquotedTagSlice(source, start)
-  const needsExprWrapper = /^<(?:\s|\/\*)/.test(text)
+  const needsExprWrapper = /^<(?:\s|\/\*|\/\/)/.test(text)
 
   let gtCursor = 1
   let trials = 0
@@ -2506,7 +2685,7 @@ function parseStandaloneJsxImageTagAt(
             node.type === "mdxJsxFlowElement" ||
             node.type === "mdxJsxTextElement"
           ) {
-            const tagKind = resolveJsxImageTagKind(node.name, env)
+            const tagKind = resolveJsxImageTagKind(node.name, env, "mdxElement")
             if (tagKind.kind !== "none") {
               foundImageElement = true
               const jsxInfo = inspectJsxImgSrc(node, env)
@@ -2534,8 +2713,9 @@ function parseStandaloneJsxImageTagAt(
           if (
             expr?.type === "JSXElement" &&
             resolveJsxImageTagKind(
-              getJsxIdentifierName(expr.openingElement?.name),
-              env
+              getJsxTagName(expr.openingElement?.name),
+              env,
+              "estreeJsx"
             ).kind !== "none"
           ) {
             foundImageElement = true
@@ -2561,29 +2741,36 @@ function parseStandaloneJsxImageTagAt(
 }
 
 /**
- * Masks valid MDX expressions containing backticks (such as `{"`"}`) and inline
- * math (`$`...`$`) outside fenced code blocks so CommonMark inline-code scanning
- * in Tier 2 fallback cannot pair backticks inside JS strings or math with real
- * Markdown text.
+ * Finds valid MDX `{...}` expressions containing backticks outside fenced code
+ * blocks, EXTRACTS any nested JSX images / uncertain patterns from their parsed
+ * ESTree BEFORE masking them, so `{<img src={`...`} />}` is never lost while
+ * `{"`"}` can never corrupt subsequent Markdown inline-code scanning.
  */
-function maskMdxExpressionsWithBackticks(
+function extractAndMaskMdxExpressionsWithBackticks(
   source: string,
-  fenceRanges: Array<{ start: number; end: number }>
-): string {
-  if (!source.includes("`")) return source
+  fenceRanges: Array<{ start: number; end: number }>,
+  env: StaticEnv
+): {
+  masked: string
+  urls: string[]
+  hasUncertainSrc: boolean
+  uncertainPatterns: UncertainUrlPattern[]
+} {
+  const urls: string[] = []
+  let hasUncertainSrc = false
+  const uncertainPatterns: UncertainUrlPattern[] = []
+  if (!source.includes("`")) {
+    return { masked: source, urls, hasUncertainSrc, uncertainPatterns }
+  }
+
   const toMask: Array<{ start: number; end: number }> = []
   let i = 0
   while (i < source.length) {
-    if (source[i] !== "{") {
+    if (source[i] !== "{" || isOffsetInsideRanges(i, fenceRanges)) {
       i += 1
       continue
     }
-    if (isOffsetInsideRanges(i, fenceRanges)) {
-      i += 1
-      continue
-    }
-    const closeLimit = Math.min(source.length, i + 256)
-    const slice = source.slice(i, closeLimit)
+    const slice = source.slice(i, Math.min(source.length, i + 1024))
     if (!slice.includes("`")) {
       i += 1
       continue
@@ -2591,7 +2778,7 @@ function maskMdxExpressionsWithBackticks(
     let matchedEnd = -1
     let braceCursor = 1
     let trials = 0
-    while (braceCursor < slice.length && trials < 16) {
+    while (braceCursor < slice.length && trials < 32) {
       const closeIdx = slice.indexOf("}", braceCursor)
       if (closeIdx === -1) break
       braceCursor = closeIdx + 1
@@ -2608,6 +2795,14 @@ function maskMdxExpressionsWithBackticks(
               first.children?.length === 1 &&
               first.children[0]?.type === "mdxTextExpression"))
         ) {
+          visitAllNodes(tree, (node) => {
+            const nested = collectAllNestedEstreeImgInfo(node, env)
+            for (const u of nested.urls) urls.push(u)
+            if (nested.hasUncertainSrc) {
+              hasUncertainSrc = true
+              uncertainPatterns.push(...nested.uncertainPatterns)
+            }
+          })
           matchedEnd = i + closeIdx + 1
           break
         }
@@ -2622,28 +2817,89 @@ function maskMdxExpressionsWithBackticks(
       i += 1
     }
   }
-  return toMask.length > 0 ? applyMaskedRanges(source, toMask) : source
+  return {
+    masked: toMask.length > 0 ? applyMaskedRanges(source, toMask) : source,
+    urls,
+    hasUncertainSrc,
+    uncertainPatterns: dedupeUncertainPatterns(uncertainPatterns),
+  }
 }
 
 function collectFallbackStaticEnv(source: string): StaticEnv {
   const env = createEmptyEnv()
-  const mutated = new Set<string>()
-  STANDALONE_CONST_LINE_RE.lastIndex = 0
+  const escapedOrMutated = new Set<string>()
+  CONST_DECL_START_RE.lastIndex = 0
   let match: RegExpExecArray | null
-  while ((match = STANDALONE_CONST_LINE_RE.exec(source)) !== null) {
+  while ((match = CONST_DECL_START_RE.exec(source)) !== null) {
     if (env.values.size + env.objects.size >= MAX_STATIC_ENV_BINDINGS) break
+    const start = match[0].startsWith("\n") ? match.index + 1 : match.index
+    // Collect up to the next blank line (handles multi-line `export const\nPicture = "img"`).
+    let end = source.indexOf("\n\n", start)
+    if (end === -1) end = Math.min(source.length, start + 512)
+    const stmtSlice = source.slice(start, Math.min(end, start + 512))
     try {
-      const tree = parseMdxTree(match[0]) as MdxNode
+      const tree = parseMdxTree(stmtSlice) as MdxNode
       for (const child of tree.children ?? []) {
         if (child.type === "mdxjsEsm") {
-          collectStaticEnvFromProgram(child.data?.estree, env, mutated)
+          collectStaticEnvFromProgram(
+            child.data?.estree,
+            env,
+            escapedOrMutated
+          )
         }
       }
     } catch {
-      // Ignore incomplete const lines.
+      // Try first line alone if block contained trailing syntax.
+      const firstNl = stmtSlice.indexOf("\n")
+      if (firstNl > 0) {
+        try {
+          const tree = parseMdxTree(stmtSlice.slice(0, firstNl)) as MdxNode
+          for (const child of tree.children ?? []) {
+            if (child.type === "mdxjsEsm") {
+              collectStaticEnvFromProgram(
+                child.data?.estree,
+                env,
+                escapedOrMutated
+              )
+            }
+          }
+        } catch {
+          // Ignore incomplete const statements.
+        }
+      }
     }
   }
   return env
+}
+
+function buildFallbackTagStartRegex(env: StaticEnv): RegExp {
+  const tagNames = new Set<string>(["img", "mdxbodyimage", "source"])
+  for (const [alias] of env.componentAliases.entries()) {
+    tagNames.add(alias)
+  }
+  for (const [name, val] of env.values.entries()) {
+    if (val.values.some((v) => v === "img" || v === "source")) {
+      tagNames.add(name)
+    }
+  }
+  for (const [objName, entry] of env.objects.entries()) {
+    for (const [propName, val] of entry.props.entries()) {
+      if (
+        entry.hasDynamicOverride ||
+        val.values.some((v) => v === "img" || v === "source")
+      ) {
+        tagNames.add(`${objName}.${propName}`)
+      }
+    }
+  }
+  const alternation = [...tagNames]
+    .sort((a, b) => b.length - a.length)
+    .map(escapeRegExp)
+    .join("|")
+  return new RegExp(
+    `<(?:\\s|\\/\\*[\\s\\S]*?\\*\\/|\\/\\/[^\\n]*\\n)*(?:${alternation})(?=[\\s/>{]|\\/\\*|\\/\\/)`,
+    "gi"
+  )
 }
 
 function extractRawHtmlImgUrls(text: string): string[] {
@@ -2823,8 +3079,6 @@ function analyzeFallbackMdx(source: string): {
     const mergedRefs = new Map<string, MediaReference>(
       extracted.references.map((r) => [r.url, { ...r }])
     )
-    // Also capture block-internal `[id]: url` definitions in unclosed JSX drafts
-    // (e.g. `<div>\n[p]: https://...\n\n![photo][p]`) when `![` is present.
     if (nonCodeSource.includes("![")) {
       const unquoted = nonCodeSource.replace(/^[ \t]*(?:>[ \t]?)+/gm, "")
       const decoded = decodeHtmlCharacterReferences(unquoted)
@@ -2851,7 +3105,7 @@ function analyzeFallbackMdx(source: string): {
     }
   }
 
-  // Tier 2: O(N) CommonMark+GFM+MDX fallback for genuinely broken JSX / raw HTML.
+  // Tier 2: O(N) CommonMark+GFM+Math+MDX fallback for genuinely broken JSX / raw HTML.
   let working = source
   let fenceRanges = findMarkdownCodeRanges(working, { fencesOnly: true })
   const preEnv = collectFallbackStaticEnv(
@@ -2873,18 +3127,31 @@ function analyzeFallbackMdx(source: string): {
     }
   }
 
-  // Mask valid `{...}` MDX expressions containing backticks BEFORE inline-code
-  // detection so `{"`"}` can never swallow subsequent images.
-  working = maskMdxExpressionsWithBackticks(working, fenceRanges)
-  const initialInlineCodeRanges = findMarkdownCodeRanges(working)
+  // Extract images from AND mask valid `{...}` MDX expressions containing
+  // backticks BEFORE inline-code detection so `{<img src={`...`} />}` is
+  // extracted while `{"`"}` never swallows subsequent Markdown images!
+  const exprScan = extractAndMaskMdxExpressionsWithBackticks(
+    working,
+    fenceRanges,
+    preEnv
+  )
+  working = exprScan.masked
+  for (const u of exprScan.urls) {
+    const decoded = decodeHtmlCharacterReferences(u).trim()
+    if (decoded) recordUrl(decoded)
+  }
+  if (exprScan.hasUncertainSrc) {
+    hasUncertainImgSrc = true
+    uncertainPatterns.push(...exprScan.uncertainPatterns)
+  }
 
-  // Phase 1: Single left-to-right scan for standalone JSX/HTML image tags.
-  // Recomputes `fenceRanges` ONLY when a multiline tag actually contains a
-  // fence marker (`~~~` / `` ``` ``), keeping 340+ single-line `<img src={`...`} />`
-  // tags strictly O(N) instead of O(N^2)!
-  IMAGE_TAG_START_RE.lastIndex = 0
+  const initialInlineCodeRanges = findMarkdownCodeRanges(working)
+  const tagStartRe = buildFallbackTagStartRegex(preEnv)
+
+  // Phase 1: Single left-to-right scan for standalone JSX/HTML image tags & aliases.
+  tagStartRe.lastIndex = 0
   let tagMatch: RegExpExecArray | null
-  while ((tagMatch = IMAGE_TAG_START_RE.exec(working)) !== null) {
+  while ((tagMatch = tagStartRe.exec(working)) !== null) {
     const start = tagMatch.index
     if (
       isOffsetInsideRanges(start, fenceRanges) ||
@@ -2912,7 +3179,7 @@ function analyzeFallbackMdx(source: string): {
       ) {
         fenceRanges = findMarkdownCodeRanges(working, { fencesOnly: true })
       }
-      IMAGE_TAG_START_RE.lastIndex = parsedTag.end
+      tagStartRe.lastIndex = parsedTag.end
     } else {
       const tagEndIdx = source.indexOf(">", start + 1)
       const fallbackSlice = source.slice(
@@ -3257,22 +3524,24 @@ function pictureAncestorHasOtherSources(
     if (
       (ancestor.type === "mdxJsxFlowElement" ||
         ancestor.type === "mdxJsxTextElement") &&
-      ancestor.name === "picture"
+      isPictureTagName(ancestor.name, env)
     ) {
       let hasOtherOrUncertain = false
       visitAllNodes(ancestor, (desc) => {
         if (hasOtherOrUncertain) return
         if (
-          (desc.type === "mdxJsxFlowElement" ||
-            desc.type === "mdxJsxTextElement") &&
-          desc.name === "source"
+          desc.type === "mdxJsxFlowElement" ||
+          desc.type === "mdxJsxTextElement"
         ) {
-          const info = inspectJsxImgSrc(desc, env)
-          if (
-            info.hasUncertainSrc ||
-            info.urls.some((u) => !matchesTargetUrl(u, targetCanonical))
-          ) {
-            hasOtherOrUncertain = true
+          const kind = resolveJsxImageTagKind(desc.name, env, "mdxElement")
+          if (kind.kind === "source") {
+            const info = inspectJsxImgSrc(desc, env)
+            if (
+              info.hasUncertainSrc ||
+              info.urls.some((u) => !matchesTargetUrl(u, targetCanonical))
+            ) {
+              hasOtherOrUncertain = true
+            }
           }
         }
         const nested = collectAllNestedEstreeImgInfo(desc, env)
@@ -3297,7 +3566,8 @@ function isRemovableTargetNode(
   targetCanonical: string
 ): boolean {
   if (node.type === "image" && typeof node.url === "string") {
-    return matchesTargetUrl(node.url, targetCanonical)
+    if (!matchesTargetUrl(node.url, targetCanonical)) return false
+    return !pictureAncestorHasOtherSources(ancestors, env, targetCanonical)
   }
 
   if (
@@ -3305,7 +3575,8 @@ function isRemovableTargetNode(
     typeof node.identifier === "string"
   ) {
     const resolved = definitions.get(node.identifier.trim().toLowerCase())
-    return resolved ? matchesTargetUrl(resolved, targetCanonical) : false
+    if (!resolved || !matchesTargetUrl(resolved, targetCanonical)) return false
+    return !pictureAncestorHasOtherSources(ancestors, env, targetCanonical)
   }
 
   if (node.type === "mdxJsxFlowElement" || node.type === "mdxJsxTextElement") {
@@ -3316,10 +3587,7 @@ function isRemovableTargetNode(
     ) {
       return false
     }
-    if (pictureAncestorHasOtherSources(ancestors, env, targetCanonical)) {
-      return false
-    }
-    return true
+    return !pictureAncestorHasOtherSources(ancestors, env, targetCanonical)
   }
 
   return false
@@ -3400,6 +3668,31 @@ export function removeImageReferences(
     ) {
       hasUnremovableTargetMatch = true
       return
+    }
+
+    if (node.type === "image" && typeof node.url === "string") {
+      if (
+        matchesTargetUrl(node.url, targetCanonical) &&
+        pictureAncestorHasOtherSources(ancestors, env, targetCanonical)
+      ) {
+        hasUnremovableTargetMatch = true
+        return
+      }
+    }
+
+    if (
+      node.type === "imageReference" &&
+      typeof node.identifier === "string"
+    ) {
+      const resolved = definitions.get(node.identifier.trim().toLowerCase())
+      if (
+        resolved &&
+        matchesTargetUrl(resolved, targetCanonical) &&
+        pictureAncestorHasOtherSources(ancestors, env, targetCanonical)
+      ) {
+        hasUnremovableTargetMatch = true
+        return
+      }
     }
 
     if (node.type === "mdxJsxFlowElement" || node.type === "mdxJsxTextElement") {

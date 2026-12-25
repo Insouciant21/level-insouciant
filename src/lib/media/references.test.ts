@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 
 import {
+  canonicalizeReferenceUrl,
   countImageReference,
   decodeHtmlCharacterReferences,
   extractFallbackImageReferences,
@@ -922,5 +923,183 @@ describe("MDX image references", () => {
       { url: "https://elsewhere.invalid/a.png", count: 340 },
     ])
     expect(elapsedMs).toBeLessThan(1_500)
+  })
+
+  it("handles aliased object mutation, redefined MdxBodyImage img redirect, Tier 2 template/indented/math/alias fallback, picture Markdown/aliases, static URL normalization, and default-port prefixes (Round 13)", () => {
+    // 1. Aliased object mutation (`const alias = settings; Object.assign(alias, ...)`)
+    //    and method mutation (`settings.update()`) must retain uncertain protection and NEVER delete `b`
+    const aliasedMutation = [
+      'export const settings = {src:"https://img.test/post/b.png"}',
+      "export const alias = settings",
+      'export const current = Object.assign(alias,{src:"https://img.test/post/a.png"})',
+      "",
+      "<img {...settings} />",
+    ].join("\n")
+    const aliasedDetailed = extractImageReferencesDetailed(aliasedMutation)
+    expect(aliasedDetailed.hasDynamicImgSrc).toBe(true)
+    expect(aliasedDetailed.uncertainPatterns).toEqual([{ kind: "any" }])
+    expect(() =>
+      removeImageReferences(aliasedMutation, "https://img.test/post/b.png")
+    ).toThrow("MEDIA_REFERENCE_REWRITE_FAILED")
+
+    const methodMutation = [
+      'export const settings = {src:"https://img.test/post/b.png", update() { this.src = "https://img.test/post/a.png" }}',
+      "export const _ = settings.update()",
+      "",
+      "<img {...settings} />",
+    ].join("\n")
+    expect(
+      extractImageReferencesDetailed(methodMutation).hasDynamicImgSrc
+    ).toBe(true)
+    expect(() =>
+      removeImageReferences(methodMutation, "https://img.test/post/b.png")
+    ).toThrow("MEDIA_REFERENCE_REWRITE_FAILED")
+
+    // 2. Redefined `MdxBodyImage` redirects ordinary MDX `<img>` -> refuse auto-removal!
+    const redirectedImg = [
+      'export const MdxBodyImage = () => <aside>Keep this paragraph. <img src="https://img.test/post/a.png" /></aside>',
+      "",
+      '<img src="https://img.test/post/b.png" />',
+    ].join("\n")
+    expect(() =>
+      removeImageReferences(redirectedImg, "https://img.test/post/b.png")
+    ).toThrow("MEDIA_REFERENCE_REWRITE_FAILED")
+
+    // 3. Tier 2 fallback (unclosed `{` prevents Tier 1 recovery):
+    //    - `{<img src={`...`} />}` extracted before masking
+    const tier2ExprImg =
+      '{<img src={`https://img.test/post/${"a"}.png`} />}\n\nIn progress {'
+    expect(extractFallbackImageReferences(tier2ExprImg)).toEqual([
+      { url: "https://img.test/post/a.png", count: 1 },
+    ])
+
+    //    - 4-space indented fence followed by real image in Tier 2
+    const tier2IndentedFence = [
+      "Intro",
+      "",
+      "    ~~~js",
+      "    code",
+      "    ~~~",
+      "    ![real](https://img.test/post/a.png)",
+      "",
+      "In progress {",
+    ].join("\n")
+    expect(extractFallbackImageReferences(tier2IndentedFence)).toEqual([
+      { url: "https://img.test/post/a.png", count: 1 },
+    ])
+
+    //    - Static alias `<Picture ... />` in Tier 2
+    const tier2StaticAlias = [
+      'export const Picture = "img"',
+      "",
+      '<Picture src={"https://img.test/post/"+"a.png"} />',
+      "",
+      "In progress {",
+    ].join("\n")
+    expect(extractFallbackImageReferences(tier2StaticAlias)).toEqual([
+      { url: "https://img.test/post/a.png", count: 1 },
+    ])
+
+    //    - Inline math `$x`$` backticks in Tier 2 vs real inline code
+    const tier2MathBacktick = [
+      "Text $x`$ ![real](https://img.test/post/a.png) $x`$",
+      "",
+      "`![ignored-code](https://img.test/post/fake.png)`",
+      "",
+      "In progress {",
+    ].join("\n")
+    expect(extractFallbackImageReferences(tier2MathBacktick)).toEqual([
+      { url: "https://img.test/post/a.png", count: 1 },
+    ])
+
+    // 4. `<picture>` with Markdown fallback, reference image, or static Source/Pic aliases
+    const pictureMarkdown =
+      '<picture><source srcSet="https://img.test/post/a.png 2x" />![fallback](https://img.test/post/b.png)</picture>'
+    expect(() =>
+      removeImageReferences(pictureMarkdown, "https://img.test/post/b.png")
+    ).toThrow("MEDIA_REFERENCE_REWRITE_FAILED")
+
+    const pictureAliasedSource = [
+      'export const Source = "source"',
+      "",
+      '<picture><Source srcSet="https://img.test/post/a.png 2x" /><img src="https://img.test/post/b.png" /></picture>',
+    ].join("\n")
+    expect(() =>
+      removeImageReferences(pictureAliasedSource, "https://img.test/post/b.png")
+    ).toThrow("MEDIA_REFERENCE_REWRITE_FAILED")
+
+    // 5. Static URL browser canonicalization (uppercase host, dot segments, default port, preserve path case)
+    expect(canonicalizeReferenceUrl("https://IMG.test/post/a.png")).toBe(
+      "https://img.test/post/a.png"
+    )
+    expect(canonicalizeReferenceUrl("https://img.test/post/sub/../a.png")).toBe(
+      "https://img.test/post/a.png"
+    )
+    expect(canonicalizeReferenceUrl("https://img.test:443/Post/A.png?v=1")).toBe(
+      "https://img.test/Post/A.png"
+    )
+    expect(
+      countImageReference(
+        '<img src="https://IMG.test/post/a.png" />',
+        "https://img.test/post/a.png"
+      )
+    ).toBe(1)
+
+    // 6. Static object member JSX tag (`<UI.Picture />`) & local lexical `const Picture = "img"`
+    const memberTag = [
+      'export const UI = {Picture: "img"}',
+      "",
+      '<UI.Picture src="https://img.test/post/a.png" />',
+    ].join("\n")
+    expect(mayContainImageSyntax(memberTag)).toBe(true)
+    expect(extractImageReferences(memberTag)).toEqual([
+      { url: "https://img.test/post/a.png", count: 1 },
+    ])
+    const localAliasTag =
+      '{(() => { const Picture = "img"; return <Picture src="https://img.test/post/a.png" /> })()}'
+    expect(mayContainImageSyntax(localAliasTag)).toBe(true)
+    expect(extractImageReferences(localAliasTag)).toEqual([
+      { url: "https://img.test/post/a.png", count: 1 },
+    ])
+
+    // 7. Dynamic prefix ending at default port (`:443` or `:`) vs non-default port / different domain
+    for (const expr of [
+      '<img src={"https://img.test:443" + String("/post/a.png")} />',
+      '<img src={"https://img.test:" + String("443/post/a.png")} />',
+    ]) {
+      const detailed = extractImageReferencesDetailed(expr)
+      expect(detailed.hasDynamicImgSrc).toBe(true)
+      expect(
+        detailed.uncertainPatterns.some((p) =>
+          uncertainPatternMatchesCanonicalUrl(p, "https://img.test/post/a.png")
+        )
+      ).toBe(true)
+      expect(
+        detailed.uncertainPatterns.some((p) =>
+          uncertainPatternMatchesCanonicalUrl(
+            p,
+            "https://elsewhere.invalid/post/a.png"
+          )
+        )
+      ).toBe(false)
+    }
+
+    // 8. Prefilter allows line comments and multiline/commented `export const` declarations
+    expect(
+      mayContainImageSyntax(
+        '{< // image\n img src="https://img.test/post/a.png" />}'
+      )
+    ).toBe(true)
+    expect(
+      extractImageReferences(
+        '{< // image\n img src="https://img.test/post/a.png" />}'
+      )
+    ).toEqual([{ url: "https://img.test/post/a.png", count: 1 }])
+    const multilineConstAlias =
+      'export const\nPicture="img"\n\n<Picture src="https://img.test/post/a.png" />'
+    expect(mayContainImageSyntax(multilineConstAlias)).toBe(true)
+    expect(extractImageReferences(multilineConstAlias)).toEqual([
+      { url: "https://img.test/post/a.png", count: 1 },
+    ])
   })
 })
