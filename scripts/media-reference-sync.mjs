@@ -88,6 +88,8 @@ export function collectArticleMediaUrlReferences(content, cover) {
       }
     }
 
+    let hasHtmlImageMarker = false
+
     visit(tree, (node) => {
       if (node?.type === "image" && typeof node?.url === "string") {
         addRef(node.url)
@@ -104,6 +106,9 @@ export function collectArticleMediaUrlReferences(content, cover) {
         return
       }
       if (node?.type === "html" && typeof node?.value === "string") {
+        if (node.value.includes("![")) {
+          hasHtmlImageMarker = true
+        }
         const seenInNode = new Set()
         HTML_IMG_SRC_RE.lastIndex = 0
         let match
@@ -135,6 +140,15 @@ export function collectArticleMediaUrlReferences(content, cover) {
         }
       }
     })
+
+    if (parseFailed && hasHtmlImageMarker && definitions.size > 0) {
+      for (const defUrl of definitions.values()) {
+        const canonical = canonicalizeAssetUrl(defUrl)
+        if (canonical && !refsByUrl.has(canonical)) {
+          addRef(defUrl)
+        }
+      }
+    }
   }
 
   if (

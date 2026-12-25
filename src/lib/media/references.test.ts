@@ -137,14 +137,19 @@ describe("MDX image references", () => {
       "",
       `[hero-id]: https://cdn.example.com/images/hero.png`,
       `[spaced-id]: <https://cdn.example.com/images/a b.png>`,
+      `[pre-def]: <https://cdn.example.com/images/pre node.png>`,
       "",
       "<div>",
       `![DraftInsideUnclosedDiv](https://cdn.example.com/images/in-div.png)`,
       `![photo](https://cdn.example.com/images/quoted.png "John's photo")`,
       `![alt [nested]](https://cdn.example.com/images/nested.png)`,
       `[p]: https://cdn.example.com/images/inside-def.png`,
+      `![cross][ext-def]`,
+      `![pre][pre-def]`,
       "",
       `![photo][p]`,
+      "",
+      `[ext-def]: https://cdn.example.com/images/cross-node.png`,
     ].join("\n")
 
     expect(extractFallbackImageReferences(source)).toEqual([
@@ -156,6 +161,8 @@ describe("MDX image references", () => {
       { url: "https://cdn.example.com/images/quoted.png", count: 1 },
       { url: "https://cdn.example.com/images/nested.png", count: 1 },
       { url: "https://cdn.example.com/images/inside-def.png", count: 1 },
+      { url: "https://cdn.example.com/images/pre node.png", count: 1 },
+      { url: "https://cdn.example.com/images/cross-node.png", count: 1 },
     ])
   })
 })

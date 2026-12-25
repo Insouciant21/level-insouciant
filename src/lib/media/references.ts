@@ -64,6 +64,8 @@ export function extractFallbackImageReferences(source: string): MediaReference[]
     }
   }
 
+  let hasHtmlImageMarker = false
+
   visitAllNodes(tree, (node) => {
     const directUrls = getNodeImageUrls(node, definitions)
     const recordedInThisNode = new Set<string>()
@@ -77,6 +79,9 @@ export function extractFallbackImageReferences(source: string): MediaReference[]
     // definitions are kept as raw HTML text. Extract all HTTP(S) URLs inside the
     // HTML node without double-counting URLs already captured by `<img src=...>`.
     if (node.type === "html" && typeof node.value === "string") {
+      if (node.value.includes("![")) {
+        hasHtmlImageMarker = true
+      }
       ANGLE_BRACKET_URL_RE.lastIndex = 0
       let match: RegExpExecArray | null
       while ((match = ANGLE_BRACKET_URL_RE.exec(node.value)) !== null) {
@@ -98,6 +103,19 @@ export function extractFallbackImageReferences(source: string): MediaReference[]
       }
     }
   })
+
+  // Cross-node reference definitions: e.g. `<div>\n![photo][p]\n\n[p]: https://...`
+  // leaves `![photo][p]` inside the `html` node while `[p]: URL` is parsed as a
+  // top-level `definition` node without an `imageReference`. Include any uncounted
+  // definition URLs when a raw HTML block contains a Markdown image marker (`![`).
+  if (hasHtmlImageMarker && definitions.size > 0) {
+    for (const defUrl of definitions.values()) {
+      const trimmed = defUrl.trim()
+      if (trimmed && !references.has(trimmed)) {
+        recordUrl(trimmed)
+      }
+    }
+  }
 
   return [...references.values()]
 }
