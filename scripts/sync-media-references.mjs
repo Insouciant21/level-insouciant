@@ -4,45 +4,6 @@ import { Pool } from "pg"
 
 import { syncArticleMediaReferences } from "./media-reference-sync.mjs"
 
-function isRetryableDeadlock(error) {
-  if (!error || typeof error !== "object") return false
-  const seen = new Set()
-  const queue = [error]
-  while (queue.length > 0) {
-    const current = queue.shift()
-    if (!current || typeof current !== "object" || seen.has(current)) {
-      continue
-    }
-    seen.add(current)
-    const code = current.code
-    const originalCode = current.originalCode
-    const kind = current.kind
-    if (
-      code === "P2034" ||
-      code === "40P01" ||
-      code === "40001" ||
-      originalCode === "40P01" ||
-      originalCode === "40001" ||
-      kind === "TransactionWriteConflict"
-    ) {
-      return true
-    }
-    if (current.meta && typeof current.meta === "object") {
-      queue.push(current.meta)
-    }
-    if (
-      current.driverAdapterError &&
-      typeof current.driverAdapterError === "object"
-    ) {
-      queue.push(current.driverAdapterError)
-    }
-    if (current.cause && typeof current.cause === "object") {
-      queue.push(current.cause)
-    }
-  }
-  return false
-}
-
 async function main() {
   if (!process.env.DATABASE_URL) {
     throw new Error("DATABASE_URL is required.")
@@ -66,17 +27,7 @@ async function main() {
     })
 
     for (const article of articles) {
-      for (let attempt = 0; attempt < 3; attempt += 1) {
-        try {
-          await syncArticleMediaReferences(prisma, article)
-          break
-        } catch (error) {
-          if (isRetryableDeadlock(error) && attempt < 2) {
-            continue
-          }
-          throw error
-        }
-      }
+      await syncArticleMediaReferences(prisma, article)
     }
 
     console.log(`Synced media references for ${articles.length} article(s).`)

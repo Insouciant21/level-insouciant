@@ -15,17 +15,11 @@ import {
   getRemoteMediaClient,
 } from "@/lib/media/config"
 import { canonicalizeAssetUrl } from "@/lib/media/reference-sync"
-import {
-  isLockTimeoutError,
-  isRetryableTransactionConflict,
-  reconcilePendingDeletedAssetCleanups,
-  resetCleanupSchedulerForTests,
-} from "@/lib/media/purge-cleanup"
+import { isRetryableTransactionConflict } from "@/lib/media/purge-cleanup"
 import { prisma } from "@/lib/prisma"
 
 const AUTO_SYNC_MIN_INTERVAL_MS = 5_000
 const SYNC_STATE_ID = "default"
-const SYNC_EVENT_CHUNK_SIZE = 25
 const SYNC_TX_TIMEOUT_MS = 15_000
 export const REMOTE_DELETING_LEASE_MS = 2 * 60 * 1000
 
@@ -55,7 +49,6 @@ export type RemoteUploadSessionResponse = {
 export function resetRemoteSyncThrottleForTests(): void {
   inFlightSync = null
   lastAutoSyncCompletedAt = 0
-  resetCleanupSchedulerForTests()
 }
 
 export function mapRemoteStatusToLocal(
@@ -83,21 +76,6 @@ function buildCanonicalUrlCandidates(publicUrl: string): string[] {
   return canonical.endsWith("://") ? [canonical] : [canonical, `${canonical}/`]
 }
 
-async function lockCanonicalUrlForProjection(
-  tx: Prisma.TransactionClient,
-  publicUrl: string
-): Promise<void> {
-  const canonical = canonicalizeAssetUrl(publicUrl)
-  if (!canonical) return
-  const txWithRaw = tx as Prisma.TransactionClient & {
-    $executeRaw?: Prisma.TransactionClient["$executeRaw"]
-  }
-  if (typeof txWithRaw.$executeRaw !== "function") return
-  await txWithRaw.$executeRaw(
-    Prisma.sql`SELECT pg_advisory_xact_lock(hashtext('media-url:' || ${canonical}))`
-  )
-}
-
 async function resolveUnresolvedReferencesForAsset(
   tx: Prisma.TransactionClient,
   assetId: string,
@@ -112,9 +90,6 @@ async function resolveUnresolvedReferencesForAsset(
   const candidates = buildCanonicalUrlCandidates(publicUrl)
   if (candidates.length === 0) return
 
-  // Set-based atomic promotion on PostgreSQL: DELETE ... RETURNING + GROUP BY +
-  // INSERT ... ON CONFLICT DO UPDATE promotes hundreds/thousands of rows in a
-  // single round-trip instead of N individual deleteMany + upsert calls.
   if (typeof txWithOptional.$executeRaw === "function") {
     await txWithOptional.$executeRaw(
       Prisma.sql`
@@ -199,11 +174,8 @@ async function resolveUnresolvedReferencesForAsset(
 }
 
 /**
- * Belt-and-suspenders sweep reconciling any UnresolvedMediaReference rows whose
- * canonical URL now matches an existing ACTIVE/TRASHED/DELETED MediaAsset projection.
- * Uses a MATERIALIZED CTE Hash Join + set-based DELETE RETURNING / UPSERT on
- * PostgreSQL so ORDER BY ... LIMIT 100 cannot lure the planner into a Nested Loop
- * over thousands of unrelated external URLs.
+ * Reconciles any UnresolvedMediaReference rows whose canonical URL now matches
+ * an existing ACTIVE/TRASHED/DELETED MediaAsset projection.
  */
 export async function reconcilePendingUnresolvedReferences(
   tx: Prisma.TransactionClient
@@ -361,15 +333,6 @@ export async function upsertProjectedMediaAsset(
     return null
   }
 
-  // Serialize against concurrent article saves inserting UnresolvedMediaReference for the same URL.
-  if (
-    mappedStatus === "ACTIVE" ||
-    mappedStatus === "TRASHED" ||
-    mappedStatus === "DELETED"
-  ) {
-    await lockCanonicalUrlForProjection(tx, dto.publicUrl)
-  }
-
   const now = new Date()
   const createdAtDate = new Date(dto.createdAt)
   const updatedAtDate = new Date(dto.updatedAt)
@@ -389,8 +352,8 @@ export async function upsertProjectedMediaAsset(
   let record: MediaAssetRecord | null = null
 
   if (typeof txWithRaw.$executeRaw === "function") {
-    // Atomic monotonic upsert: prevents both concurrent-create P2002 and
-    // older DTOs overwriting a newer remoteVersion already committed in DB.
+    // Atomic monotonic upsert: prevents older DTOs from regressing remoteVersion
+    // and protects same-version local DELETING / DELETE_FAILED locks.
     await txWithRaw.$executeRaw(
       Prisma.sql`
         INSERT INTO "MediaAsset" (
@@ -446,8 +409,6 @@ export async function upsertProjectedMediaAsset(
       where: { id: dto.id },
     })
   } else {
-    // Unit-test path with mocked Prisma transaction client: still enforce
-    // conditional version guard via updateMany(where: { remoteVersion: { lte } }).
     const existing = await tx.mediaAsset.findUnique({
       where: { id: dto.id },
     })
@@ -591,8 +552,7 @@ async function advanceSyncCursorMonotonically(
 }
 
 async function runIncrementalSync(
-  maxPages: number,
-  lockTimeoutMs?: number
+  maxPages: number
 ): Promise<SyncRemoteMediaResult> {
   const client = getRemoteMediaClient()
   const state = await prisma.mediaSyncState.findUnique({
@@ -602,212 +562,93 @@ async function runIncrementalSync(
   let cursor = state?.lastSeq ?? 0
   let syncedEvents = 0
   let hasMore = false
-  let lockTimedOut = false
   let lastSyncedAt = state?.lastSyncedAt ?? null
 
   for (let page = 0; page < maxPages; page += 1) {
     const batch = await client.listChanges(cursor, 100)
     const now = new Date()
+    const targetSeq = Math.max(
+      cursor,
+      batch.nextSeq,
+      batch.events[batch.events.length - 1]?.seq ?? cursor
+    )
 
-    // Split large pages into ordered chunks so heavy batches (e.g. 100 PURGED
-    // events with thousands of matching unresolved refs) commit incrementally
-    // and monotonically advance the cursor without hitting transaction timeouts.
-    const eventChunks: Array<{
-      events: typeof batch.events
-      targetSeq: number
-    }> = []
-    if (batch.events.length === 0) {
-      eventChunks.push({
-        events: [],
-        targetSeq: Math.max(cursor, batch.nextSeq),
-      })
-    } else {
-      for (let i = 0; i < batch.events.length; i += SYNC_EVENT_CHUNK_SIZE) {
-        const slice = batch.events.slice(i, i + SYNC_EVENT_CHUNK_SIZE)
-        const isLastSlice = i + SYNC_EVENT_CHUNK_SIZE >= batch.events.length
-        const lastEventSeq = slice[slice.length - 1]?.seq ?? cursor
-        eventChunks.push({
-          events: slice,
-          targetSeq: isLastSlice
-            ? Math.max(cursor, batch.nextSeq, lastEventSeq)
-            : Math.max(cursor, lastEventSeq),
-        })
-      }
-    }
-
-    const maxChunkAttempts = 3
-    for (const chunk of eventChunks) {
-      let persistedSeq = cursor
-      let chunkCommitted = false
-      for (let attempt = 0; attempt < maxChunkAttempts; attempt += 1) {
-        try {
-          persistedSeq = await prisma.$transaction(
-            async (tx) => {
-              const txRaw = tx as Prisma.TransactionClient & {
-                $executeRaw?: Prisma.TransactionClient["$executeRaw"]
-              }
-              if (
-                lockTimeoutMs !== undefined &&
-                typeof txRaw.$executeRaw === "function"
-              ) {
-                await txRaw.$executeRaw(
-                  Prisma.sql`SELECT set_config('lock_timeout', ${`${lockTimeoutMs}ms`}, true)`
-                )
-              }
-
-              // Pre-collect & sort ALL canonical URLs touched by this chunk
-              // (both payload events and payloadless PURGED events) and acquire
-              // URL advisory locks in canonical ascending order BEFORE projecting
-              // any event, matching syncArticleMediaReferences' exact lock order
-              // so multi-URL chunks can NEVER deadlock with concurrent edits!
-              const payloadlessPurgeIds: string[] = []
-              const chunkUrlsToLock: string[] = []
-              for (const event of chunk.events) {
-                if (event.payload?.publicUrl) {
-                  const canonical = canonicalizeAssetUrl(event.payload.publicUrl)
-                  if (canonical) chunkUrlsToLock.push(canonical)
-                } else if (event.eventType === "PURGED") {
-                  payloadlessPurgeIds.push(event.assetId)
-                }
-              }
-
-              const existingById = new Map<
-                string,
-                {
-                  id: string
-                  publicUrl: string
-                  remoteVersion: number
-                  status: MediaAssetStatus
-                }
-              >()
-              if (
-                payloadlessPurgeIds.length > 0 &&
-                typeof tx.mediaAsset.findMany === "function"
-              ) {
-                const rows = await tx.mediaAsset.findMany({
-                  where: { id: { in: [...new Set(payloadlessPurgeIds)] } },
+    let persistedSeq = cursor
+    const maxAttempts = 3
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        persistedSeq = await prisma.$transaction(
+          async (tx) => {
+            for (const event of batch.events) {
+              if (event.payload) {
+                await upsertProjectedMediaAsset(tx, event.payload)
+              } else if (event.eventType === "PURGED") {
+                const existing = await tx.mediaAsset.findUnique?.({
+                  where: { id: event.assetId },
                   select: {
                     id: true,
                     publicUrl: true,
                     remoteVersion: true,
-                    status: true,
                   },
                 })
-                for (const row of rows ?? []) {
-                  existingById.set(row.id, row)
-                  if (row.publicUrl) {
-                    const canonical = canonicalizeAssetUrl(row.publicUrl)
-                    if (canonical) chunkUrlsToLock.push(canonical)
-                  }
+                const txMedia = tx.mediaAsset as typeof tx.mediaAsset & {
+                  updateMany?: typeof tx.mediaAsset.updateMany
+                }
+                if (typeof txMedia.updateMany === "function") {
+                  await txMedia.updateMany({
+                    where: {
+                      id: event.assetId,
+                      remoteVersion: { lte: event.assetVersion },
+                    },
+                    data: {
+                      status: "DELETED",
+                      remoteVersion: event.assetVersion,
+                      deletedAt: new Date(event.createdAt),
+                      syncedAt: now,
+                    },
+                  })
+                } else if (
+                  existing &&
+                  existing.remoteVersion <= event.assetVersion
+                ) {
+                  await tx.mediaAsset.update({
+                    where: { id: event.assetId },
+                    data: {
+                      status: "DELETED",
+                      remoteVersion: event.assetVersion,
+                      deletedAt: new Date(event.createdAt),
+                      syncedAt: now,
+                    },
+                  })
+                }
+                if (
+                  existing?.publicUrl &&
+                  existing.remoteVersion <= event.assetVersion
+                ) {
+                  await resolveUnresolvedReferencesForAsset(
+                    tx,
+                    existing.id,
+                    existing.publicUrl
+                  )
                 }
               }
+            }
 
-              for (const url of [...new Set(chunkUrlsToLock)].sort()) {
-                await lockCanonicalUrlForProjection(tx, url)
-              }
-
-              for (const event of chunk.events) {
-                if (event.payload) {
-                  await upsertProjectedMediaAsset(tx, event.payload)
-                } else if (event.eventType === "PURGED") {
-                  const existing =
-                    existingById.get(event.assetId) ??
-                    (await tx.mediaAsset.findUnique?.({
-                      where: { id: event.assetId },
-                      select: {
-                        id: true,
-                        publicUrl: true,
-                        remoteVersion: true,
-                        status: true,
-                      },
-                    }))
-                  if (existing?.publicUrl && !existingById.has(event.assetId)) {
-                    await lockCanonicalUrlForProjection(tx, existing.publicUrl)
-                  }
-
-                  const txMedia = tx.mediaAsset as typeof tx.mediaAsset & {
-                    updateMany?: typeof tx.mediaAsset.updateMany
-                  }
-                  if (typeof txMedia.updateMany === "function") {
-                    await txMedia.updateMany({
-                      where: {
-                        id: event.assetId,
-                        remoteVersion: { lte: event.assetVersion },
-                      },
-                      data: {
-                        status: "DELETED",
-                        remoteVersion: event.assetVersion,
-                        deletedAt: new Date(event.createdAt),
-                        syncedAt: now,
-                      },
-                    })
-                    if (
-                      existing?.publicUrl &&
-                      existing.remoteVersion <= event.assetVersion
-                    ) {
-                      await resolveUnresolvedReferencesForAsset(
-                        tx,
-                        existing.id,
-                        existing.publicUrl
-                      )
-                    }
-                  } else if (
-                    existing &&
-                    existing.remoteVersion <= event.assetVersion
-                  ) {
-                    await tx.mediaAsset.update({
-                      where: { id: event.assetId },
-                      data: {
-                        status: "DELETED",
-                        remoteVersion: event.assetVersion,
-                        deletedAt: new Date(event.createdAt),
-                        syncedAt: now,
-                      },
-                    })
-                    if (existing.publicUrl) {
-                      await resolveUnresolvedReferencesForAsset(
-                        tx,
-                        existing.id,
-                        existing.publicUrl
-                      )
-                    }
-                  }
-                }
-              }
-
-              const candidateSeq = Math.max(cursor, chunk.targetSeq)
-              return advanceSyncCursorMonotonically(tx, candidateSeq, now)
-            },
-            { timeout: SYNC_TX_TIMEOUT_MS }
-          )
-          chunkCommitted = true
-          break
-        } catch (error) {
-          if (lockTimeoutMs !== undefined && isLockTimeoutError(error)) {
-            lockTimedOut = true
-            hasMore = true
-            break
-          }
-          if (
-            isRetryableTransactionConflict(error) &&
-            attempt < maxChunkAttempts - 1
-          ) {
-            continue
-          }
-          throw error
-        }
-      }
-      if (lockTimedOut || !chunkCommitted) {
+            return advanceSyncCursorMonotonically(tx, targetSeq, now)
+          },
+          { timeout: SYNC_TX_TIMEOUT_MS }
+        )
         break
+      } catch (error) {
+        if (isRetryableTransactionConflict(error) && attempt < maxAttempts - 1) {
+          continue
+        }
+        throw error
       }
-      cursor = Math.max(cursor, persistedSeq)
-      syncedEvents += chunk.events.length
     }
 
-    if (lockTimedOut) {
-      break
-    }
-
+    cursor = Math.max(cursor, persistedSeq)
+    syncedEvents += batch.events.length
     hasMore = batch.hasMore
     lastSyncedAt = now
 
@@ -816,94 +657,35 @@ async function runIncrementalSync(
     }
   }
 
-  // Step A: Best-effort global unresolved sweep with a short lock_timeout (150ms)
-  // so a concurrent transaction holding a lock on UnresolvedMediaReference can
-  // never stall interactive listMediaAssets calls.
+  // Best-effort sweep for any pending UnresolvedMediaReference rows
   try {
-    await prisma.$transaction(
-      async (tx) => {
-        const txRaw = tx as Prisma.TransactionClient & {
-          $executeRaw?: Prisma.TransactionClient["$executeRaw"]
-        }
-        if (typeof txRaw.$executeRaw === "function") {
-          await txRaw.$executeRaw(
-            Prisma.sql`SELECT set_config('lock_timeout', '150ms', true)`
-          )
-        }
-        await reconcilePendingUnresolvedReferences(tx)
-      },
-      { timeout: 2_000 }
-    )
+    await prisma.$transaction(async (tx) => {
+      await reconcilePendingUnresolvedReferences(tx)
+    })
   } catch {
-    // Non-fatal: per-event URL resolution and sync cursor already committed.
+    // Non-fatal housekeeping
   }
 
-  // Step B: Independent best-effort expired DELETING lease recovery using a
-  // short lock_timeout + FOR UPDATE SKIP LOCKED so a row-locked MediaAsset
-  // never stalls interactive listMediaAssets calls while unlocked expired
-  // leases still recover immediately.
+  // Best-effort recovery for stale DELETING leases older than 2 minutes
   try {
     const staleCutoff = new Date(Date.now() - REMOTE_DELETING_LEASE_MS)
-    await prisma.$transaction(
-      async (tx) => {
-        const txRaw = tx as Prisma.TransactionClient & {
-          $executeRaw?: Prisma.TransactionClient["$executeRaw"]
-        }
-        if (typeof txRaw.$executeRaw === "function") {
-          await txRaw.$executeRaw(
-            Prisma.sql`SELECT set_config('lock_timeout', '150ms', true)`
-          )
-          await txRaw.$executeRaw(
-            Prisma.sql`
-              UPDATE "MediaAsset"
-              SET "status" = CAST('DELETE_FAILED' AS "MediaAssetStatus"),
-                  "updatedAt" = NOW()
-              WHERE "id" IN (
-                SELECT "id"
-                FROM "MediaAsset"
-                WHERE "status" = CAST('DELETING' AS "MediaAssetStatus")
-                  AND "updatedAt" <= ${staleCutoff}
-                FOR UPDATE SKIP LOCKED
-              )
-            `
-          )
-          return
-        }
-        const txMedia = tx.mediaAsset as typeof tx.mediaAsset & {
-          updateMany?: typeof tx.mediaAsset.updateMany
-        }
-        if (typeof txMedia.updateMany === "function") {
-          await txMedia.updateMany({
-            where: {
-              status: "DELETING",
-              updatedAt: { lte: staleCutoff },
-            },
-            data: { status: "DELETE_FAILED" },
-          })
-        }
-      },
-      { timeout: 2_000 }
-    )
+    const prismaMedia = prisma.mediaAsset as typeof prisma.mediaAsset & {
+      updateMany?: typeof prisma.mediaAsset.updateMany
+    }
+    if (typeof prismaMedia.updateMany === "function") {
+      await prismaMedia.updateMany({
+        where: {
+          status: "DELETING",
+          updatedAt: { lte: staleCutoff },
+        },
+        data: { status: "DELETE_FAILED" },
+      })
+    }
   } catch {
-    // Non-fatal housekeeping.
+    // Non-fatal housekeeping
   }
 
-  // Step C: Strictly time-bounded non-blocking background cleanup so interactive
-  // listMediaAssets / sync calls always stay well under 1s while steadily draining
-  // deleted-asset references across subsequent calls.
-  await reconcilePendingDeletedAssetCleanups({
-    maxAssets: 3,
-    maxDurationMs: 800,
-    maxBatchesPerAsset: 1,
-    batchSize: 10,
-  })
-
-  // Record completion timestamp AFTER cleanup finishes (only when no event
-  // chunk aborted on lock_timeout, so unlocked follow-up requests resume
-  // immediately without waiting for the 5s throttle).
-  if (!lockTimedOut) {
-    lastAutoSyncCompletedAt = Date.now()
-  }
+  lastAutoSyncCompletedAt = Date.now()
   return {
     skipped: false,
     syncedEvents,
@@ -916,7 +698,6 @@ async function runIncrementalSync(
 export async function syncRemoteMediaChanges(options?: {
   force?: boolean
   maxPages?: number
-  lockTimeoutMs?: number
 }): Promise<SyncRemoteMediaResult> {
   if (getMediaBackendMode() !== "remote") {
     return {
@@ -930,41 +711,9 @@ export async function syncRemoteMediaChanges(options?: {
 
   const force = options?.force === true
   const maxPages = Math.min(50, Math.max(1, options?.maxPages ?? 20))
-  const lockTimeoutMs = options?.lockTimeoutMs
 
   if (inFlightSync) {
-    if (lockTimeoutMs === undefined) {
-      return inFlightSync
-    }
-    const waitMs = Math.max(50, lockTimeoutMs)
-    const TIMEOUT_SENTINEL = Symbol("sync-wait-timeout")
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const raced = await Promise.race([
-      inFlightSync,
-      new Promise<typeof TIMEOUT_SENTINEL>((resolve) => {
-        timer = setTimeout(() => resolve(TIMEOUT_SENTINEL), waitMs)
-      }),
-    ]).finally(() => {
-      if (timer !== undefined) clearTimeout(timer)
-    })
-
-    if (raced !== TIMEOUT_SENTINEL) {
-      return raced
-    }
-
-    // Short-budget caller (e.g. interactive listMediaAssets) returns existing
-    // local projection immediately while the in-flight manual sync continues
-    // independently to advance the cursor.
-    const state = await prisma.mediaSyncState.findUnique({
-      where: { id: SYNC_STATE_ID },
-    })
-    return {
-      skipped: true,
-      syncedEvents: 0,
-      lastSeq: state?.lastSeq ?? 0,
-      hasMore: true,
-      lastSyncedAt: state?.lastSyncedAt ? state.lastSyncedAt.toISOString() : null,
-    }
+    return inFlightSync
   }
 
   if (!force && Date.now() - lastAutoSyncCompletedAt < AUTO_SYNC_MIN_INTERVAL_MS) {
@@ -980,7 +729,7 @@ export async function syncRemoteMediaChanges(options?: {
     }
   }
 
-  const task = runIncrementalSync(maxPages, lockTimeoutMs).finally(() => {
+  const task = runIncrementalSync(maxPages).finally(() => {
     if (inFlightSync === task) {
       inFlightSync = null
     }

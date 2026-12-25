@@ -23,15 +23,6 @@ import { prisma } from "@/lib/prisma"
 import { invalidatePublicPages } from "@/server/public-page-cache"
 import { canonicalizeAssetUrl } from "@/lib/media/reference-sync"
 import {
-  decodeHtmlCharacterReferences,
-  extractFallbackImageReferencesDetailed,
-  extractImageReferencesDetailed,
-  mayContainImageSyntax,
-  stripExcludedCodeRanges,
-  uncertainPatternMatchesCanonicalUrl,
-  type UncertainUrlPattern,
-} from "@/lib/media/references"
-import {
   articleForMediaSelect,
   buildArticleRewrites,
   finalizeRemotePurgedAsset,
@@ -185,7 +176,7 @@ export async function listMediaAssets(
 
   if (backend === "remote") {
     try {
-      const syncResult = await syncRemoteMediaChanges({ lockTimeoutMs: 150 })
+      const syncResult = await syncRemoteMediaChanges()
       lastSyncedAt = syncResult.lastSyncedAt
     } catch (error) {
       const normalized = normalizeMediaServiceError(error)
@@ -528,169 +519,28 @@ async function runWithConflictRetry<T>(
   throw new Error("MEDIA_REQUEST_FAILED")
 }
 
-const MAX_INCOMPLETE_DRAFT_CACHE_ENTRIES = 500
-const incompleteDraftMdxCache = new Map<
-  string,
-  {
-    coverCanonical: string | null
-    exactCanonicals: Set<string>
-    uncertainPatterns: UncertainUrlPattern[]
-  }
->()
-
-function yieldToEventLoop(): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, 0)
-  })
-}
-
+/**
+ * Simple conservative guard for drafts whose MDX failed to parse
+ * (`mediaReferencesIncomplete = true`): blocks permanent deletion if the cover
+ * matches or the raw draft text mentions the canonical URL (intentionally
+ * accepting false positives on code snippets until the draft is fixed).
+ */
 function incompleteDraftReferencesUrl(
-  incomplete: { id?: string; version?: string; content: string; cover: string | null },
+  draft: { content: string; cover: string | null },
   canonicalUrl: string
 ): boolean {
-  const coverCanonical =
-    incomplete.cover !== null
-      ? canonicalizeAssetUrl(decodeHtmlCharacterReferences(incomplete.cover))
-      : null
-  if (coverCanonical !== null && coverCanonical === canonicalUrl) {
+  if (
+    draft.cover !== null &&
+    canonicalizeAssetUrl(draft.cover) === canonicalUrl
+  ) {
     return true
   }
-
-  const cacheKey =
-    typeof incomplete.id === "string" &&
-    typeof incomplete.version === "string" &&
-    incomplete.version.length > 0
-      ? `${incomplete.id}:${incomplete.version}`
-      : null
-
-  if (cacheKey) {
-    const cached = incompleteDraftMdxCache.get(cacheKey)
-    if (cached) {
-      if (cached.coverCanonical === canonicalUrl) return true
-      if (cached.exactCanonicals.has(canonicalUrl)) return true
-      return cached.uncertainPatterns.some((pattern) =>
-        uncertainPatternMatchesCanonicalUrl(pattern, canonicalUrl)
-      )
-    }
-  }
-
-  if (mayContainImageSyntax(incomplete.content)) {
-    // First try full MDX parsing: `mediaReferencesIncomplete` is also set on
-    // syntactically valid MDX containing truncated or dynamic image expressions
-    // (e.g. `<img src={...} />`, `<MdxBodyImage />`, `{< img ... />}`).
-    try {
-      const detailed = extractImageReferencesDetailed(incomplete.content)
-      const exactCanonicals = new Set(
-        detailed.references
-          .map((ref) => canonicalizeAssetUrl(ref.url))
-          .filter(Boolean)
-      )
-      if (cacheKey) {
-        if (incompleteDraftMdxCache.size >= MAX_INCOMPLETE_DRAFT_CACHE_ENTRIES) {
-          const oldestKey = incompleteDraftMdxCache.keys().next().value
-          if (oldestKey !== undefined) {
-            incompleteDraftMdxCache.delete(oldestKey)
-          }
-        }
-        incompleteDraftMdxCache.set(cacheKey, {
-          coverCanonical,
-          exactCanonicals,
-          uncertainPatterns: detailed.uncertainPatterns,
-        })
-      }
-      if (exactCanonicals.has(canonicalUrl)) {
-        return true
-      }
-      return detailed.uncertainPatterns.some((pattern) =>
-        uncertainPatternMatchesCanonicalUrl(pattern, canonicalUrl)
-      )
-    } catch {
-      // Fall through to broken-draft fallback checks below.
-    }
-  }
-
-  // Cheap O(N) substring pre-filter before running code-range stripping so
-  // hundreds of unrelated incomplete drafts never stall the MediaAsset write lock.
-  const mayMatchRaw = incomplete.content.includes(canonicalUrl)
-  const mayMatchDecoded =
-    !mayMatchRaw &&
-    (incomplete.content.includes("&") || incomplete.content.includes("\\")) &&
-    decodeHtmlCharacterReferences(incomplete.content).includes(canonicalUrl)
-
-  if (mayMatchRaw || mayMatchDecoded) {
-    const nonCodeContent = stripExcludedCodeRanges(incomplete.content)
-    if (
-      nonCodeContent.includes(canonicalUrl) ||
-      decodeHtmlCharacterReferences(nonCodeContent).includes(canonicalUrl)
-    ) {
-      return true
-    }
-  }
-
-  // Evaluate broken-draft image tags / expressions (including `<MdxBodyImage>`,
-  // `< img`, `srcSet`, static concatenation, template interpolation, and
-  // unparseable image tags) via the unified fallback analyzer.
-  if (mayContainImageSyntax(incomplete.content)) {
-    const fallback = extractFallbackImageReferencesDetailed(incomplete.content)
-    for (const ref of fallback.references) {
-      if (canonicalizeAssetUrl(ref.url) === canonicalUrl) {
-        return true
-      }
-    }
-    if (
-      fallback.uncertainPatterns.some((pattern) =>
-        uncertainPatternMatchesCanonicalUrl(pattern, canonicalUrl)
-      )
-    ) {
-      return true
-    }
-  }
-
-  return false
+  return draft.content.toLowerCase().includes(canonicalUrl.toLowerCase())
 }
 
-/**
- * Pre-scans all `mediaReferencesIncomplete` drafts OUTSIDE any DB lock,
- * yielding the Node.js event loop between drafts so concurrent same-process
- * article saves & timers are never starved, and caching parsed valid-MDX draft
- * summaries by `(id, version)`.
- * Returns a map of `articleId -> version` already verified safe for `canonicalUrl`.
- */
-async function precheckIncompleteDraftsOutsideLock(
-  canonicalUrl: string,
-  errorCode: string
-): Promise<Map<string, string>> {
-  const verifiedVersions = new Map<string, string>()
-  const drafts = await prisma.article.findMany({
-    where: { mediaReferencesIncomplete: true },
-    select: { id: true, version: true, content: true, cover: true },
-  })
-  const list = drafts ?? []
-  for (let i = 0; i < list.length; i += 1) {
-    if (i > 0) {
-      await yieldToEventLoop()
-    }
-    const draft = list[i]!
-    if (incompleteDraftReferencesUrl(draft, canonicalUrl)) {
-      throw new Error(errorCode)
-    }
-    if (typeof draft.version === "string" && draft.version.length > 0) {
-      verifiedVersions.set(draft.id, draft.version)
-    }
-  }
-  return verifiedVersions
-}
-
-/**
- * Inside the claim transaction (holding exclusive `media-incomplete-draft-guard`),
- * fetches only `(id, version)` for incomplete drafts, skips versions already
- * verified outside the lock, and parses ONLY drafts created or edited since the
- * pre-check — completing in <1 ms under normal operation!
- */
-async function verifyIncompleteDraftsUnderLock(
+async function assertNoBlockingIncompleteDrafts(
   tx: Prisma.TransactionClient,
   canonicalUrl: string,
-  verifiedVersions: Map<string, string>,
   errorCode: string
 ): Promise<void> {
   const txOptional = tx as Prisma.TransactionClient & {
@@ -698,49 +548,11 @@ async function verifyIncompleteDraftsUnderLock(
   }
   if (!txOptional.article?.findMany) return
 
-  const currentIncomplete = await txOptional.article.findMany({
+  const incompleteDrafts = await txOptional.article.findMany({
     where: { mediaReferencesIncomplete: true },
-    select: { id: true, version: true },
+    select: { id: true, content: true, cover: true },
   })
-  if (!Array.isArray(currentIncomplete) || currentIncomplete.length === 0) {
-    return
-  }
-
-  const changedOrNewIds: string[] = []
-  for (const row of currentIncomplete) {
-    const maybeInline = row as {
-      id: string
-      version?: string
-      content?: string
-      cover?: string | null
-    }
-    if (
-      typeof maybeInline.version === "string" &&
-      verifiedVersions.get(maybeInline.id) === maybeInline.version
-    ) {
-      continue
-    }
-    if (typeof maybeInline.content === "string") {
-      if (
-        incompleteDraftReferencesUrl(
-          { content: maybeInline.content, cover: maybeInline.cover ?? null },
-          canonicalUrl
-        )
-      ) {
-        throw new Error(errorCode)
-      }
-      continue
-    }
-    changedOrNewIds.push(maybeInline.id)
-  }
-
-  if (changedOrNewIds.length === 0) return
-
-  const changedDrafts = await txOptional.article.findMany({
-    where: { id: { in: changedOrNewIds } },
-    select: { id: true, version: true, content: true, cover: true },
-  })
-  for (const draft of changedDrafts ?? []) {
+  for (const draft of incompleteDrafts ?? []) {
     if (incompleteDraftReferencesUrl(draft, canonicalUrl)) {
       throw new Error(errorCode)
     }
@@ -829,8 +641,7 @@ export async function deleteMediaAsset(
       throw new Error("MEDIA_ASSET_NOT_AVAILABLE")
     }
 
-    // 2. Project authoritative remote state locally (which also resolves pending
-    //    UnresolvedMediaReference rows for this URL under advisory URL lock).
+    // 2. Project authoritative remote state locally.
     const projectedAsset = await runWithConflictRetry(() =>
       prisma.$transaction(async (tx) =>
         upsertProjectedMediaAsset(tx, remoteAsset)
@@ -840,8 +651,6 @@ export async function deleteMediaAsset(
       throw new Error("MEDIA_ASSET_NOT_FOUND")
     }
 
-    // Abort BEFORE touching any article if local projection already moved ahead
-    // (e.g. RESTORED v+1 or DELETED arrived concurrently) or has an active DELETING lease.
     const claimNow = new Date()
     const staleCutoff = new Date(claimNow.getTime() - REMOTE_DELETING_LEASE_MS)
     if (projectedAsset.status === "DELETED") {
@@ -869,7 +678,7 @@ export async function deleteMediaAsset(
       throw new Error("MEDIA_ASSET_NOT_AVAILABLE")
     }
 
-    // 3. Validate all linked articles can be rewritten BEFORE locking or calling Worker.
+    // 3. Validate all linked articles can be rewritten BEFORE claiming or calling Worker.
     const linkedArticles = await prisma.article.findMany({
       where: {
         mediaReferences: {
@@ -890,35 +699,15 @@ export async function deleteMediaAsset(
       ? [canonicalUrl]
       : [canonicalUrl, `${canonicalUrl}/`]
 
-    // Pre-scan incomplete drafts BEFORE taking the exclusive advisory lock so
-    // heavy drafts never stall unrelated concurrent article saves.
-    const verifiedIncompleteVersions =
-      await precheckIncompleteDraftsOutsideLock(
-        canonicalUrl,
-        "MEDIA_REFERENCE_REWRITE_FAILED"
-      )
-
-    // 4. Lock-first protocol: atomically claim local projection -> DELETING bound to
-    //    remoteAsset.version (excluding ACTIVE and non-expired DELETING leases,
-    //    serializing against article saves taking FOR SHARE), verify no concurrent
-    //    references or incomplete drafts mention this URL, WITHOUT modifying articles yet!
-    //    Articles are ONLY rewritten AFTER Worker authoritatively confirms DELETED,
-    //    so 401/403/409 rejections, dropped connections after restore, and concurrent
-    //    purges of sibling images can NEVER leave articles partially emptied!
+    // 4. Lock-first protocol: claim local projection -> DELETING bound to
+    //    remoteAsset.version, verify references & incomplete drafts, WITHOUT
+    //    modifying articles until Worker confirms DELETED.
     const claimTime = new Date()
     const claimStaleCutoff = new Date(
       claimTime.getTime() - REMOTE_DELETING_LEASE_MS
     )
 
     await prisma.$transaction(async (tx) => {
-      const txRaw = tx as Prisma.TransactionClient & {
-        $executeRaw?: Prisma.TransactionClient["$executeRaw"]
-      }
-      if (typeof txRaw.$executeRaw === "function") {
-        await txRaw.$executeRaw(
-          Prisma.sql`SELECT pg_advisory_xact_lock(hashtext('media-incomplete-draft-guard'))`
-        )
-      }
       const txMedia = tx.mediaAsset as typeof tx.mediaAsset & {
         updateMany?: typeof tx.mediaAsset.updateMany
       }
@@ -995,15 +784,14 @@ export async function deleteMediaAsset(
         }
       }
 
-      await verifyIncompleteDraftsUnderLock(
+      await assertNoBlockingIncompleteDrafts(
         tx,
         canonicalUrl,
-        verifiedIncompleteVersions,
         "MEDIA_REFERENCE_REWRITE_FAILED"
       )
     })
 
-    // 5. Execute guarded remote purge with expectedVersion BEFORE touching articles!
+    // 5. Execute guarded remote purge with expectedVersion BEFORE touching articles.
     let purgeRes: {
       assetId: string
       status: "DELETED"
@@ -1061,7 +849,7 @@ export async function deleteMediaAsset(
       }
     }
 
-    // 6. Worker confirmed DELETED: rewrite linked articles with CAS retries and mark DELETED tombstone.
+    // 6. Worker confirmed DELETED: rewrite linked articles and mark DELETED tombstone.
     return finalizeRemotePurgedAsset({
       id,
       asset: projectedAsset,
@@ -1104,11 +892,6 @@ export async function deleteMediaAsset(
       data: { status: "DELETING" },
     })
 
-    // Guard against new article references created concurrently after the initial read.
-    // Because syncArticleMediaReferences locks MediaAsset FOR SHARE before reading status
-    // and inserting ArticleMediaReference, and the UPDATE above acquires an exclusive row
-    // lock on MediaAsset, any article save that read ACTIVE before this UPDATE has already
-    // committed its ArticleMediaReference and is guaranteed visible here.
     const txWithOptionalFind = tx as Prisma.TransactionClient & {
       articleMediaReference?: Prisma.TransactionClient["articleMediaReference"]
       unresolvedMediaReference?: Prisma.TransactionClient["unresolvedMediaReference"]
@@ -1216,8 +999,6 @@ export async function retryMediaAssetDeletion(
   const backend = getMediaBackendMode()
 
   if (backend === "remote") {
-    // Validate remote service configuration BEFORE touching local state so
-    // misconfiguration never leaves a row stuck in DELETING.
     const client = getRemoteMediaClient()
 
     const asset = await prisma.mediaAsset.findUnique({
@@ -1233,9 +1014,6 @@ export async function retryMediaAssetDeletion(
       : [canonicalUrl, `${canonicalUrl}/`]
 
     if (asset.status === "DELETED") {
-      // Check pending resolved/unresolved references AND perform cleanup inside
-      // ONE locked transaction snapshot so a concurrent reference conversion
-      // between two separate count queries can never trigger a false 409.
       return finalizeRemotePurgedAsset({
         id,
         asset,
@@ -1255,8 +1033,6 @@ export async function retryMediaAssetDeletion(
       throw new Error("MEDIA_ASSET_NOT_RETRYABLE")
     }
 
-    // Fetch authoritative remote state BEFORE claiming DELETING, and bind
-    // the exact remote version inside ONE claim transaction!
     let remoteAsset
     try {
       remoteAsset = await client.getAsset(id)
@@ -1295,9 +1071,6 @@ export async function retryMediaAssetDeletion(
       throw new Error("MEDIA_ASSET_NOT_RETRYABLE")
     }
 
-    // If remote version advanced since the failed purge (e.g. renamed/re-trashed
-    // while in flight), project it and abort this blind retry so the caller runs
-    // full purge validation against the new version!
     if (remoteAsset.version !== asset.remoteVersion) {
       await runWithConflictRetry(() =>
         prisma.$transaction(async (tx) => {
@@ -1307,7 +1080,6 @@ export async function retryMediaAssetDeletion(
       throw new Error("MEDIA_ASSET_VERSION_CONFLICT")
     }
 
-    // Validate all linked articles are still cleanly rewritable before claiming & purging.
     const linkedArticles = await prisma.article.findMany({
       where: {
         mediaReferences: {
@@ -1324,29 +1096,12 @@ export async function retryMediaAssetDeletion(
       linkedArticles.map((a) => [a.id, a.version])
     )
 
-    const verifiedIncompleteVersions =
-      await precheckIncompleteDraftsOutsideLock(
-        canonicalUrl,
-        "MEDIA_ASSET_IN_USE"
-      )
-
     const claimTime = new Date()
     const claimStaleCutoff = new Date(
       claimTime.getTime() - REMOTE_DELETING_LEASE_MS
     )
 
-    // Atomic transaction: lock & claim (DELETE_FAILED or expired DELETING at exact
-    // remoteVersion) -> DELETING first, THEN verify no unexpected references /
-    // unresolved / incomplete drafts appeared while holding the exclusive row lock!
     await prisma.$transaction(async (tx) => {
-      const txRaw = tx as Prisma.TransactionClient & {
-        $executeRaw?: Prisma.TransactionClient["$executeRaw"]
-      }
-      if (typeof txRaw.$executeRaw === "function") {
-        await txRaw.$executeRaw(
-          Prisma.sql`SELECT pg_advisory_xact_lock(hashtext('media-incomplete-draft-guard'))`
-        )
-      }
       const txMedia = tx.mediaAsset as typeof tx.mediaAsset & {
         updateMany?: typeof tx.mediaAsset.updateMany
       }
@@ -1419,10 +1174,9 @@ export async function retryMediaAssetDeletion(
         }
       }
 
-      await verifyIncompleteDraftsUnderLock(
+      await assertNoBlockingIncompleteDrafts(
         tx,
         canonicalUrl,
-        verifiedIncompleteVersions,
         "MEDIA_ASSET_IN_USE"
       )
     })

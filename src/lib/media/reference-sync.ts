@@ -2,12 +2,10 @@ import { Prisma, type Article, type MediaAssetStatus } from "@prisma/client"
 
 import {
   canonicalizeReferenceUrl,
-  extractFallbackImageReferencesDetailed,
-  extractImageReferencesDetailed,
+  extractFallbackImageReferences,
+  extractImageReferences,
   mayContainImageSyntax,
   normalizeReferenceUrl,
-  uncertainPatternMatchesCanonicalUrl,
-  type UncertainUrlPattern,
 } from "@/lib/media/references"
 
 export type ArticleUrlReferenceCount = {
@@ -18,7 +16,6 @@ export type ArticleUrlReferenceCount = {
 export type CollectedArticleReferences = {
   refsByUrl: Map<string, ArticleUrlReferenceCount>
   parseFailed: boolean
-  uncertainPatterns: UncertainUrlPattern[]
 }
 
 const BLOCKED_REFERENCE_STATUSES = new Set<MediaAssetStatus>([
@@ -41,16 +38,10 @@ export function collectArticleMediaUrlReferencesDetailed(
 ): CollectedArticleReferences {
   const refsByUrl = new Map<string, ArticleUrlReferenceCount>()
   let parseFailed = false
-  let uncertainPatterns: UncertainUrlPattern[] = []
 
   if (mayContainImageSyntax(content)) {
     try {
-      const detailed = extractImageReferencesDetailed(content)
-      if (detailed.hasDynamicImgSrc) {
-        parseFailed = true
-        uncertainPatterns = detailed.uncertainPatterns
-      }
-      for (const reference of detailed.references) {
+      for (const reference of extractImageReferences(content)) {
         const canonicalUrl = canonicalizeAssetUrl(reference.url)
         if (!canonicalUrl) {
           continue
@@ -68,17 +59,15 @@ export function collectArticleMediaUrlReferencesDetailed(
       }
     } catch {
       // Allow draft/in-progress MDX or raw non-self-closing HTML `<img src="...">`
-      // to save without failing, while flagging parseFailed AND extracting fallback
-      // image URLs + conservative uncertain patterns so newly added images are
-      // still tracked and protected from deletion.
+      // to save without failing, while flagging mediaReferencesIncomplete and
+      // extracting standard Markdown/HTML fallback URLs.
       parseFailed = true
-      const fallback = extractFallbackImageReferencesDetailed(content)
-      uncertainPatterns = fallback.uncertainPatterns
-      for (const reference of fallback.references) {
+      for (const reference of extractFallbackImageReferences(content)) {
         const canonicalUrl = canonicalizeAssetUrl(reference.url)
         if (!canonicalUrl) {
           continue
         }
+
         const existing = refsByUrl.get(canonicalUrl)
         if (existing) {
           existing.contentReferenceCount += reference.count
@@ -107,7 +96,7 @@ export function collectArticleMediaUrlReferencesDetailed(
     }
   }
 
-  return { refsByUrl, parseFailed, uncertainPatterns }
+  return { refsByUrl, parseFailed }
 }
 
 export function collectArticleMediaUrlReferences(
@@ -143,10 +132,8 @@ async function lockAndFindMatchedAssets(
     $queryRaw?: Prisma.TransactionClient["$queryRaw"]
   }
 
-  // Acquire PostgreSQL FOR SHARE row locks in deterministic ID order so article saves
-  // serialize cleanly against concurrent deleteMediaAsset (which takes FOR UPDATE /
-  // FOR NO KEY UPDATE when transitioning MediaAsset.status -> DELETING), while
-  // allowing multiple concurrent article saves referencing the same asset to proceed.
+  // Acquire PostgreSQL FOR SHARE row locks in deterministic ID order so article
+  // saves serialize cleanly against MediaAsset -> DELETING transitions.
   if (typeof txWithRaw.$queryRaw === "function") {
     return txWithRaw.$queryRaw<LockedMediaAssetRow[]>(
       Prisma.sql`
@@ -171,28 +158,6 @@ async function lockAndFindMatchedAssets(
   })
 }
 
-async function lockUnresolvedUrls(
-  tx: Prisma.TransactionClient,
-  canonicalUrls: string[]
-): Promise<boolean> {
-  if (canonicalUrls.length === 0) return false
-  const txWithRaw = tx as Prisma.TransactionClient & {
-    $executeRaw?: Prisma.TransactionClient["$executeRaw"]
-  }
-  if (typeof txWithRaw.$executeRaw !== "function") return false
-
-  // Acquire transaction-scoped advisory locks in deterministic sorted order so
-  // concurrent UnresolvedMediaReference insert and upsertProjectedMediaAsset
-  // cannot miss each other.
-  const sorted = [...new Set(canonicalUrls)].sort()
-  for (const url of sorted) {
-    await txWithRaw.$executeRaw(
-      Prisma.sql`SELECT pg_advisory_xact_lock(hashtext('media-url:' || ${url}))`
-    )
-  }
-  return true
-}
-
 export async function syncArticleMediaReferences(
   tx: Prisma.TransactionClient,
   article: Pick<Article, "id" | "content" | "cover"> & {
@@ -200,28 +165,15 @@ export async function syncArticleMediaReferences(
   },
   precomputed?: CollectedArticleReferences
 ): Promise<void> {
-  const { refsByUrl, parseFailed, uncertainPatterns } =
+  const { refsByUrl, parseFailed } =
     precomputed ??
     collectArticleMediaUrlReferencesDetailed(article.content, article.cover)
 
   const txWithOptionalModels = tx as Prisma.TransactionClient & {
     unresolvedMediaReference?: Prisma.TransactionClient["unresolvedMediaReference"]
     article?: Prisma.TransactionClient["article"]
-    $executeRaw?: Prisma.TransactionClient["$executeRaw"]
   }
 
-  // Serialize incomplete / uncertain-expression article saves against
-  // deleteMediaAsset / retryMediaAssetDeletion claim transactions (which take
-  // the exclusive 'media-incomplete-draft-guard' advisory lock) to prevent
-  // READ COMMITTED write-skew between marking mediaReferencesIncomplete and
-  // transitioning MediaAsset -> DELETING.
-  if (parseFailed && typeof txWithOptionalModels.$executeRaw === "function") {
-    await txWithOptionalModels.$executeRaw(
-      Prisma.sql`SELECT pg_advisory_xact_lock_shared(hashtext('media-incomplete-draft-guard'))`
-    )
-  }
-
-  // Update mediaReferencesIncomplete flag only if caller hasn't already persisted it.
   if (parseFailed) {
     if (
       article.mediaReferencesIncomplete !== true &&
@@ -242,32 +194,6 @@ export async function syncArticleMediaReferences(
     })
   }
 
-  // Acquire ALL URL advisory locks FIRST (for both existing unresolved refs of
-  // this article and newly referenced URLs), then lock MediaAsset rows FOR SHARE,
-  // THEN delete UnresolvedMediaReference -> ArticleMediaReference.
-  // This matches the EXACT global lock order of upsertProjectedMediaAsset and
-  // finalizeRemotePurgedAsset: (1) URL advisory lock -> (2) MediaAsset -> (3) Unresolved -> (4) Resolved,
-  // eliminating 40P01 deadlocks regardless of whether edit or projection starts first!
-  const existingUnresolvedUrls: string[] = []
-  if (!parseFailed && txWithOptionalModels.unresolvedMediaReference?.findMany) {
-    const existingUnresolved =
-      await txWithOptionalModels.unresolvedMediaReference.findMany({
-        where: { articleId: article.id },
-        select: { publicUrl: true },
-      })
-    for (const row of existingUnresolved ?? []) {
-      const canonical = canonicalizeAssetUrl(row.publicUrl)
-      if (canonical) {
-        existingUnresolvedUrls.push(canonical)
-      }
-    }
-  }
-
-  const allUrlsToLock = [...new Set([...existingUnresolvedUrls, ...refsByUrl.keys()])]
-  if (allUrlsToLock.length > 0) {
-    await lockUnresolvedUrls(tx, allUrlsToLock)
-  }
-
   const candidateUrls = buildCandidatePublicUrls(refsByUrl.keys())
   const matchedAssets = await lockAndFindMatchedAssets(tx, candidateUrls)
 
@@ -277,38 +203,6 @@ export async function syncArticleMediaReferences(
     }
   }
 
-  // Conservative write-time protection: if this article contains an uncertain /
-  // truncated / dynamic image expression that could resolve to a currently
-  // DELETING / DELETE_FAILED / DELETED managed asset, reject saving it!
-  if (
-    uncertainPatterns.length > 0 &&
-    typeof tx.mediaAsset?.findMany === "function"
-  ) {
-    const blockedAssets = await tx.mediaAsset.findMany({
-      where: {
-        status: { in: ["DELETING", "DELETE_FAILED", "DELETED"] },
-      },
-      select: {
-        id: true,
-        publicUrl: true,
-        status: true,
-      },
-    })
-    for (const blocked of blockedAssets ?? []) {
-      const canonicalBlocked = canonicalizeAssetUrl(blocked.publicUrl)
-      if (
-        canonicalBlocked &&
-        uncertainPatterns.some((pattern) =>
-          uncertainPatternMatchesCanonicalUrl(pattern, canonicalBlocked)
-        )
-      ) {
-        throw new Error("MEDIA_ASSET_DELETING")
-      }
-    }
-  }
-
-  // Now that URL locks & MediaAsset FOR SHARE locks are held in canonical global
-  // order, safely replace UnresolvedMediaReference -> ArticleMediaReference.
   if (!parseFailed) {
     if (txWithOptionalModels.unresolvedMediaReference?.deleteMany) {
       await txWithOptionalModels.unresolvedMediaReference.deleteMany({
