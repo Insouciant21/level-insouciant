@@ -1243,17 +1243,17 @@ describe("media worker core", () => {
     expect(fetched.width).toBe(640)
     expect(fetched.height).toBe(480)
 
-    // CDN purge includes thumb & display presets when IMAGE_TRANSFORMS_ENABLED=true
+    // Cloudflare purges all `/cdn-cgi/image/...` variants automatically when the original URL is purged
     const capturedPayloads: Array<{ files: string[] }> = []
     const okFetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
-      capturedPayloads.push(JSON.parse(String(init?.body ?? "{}")) as { files: string[] })
+      capturedPayloads.push(
+        JSON.parse(String(init?.body ?? "{}")) as { files: string[] }
+      )
       return new Response(JSON.stringify({ success: true }), { status: 200 })
     }) as typeof globalThis.fetch
 
     const txEnv = {
       DB: env.DB,
-      PUBLIC_BASE_URL: "https://pic.moeblue.top",
-      IMAGE_TRANSFORMS_ENABLED: "true",
       CF_ZONE_ID: "cddd6b1e1b1cbcda1f531beaacdb9dd7",
       CF_CACHE_PURGE_TOKEN: "cf-test-token",
     }
@@ -1263,19 +1263,6 @@ describe("media worker core", () => {
         fetch: okFetch,
       })
     ).toBe(true)
-    expect(capturedPayloads[0]?.files).toEqual([
-      pngUrl,
-      "https://pic.moeblue.top/cdn-cgi/image/width=400,fit=scale-down,format=auto,quality=80,onerror=redirect/media/2026/12/dims.png",
-      "https://pic.moeblue.top/cdn-cgi/image/width=1440,fit=scale-down,format=auto,quality=84,onerror=redirect/media/2026/12/dims.png",
-    ])
-
-    // Animated GIF only purges original URL
-    const gifUrl = "https://pic.moeblue.top/media/2026/12/anim.gif"
-    expect(
-      await purgeCdnCacheUrlWithRetryQueue(txEnv, gifUrl, new Date(), {
-        fetch: okFetch,
-      })
-    ).toBe(true)
-    expect(capturedPayloads[1]?.files).toEqual([gifUrl])
+    expect(capturedPayloads[0]?.files).toEqual([pngUrl])
   })
 })

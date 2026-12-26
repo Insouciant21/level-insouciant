@@ -15,10 +15,6 @@ export const IMAGE_TRANSFORM_PRESETS = {
 
 export type ImageTransformPreset = keyof typeof IMAGE_TRANSFORM_PRESETS
 
-export const IMAGE_TRANSFORM_PRESET_NAMES = Object.keys(
-  IMAGE_TRANSFORM_PRESETS
-) as readonly ImageTransformPreset[]
-
 const NON_TRANSFORMABLE_EXTENSIONS = /\.(?:gif|svg)$/i
 
 function normalizeBasePrefix(publicBaseUrl: string): {
@@ -56,8 +52,13 @@ export function isTransformableImageUrl(
     return false
   }
 
-  // Never double-wrap already transformed URLs
-  if (parsed.pathname.startsWith("/cdn-cgi/image/")) {
+  // Never double-wrap already transformed URLs or allow path segments that
+  // Cloudflare Image Transformations could interpret as an absolute/scheme URL
+  if (
+    parsed.pathname.startsWith("/cdn-cgi/image/") ||
+    parsed.pathname.startsWith("//") ||
+    /^\/+[a-z][a-z0-9+.-]*:/i.test(parsed.pathname)
+  ) {
     return false
   }
 
@@ -115,48 +116,4 @@ export function buildTransformedImageUrl(
     ? parsed.pathname
     : `/${parsed.pathname}`
   return `${parsed.origin}/cdn-cgi/image/${presetParams}${normalizedPath}${parsed.search}`
-}
-
-/**
- * Computes all Cloudflare CDN URLs to purge when an asset is permanently deleted:
- * always includes the lossless original URL, and optionally includes every locked
- * preset transformation URL.
- */
-export function buildCdnPurgeUrls(
-  publicUrl: string,
-  options?: {
-    includeTransforms?: boolean
-    publicBaseUrl?: string | null
-  }
-): string[] {
-  const urls: string[] = []
-  let normalizedOriginal: string
-  try {
-    const parsed = new URL(publicUrl)
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-      return []
-    }
-    normalizedOriginal = parsed.toString()
-  } catch {
-    return []
-  }
-
-  urls.push(normalizedOriginal)
-
-  if (
-    options?.includeTransforms &&
-    isTransformableImageUrl(normalizedOriginal, options.publicBaseUrl)
-  ) {
-    for (const preset of IMAGE_TRANSFORM_PRESET_NAMES) {
-      const transformed = buildTransformedImageUrl(normalizedOriginal, preset, {
-        enabled: true,
-        publicBaseUrl: options.publicBaseUrl,
-      })
-      if (transformed !== normalizedOriginal && !urls.includes(transformed)) {
-        urls.push(transformed)
-      }
-    }
-  }
-
-  return urls
 }

@@ -177,12 +177,20 @@ describe("parseImageDimensions", () => {
     ).toEqual({ width: 4032, height: 3024 })
   })
 
-  it("returns null safely on truncated or invalid buffers", () => {
+  it("returns null safely on truncated, mismatched, or invalid buffers", () => {
     expect(parseImageDimensions(new Uint8Array(0))).toBeNull()
     expect(parseImageDimensions(makePng(100, 100).subarray(0, 16))).toBeNull()
     expect(parseImageDimensions(makePng(0, 100))).toBeNull()
     expect(
       parseImageDimensions(new Uint8Array([0xff, 0xd8, 0xff, 0xe1, 0x00, 0x01]))
     ).toBeNull()
+    // Arbitrary text with an explicit expectedMime must still fail signature check
+    expect(
+      parseImageDimensions(
+        new TextEncoder().encode("not a gif image at all"),
+        "image/gif"
+      )
+    ).toBeNull()
+    expect(parseImageDimensions(makePng(100, 100), "image/gif")).toBeNull()
   })
 })

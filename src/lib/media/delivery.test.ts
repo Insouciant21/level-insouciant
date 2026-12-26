@@ -32,9 +32,9 @@ afterEach(() => {
 
 describe("blog media delivery", () => {
   it("stays disabled by default and when no public base URL is configured", () => {
-    delete process.env.MEDIA_TRANSFORM_ENABLED
-    delete process.env.MEDIA_PUBLIC_BASE_URL
-    delete process.env.R2_PUBLIC_BASE_URL
+    for (const key of ENV_KEYS) {
+      delete process.env[key]
+    }
     expect(getBlogMediaTransformConfig()).toEqual({
       enabled: false,
       publicBaseUrl: null,

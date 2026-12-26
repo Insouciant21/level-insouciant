@@ -1,6 +1,4 @@
-import { buildCdnPurgeUrls } from "@level-insouciant/media-client"
-
-import { isImageTransformsEnabled, type Env } from "./env"
+import type { Env } from "./env"
 
 const ZONE_ID_RE = /^[A-Za-z0-9_-]{16,64}$/
 const PURGE_TIMEOUT_MS = 8_000
@@ -10,14 +8,16 @@ const MAX_CDN_PURGE_ATTEMPTS = 48
 
 /**
  * Best-effort Cloudflare Zone exact-URL CDN cache purge after R2 object deletion.
+ * Note: Cloudflare automatically purges all `/cdn-cgi/image/...` transformed variants
+ * when the original source URL is purged, and rejects purging `/cdn-cgi/` paths directly.
  * Returns:
  *   - `null` when CF_ZONE_ID / CF_CACHE_PURGE_TOKEN are not configured
  *   - `true` when Cloudflare confirmed cache purge success
  *   - `false` when purge failed or timed out (caller must NOT roll back R2 deletion)
  */
-export async function purgeCdnCacheUrls(
+export async function purgeCdnCacheUrl(
   env: Pick<Env, "CF_ZONE_ID" | "CF_CACHE_PURGE_TOKEN">,
-  publicUrls: readonly string[],
+  publicUrl: string,
   options?: {
     fetch?: typeof globalThis.fetch
     timeoutMs?: number
@@ -32,23 +32,14 @@ export async function purgeCdnCacheUrls(
     return false
   }
 
-  const normalizedUrls: string[] = []
-  for (const rawUrl of publicUrls) {
-    try {
-      const parsed = new URL(rawUrl)
-      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-        return false
-      }
-      const normalized = parsed.toString()
-      if (!normalizedUrls.includes(normalized)) {
-        normalizedUrls.push(normalized)
-      }
-    } catch {
+  let normalizedUrl: string
+  try {
+    const parsed = new URL(publicUrl)
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
       return false
     }
-  }
-
-  if (normalizedUrls.length === 0) {
+    normalizedUrl = parsed.toString()
+  } catch {
     return false
   }
 
@@ -67,7 +58,7 @@ export async function purgeCdnCacheUrls(
           Authorization: `Bearer ${token}`,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ files: normalizedUrls }),
+        body: JSON.stringify({ files: [normalizedUrl] }),
         signal: controller.signal,
       }
     )
@@ -87,17 +78,6 @@ export async function purgeCdnCacheUrls(
       clearTimeout(timer)
     }
   }
-}
-
-export async function purgeCdnCacheUrl(
-  env: Pick<Env, "CF_ZONE_ID" | "CF_CACHE_PURGE_TOKEN">,
-  publicUrl: string,
-  options?: {
-    fetch?: typeof globalThis.fetch
-    timeoutMs?: number
-  }
-): Promise<boolean | null> {
-  return purgeCdnCacheUrls(env, [publicUrl], options)
 }
 
 export async function enqueueFailedCdnPurge(
@@ -122,15 +102,12 @@ export async function enqueueFailedCdnPurge(
 }
 
 /**
- * Runs best-effort exact-URL CDN cache purge and persists failed attempts in
- * `cdn_purge_queue` so cron reconciliation retries them without touching the
- * already-finalized R2 deletion, D1 DELETED tombstone, or PURGED event.
+ * Runs best-effort exact-URL CDN cache purge for the original image URL
+ * (which also purges all Cloudflare Image Transformations variants) and
+ * persists failed attempts in `cdn_purge_queue` for cron retries.
  */
 export async function purgeCdnCacheUrlWithRetryQueue(
-  env: Pick<
-    Env,
-    "DB" | "CF_ZONE_ID" | "CF_CACHE_PURGE_TOKEN" | "IMAGE_TRANSFORMS_ENABLED"
-  > & { PUBLIC_BASE_URL?: string },
+  env: Pick<Env, "DB" | "CF_ZONE_ID" | "CF_CACHE_PURGE_TOKEN">,
   publicUrl: string,
   now: Date = new Date(),
   options?: {
@@ -138,23 +115,14 @@ export async function purgeCdnCacheUrlWithRetryQueue(
     timeoutMs?: number
   }
 ): Promise<boolean | null> {
-  const urls = buildCdnPurgeUrls(publicUrl, {
-    includeTransforms: isImageTransformsEnabled(env),
-    publicBaseUrl: env.PUBLIC_BASE_URL,
-  })
-  const targetUrls = urls.length > 0 ? urls : [publicUrl]
-  const result = await purgeCdnCacheUrls(env, targetUrls, options)
+  const result = await purgeCdnCacheUrl(env, publicUrl, options)
   if (result === false) {
-    for (const url of targetUrls) {
-      await enqueueFailedCdnPurge(env, url, now)
-    }
+    await enqueueFailedCdnPurge(env, publicUrl, now)
   } else if (result === true) {
-    for (const url of targetUrls) {
-      await env.DB.prepare(`DELETE FROM cdn_purge_queue WHERE url = ?`)
-        .bind(url)
-        .run()
-        .catch(() => undefined)
-    }
+    await env.DB.prepare(`DELETE FROM cdn_purge_queue WHERE url = ?`)
+      .bind(publicUrl)
+      .run()
+      .catch(() => undefined)
   }
   return result
 }

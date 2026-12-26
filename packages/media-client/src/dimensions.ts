@@ -264,9 +264,10 @@ export function parseImageDimensions(
   expectedMime?: AcceptedImageMime
 ): ImageDimensions | null {
   try {
-    const mime = expectedMime ?? detectImageSignature(bytes)
-    if (!mime) return null
-    switch (mime) {
+    const detected = detectImageSignature(bytes)
+    if (!detected) return null
+    if (expectedMime && detected !== expectedMime) return null
+    switch (detected) {
       case "image/png":
         return parsePngDimensions(bytes)
       case "image/gif":

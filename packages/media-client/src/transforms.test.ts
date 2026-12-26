@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest"
 
 import {
-  buildCdnPurgeUrls,
   buildTransformedImageUrl,
   IMAGE_TRANSFORM_PRESETS,
 } from "./transforms.js"
@@ -38,7 +37,7 @@ describe("transforms", () => {
     )
   })
 
-  it("skips external domains, HTTP local URLs, GIFs, SVGs, and already-transformed URLs", () => {
+  it("skips external domains, HTTP local URLs, GIFs, SVGs, already-transformed URLs, and scheme-like paths", () => {
     expect(
       buildTransformedImageUrl("https://other.example.com/a.png", "display", {
         enabled: true,
@@ -74,30 +73,32 @@ describe("transforms", () => {
         publicBaseUrl: "https://pic.moeblue.top",
       })
     ).toBe(already)
-  })
 
-  it("builds CDN purge URLs including locked presets when enabled", () => {
-    expect(buildCdnPurgeUrls(sampleUrl, { includeTransforms: false })).toEqual([
-      sampleUrl,
-    ])
-
+    // Path beginning with another URL or protocol-relative prefix must not be rewritten
+    const nestedHttps =
+      "https://pic.moeblue.top/https://other.moeblue.top/secret.png"
     expect(
-      buildCdnPurgeUrls(sampleUrl, {
-        includeTransforms: true,
+      buildTransformedImageUrl(nestedHttps, "display", {
+        enabled: true,
         publicBaseUrl: "https://pic.moeblue.top",
       })
-    ).toEqual([
-      sampleUrl,
-      `https://pic.moeblue.top/cdn-cgi/image/${IMAGE_TRANSFORM_PRESETS.thumb}/media/2026/12/hero.png`,
-      `https://pic.moeblue.top/cdn-cgi/image/${IMAGE_TRANSFORM_PRESETS.display}/media/2026/12/hero.png`,
-    ])
+    ).toBe(nestedHttps)
 
-    // Animated GIF only purges original URL
+    const nestedHttp =
+      "https://pic.moeblue.top/http://other.moeblue.top/secret.png"
     expect(
-      buildCdnPurgeUrls("https://pic.moeblue.top/media/anim.gif", {
-        includeTransforms: true,
+      buildTransformedImageUrl(nestedHttp, "thumb", {
+        enabled: true,
         publicBaseUrl: "https://pic.moeblue.top",
       })
-    ).toEqual(["https://pic.moeblue.top/media/anim.gif"])
+    ).toBe(nestedHttp)
+
+    const protoRel = "https://pic.moeblue.top//other.moeblue.top/secret.png"
+    expect(
+      buildTransformedImageUrl(protoRel, "display", {
+        enabled: true,
+        publicBaseUrl: "https://pic.moeblue.top",
+      })
+    ).toBe(protoRel)
   })
 })
