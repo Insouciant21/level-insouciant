@@ -49,6 +49,12 @@ export type MediaAssetStatus =
 
 export type MediaAssetListFilter = "active" | "trashed" | "all"
 
+export type MediaAssetSort =
+  | "created_desc"
+  | "created_asc"
+  | "size_desc"
+  | "size_asc"
+
 export type PurgePolicy = "protected" | "standalone"
 
 export type MediaAssetDto = {
@@ -61,6 +67,7 @@ export type MediaAssetDto = {
   sizeBytes: number
   width?: number | null
   height?: number | null
+  sha256?: string | null
   etag: string | null
   status: MediaAssetStatus
   version: number
@@ -69,6 +76,22 @@ export type MediaAssetDto = {
   updatedAt: string
   trashedAt: string | null
   deletedAt: string | null
+}
+
+export type MediaFormatBreakdown = {
+  mimeType: AcceptedImageMime
+  count: number
+  sizeBytes: number
+}
+
+export type MediaStorageStats = {
+  activeCount: number
+  activeBytes: number
+  trashedCount: number
+  trashedBytes: number
+  quotaBytes: number
+  byFormat: MediaFormatBreakdown[]
+  largestAssets: MediaAssetDto[]
 }
 
 export type UploadSessionStatus =
@@ -94,6 +117,7 @@ export type UploadSessionDto = {
   status: UploadSessionStatus
   errorCode: string | null
   asset?: MediaAssetDto | null
+  deduplicated?: boolean
 }
 
 export type MediaAssetListResponse = {
@@ -158,6 +182,10 @@ export type MediaErrorCode =
   | "MEDIA_UPLOAD_CONFLICT"
   | "MEDIA_UPLOAD_SIZE_MISMATCH"
   | "MEDIA_PURGE_FORBIDDEN"
+  | "INVALID_IMPORT_URL"
+  | "IMPORT_URL_BLOCKED"
+  | "IMPORT_HOTLINK_FORBIDDEN"
+  | "IMPORT_FETCH_FAILED"
   | "MEDIA_STORAGE_NOT_CONFIGURED"
   | "MEDIA_SERVICE_UNAVAILABLE"
   | "MEDIA_REQUEST_FAILED"

@@ -13,6 +13,12 @@ import {
 } from "lucide-react"
 
 import {
+  formatAssetByCopyPreset,
+  getCopyPresetLabel,
+  getCopyPresetShortLabel,
+  type CopyPresetState,
+} from "../copy-presets"
+import {
   buildHtmlSnippet,
   buildMarkdownSnippet,
   copyToClipboard,
@@ -174,10 +180,13 @@ export function AssetCanvasSkeleton({
 export function AssetCanvas({
   items,
   selectedId,
+  checkedIds,
   viewMode,
   density,
   delivery,
+  copyPreset,
   onSelect,
+  onToggleCheck,
   onOpenLightbox,
   onCopySuccess,
   onCopyError,
@@ -185,16 +194,32 @@ export function AssetCanvas({
 }: {
   items: MediaAssetDto[]
   selectedId: string | null
+  checkedIds?: ReadonlySet<string>
   viewMode: ViewMode
   density: GridDensity
   delivery?: DeliveryConfig
+  copyPreset?: CopyPresetState
   onSelect: (asset: MediaAssetDto, options?: { openInspector?: boolean }) => void
+  onToggleCheck?: (asset: MediaAssetDto, index: number, shiftKey: boolean) => void
   onOpenLightbox: (asset: MediaAssetDto) => void
   onCopySuccess: (label: string) => void
   onCopyError: () => void
   onTrash: (asset: MediaAssetDto) => void
 }) {
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
+  const hasAnyChecked = (checkedIds?.size ?? 0) > 0
+  const defaultCopyLabel = copyPreset
+    ? getCopyPresetLabel(copyPreset.active)
+    : "图片 URL"
+  const defaultCopyShort = copyPreset
+    ? getCopyPresetShortLabel(copyPreset.active)
+    : "URL"
+
+  function getDefaultCopyPayload(asset: MediaAssetDto): string {
+    return copyPreset
+      ? formatAssetByCopyPreset(asset, copyPreset)
+      : asset.publicUrl
+  }
 
   async function handleCopy(assetId: string, text: string, label: string) {
     const ok = await copyToClipboard(text)
@@ -224,17 +249,39 @@ export function AssetCanvas({
         <div className="divide-y divide-border">
           {items.map((asset, index) => {
             const selected = asset.id === selectedId
-            const copiedUrl = copiedKey === `${asset.id}:图片 URL`
+            const checked = checkedIds?.has(asset.id) ?? false
+            const copiedDefault = copiedKey === `${asset.id}:${defaultCopyLabel}`
             return (
               <div
                 key={asset.id}
                 onClick={() => onSelect(asset, { openInspector: true })}
                 onDoubleClick={() => onOpenLightbox(asset)}
                 className={`group grid cursor-pointer grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-3.5 py-2.5 transition lg:grid-cols-[minmax(0,1fr)_4.5rem_5.5rem_6.5rem_7.5rem] lg:px-4 ${
-                  selected ? "bg-accent-soft" : "hover:bg-surface-subtle/80"
+                  checked || selected
+                    ? "bg-accent-soft"
+                    : "hover:bg-surface-subtle/80"
                 }`}
               >
                 <div className="flex min-w-0 items-center gap-3">
+                  {onToggleCheck ? (
+                    <button
+                      type="button"
+                      role="checkbox"
+                      aria-checked={checked}
+                      aria-label={`选择 ${asset.displayName}`}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        onToggleCheck(asset, index, e.shiftKey)
+                      }}
+                      className={`inline-flex size-4.5 shrink-0 items-center justify-center rounded border transition focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none ${
+                        checked
+                          ? "border-accent bg-accent text-white"
+                          : "border-border-strong bg-surface hover:border-accent"
+                      }`}
+                    >
+                      {checked ? <Check className="size-3" /> : null}
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     onClick={(e) => {
@@ -299,18 +346,22 @@ export function AssetCanvas({
                   <button
                     type="button"
                     onClick={() =>
-                      void handleCopy(asset.id, asset.publicUrl, "图片 URL")
+                      void handleCopy(
+                        asset.id,
+                        getDefaultCopyPayload(asset),
+                        defaultCopyLabel
+                      )
                     }
-                    title="复制图片 URL"
-                    aria-label={`复制 ${asset.displayName} 图片 URL`}
+                    title={`复制 ${defaultCopyLabel}`}
+                    aria-label={`复制 ${asset.displayName} ${defaultCopyLabel}`}
                     className="inline-flex h-7 items-center gap-1 rounded-md border border-border-strong bg-surface px-2 text-[11px] font-medium text-fg transition hover:border-accent hover:text-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
                   >
-                    {copiedUrl ? (
+                    {copiedDefault ? (
                       <Check className="size-3 text-success" />
                     ) : (
                       <Copy className="size-3" />
                     )}
-                    URL
+                    {defaultCopyShort}
                   </button>
                   <button
                     type="button"
@@ -350,17 +401,24 @@ export function AssetCanvas({
     <div className={`grid ${gridClass}`}>
       {items.map((asset, index) => {
         const selected = asset.id === selectedId
-        const copiedUrl = copiedKey === `${asset.id}:图片 URL`
+        const checked = checkedIds?.has(asset.id) ?? false
+        const copiedDefault = copiedKey === `${asset.id}:${defaultCopyLabel}`
 
         return (
           <article key={asset.id} className="group flex flex-col">
-            {/* Non-interactive frame wrapper containing sibling preview & lightbox buttons */}
+            {/* Non-interactive frame wrapper containing sibling preview, checkbox & lightbox buttons */}
             <div className="relative aspect-[4/3] w-full">
               <button
                 type="button"
                 aria-pressed={selected}
                 aria-label={`选择并检视 ${asset.displayName}`}
-                onClick={() => onSelect(asset, { openInspector: true })}
+                onClick={(e) => {
+                  if (onToggleCheck && (e.shiftKey || hasAnyChecked)) {
+                    onToggleCheck(asset, index, e.shiftKey)
+                    return
+                  }
+                  onSelect(asset, { openInspector: true })
+                }}
                 onDoubleClick={() => onOpenLightbox(asset)}
                 onKeyDown={(e) => {
                   if (e.target === e.currentTarget && e.key === " ") {
@@ -370,7 +428,7 @@ export function AssetCanvas({
                   }
                 }}
                 className={`block size-full cursor-pointer overflow-hidden rounded-lg bg-matte p-2 transition outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas ${
-                  selected
+                  checked || selected
                     ? "ring-2 ring-accent ring-offset-2 ring-offset-canvas"
                     : "ring-1 ring-border hover:ring-border-strong"
                 }`}
@@ -387,6 +445,29 @@ export function AssetCanvas({
                   className="size-full object-contain select-none"
                 />
               </button>
+
+              {onToggleCheck ? (
+                <button
+                  type="button"
+                  role="checkbox"
+                  aria-checked={checked}
+                  aria-label={`多选 ${asset.displayName}`}
+                  title="多选（按住 Shift 可连选）"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    onToggleCheck(asset, index, e.shiftKey)
+                  }}
+                  className={`absolute top-2 left-2 z-10 inline-flex size-6 items-center justify-center rounded-md border transition focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none ${
+                    checked
+                      ? "border-accent bg-accent text-white opacity-100"
+                      : hasAnyChecked
+                        ? "studio-glass border-border-strong text-transparent opacity-100 hover:border-accent"
+                        : "studio-glass border-border-strong text-transparent opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 hover:border-accent"
+                  }`}
+                >
+                  <Check className="size-3.5" />
+                </button>
+              ) : null}
 
               {/* Sibling floating lightbox button — no nested interactive elements */}
               <button
@@ -433,13 +514,17 @@ export function AssetCanvas({
                 <button
                   type="button"
                   onClick={() =>
-                    void handleCopy(asset.id, asset.publicUrl, "图片 URL")
+                    void handleCopy(
+                      asset.id,
+                      getDefaultCopyPayload(asset),
+                      defaultCopyLabel
+                    )
                   }
-                  aria-label={`复制 ${asset.displayName} URL`}
-                  title="复制直链 URL"
+                  aria-label={`复制 ${asset.displayName} ${defaultCopyLabel}`}
+                  title={`复制 ${defaultCopyLabel}`}
                   className="inline-flex size-7 items-center justify-center rounded-md text-muted transition hover:bg-surface-subtle hover:text-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
                 >
-                  {copiedUrl ? (
+                  {copiedDefault ? (
                     <Check className="size-3.5 text-success" />
                   ) : (
                     <Copy className="size-3.5" />

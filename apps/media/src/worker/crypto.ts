@@ -40,13 +40,28 @@ export function generateToken(prefix: "im" | "up"): {
   }
 }
 
-export async function sha256Hex(value: string): Promise<string> {
-  const data = new TextEncoder().encode(value)
-  const hashBuffer = await crypto.subtle.digest("SHA-256", data)
-  const bytes = new Uint8Array(hashBuffer)
+export function bytesToHex(bytes: Uint8Array): string {
   let hex = ""
   for (let i = 0; i < bytes.length; i += 1) {
     hex += bytes[i]!.toString(16).padStart(2, "0")
   }
   return hex
+}
+
+export async function sha256HexBytes(bytes: Uint8Array): Promise<string> {
+  const hashBuffer = await crypto.subtle.digest("SHA-256", bytes)
+  return bytesToHex(new Uint8Array(hashBuffer))
+}
+
+export async function sha256Hex(value: string): Promise<string> {
+  const data = new TextEncoder().encode(value)
+  return sha256HexBytes(data)
+}
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i
+
+export function normalizeSha256Hex(value: unknown): string | null {
+  if (typeof value !== "string") return null
+  const trimmed = value.trim()
+  return SHA256_HEX_RE.test(trimmed) ? trimmed.toLowerCase() : null
 }

@@ -9,6 +9,7 @@ import {
 import {
   canReadUploadSession,
   createUploadSessionInDb,
+  findActiveAssetBySha256,
   isPlainObject,
   MediaAppError,
 } from "../asset-service"
@@ -100,6 +101,7 @@ export function createUploadRoutes() {
             typeof rawBody.sizeBytes === "number"
               ? rawBody.sizeBytes
               : Number.NaN,
+          sha256: typeof rawBody.sha256 === "string" ? rawBody.sha256 : null,
           createdBy: principal.tokenId,
           originUrl: new URL(c.req.url).origin,
           idempotencyKey: c.req.header("Idempotency-Key"),
@@ -258,6 +260,7 @@ export function createUploadRoutes() {
       sizeBytes: number
       width: number | null
       height: number | null
+      sha256: string
     }
     try {
       uploadResult = await streamValidatedImageToR2({
@@ -331,6 +334,44 @@ export function createUploadRoutes() {
     }
 
     const completedAt = new Date().toISOString()
+    const existingDuplicate = await findActiveAssetBySha256(c.env, {
+      sha256: uploadResult.sha256,
+      sizeBytes: uploadResult.sizeBytes,
+      mimeType: session.mime_type as AcceptedImageMime,
+    })
+
+    if (existingDuplicate) {
+      let removedRedundant = false
+      try {
+        await c.env.BUCKET.delete(session.object_key)
+        removedRedundant = true
+      } catch {
+        // Fall back to committing the newly uploaded object so no R2 orphan can remain
+        removedRedundant = false
+      }
+
+      if (removedRedundant) {
+        const dedupUpdate = await c.env.DB.prepare(
+          `UPDATE upload_sessions
+           SET status = 'COMPLETED', asset_id = ?, error_code = NULL, updated_at = ?
+           WHERE id = ? AND status = 'UPLOADING'`
+        )
+          .bind(existingDuplicate.id, completedAt, session.id)
+          .run()
+
+        if ((dedupUpdate.meta?.changes ?? 0) === 1) {
+          return c.json(
+            {
+              data: { ...existingDuplicate, url: existingDuplicate.publicUrl },
+              url: existingDuplicate.publicUrl,
+              deduplicated: true,
+            },
+            200
+          )
+        }
+      }
+    }
+
     const publicUrl = buildPublicUrl(c.env.PUBLIC_BASE_URL, session.object_key)
     const searchText = normalizeSearchText(
       session.display_name,
@@ -346,6 +387,7 @@ export function createUploadRoutes() {
       sizeBytes: uploadResult.sizeBytes,
       width: uploadResult.width,
       height: uploadResult.height,
+      sha256: uploadResult.sha256,
       etag: uploadResult.etag,
       status: "ACTIVE",
       version: 1,
@@ -367,9 +409,9 @@ export function createUploadRoutes() {
         c.env.DB.prepare(
           `INSERT OR IGNORE INTO assets (
             id, display_name, object_key, public_url, original_filename,
-            mime_type, size_bytes, width, height, etag, status, version, search_text,
+            mime_type, size_bytes, width, height, sha256, etag, status, version, search_text,
             created_by, created_at, updated_at
-          ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1, ?, ?, ?, ?
+          ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1, ?, ?, ?, ?
           WHERE changes() = 1`
         ).bind(
           asset.id,
@@ -381,6 +423,7 @@ export function createUploadRoutes() {
           asset.sizeBytes,
           asset.width ?? null,
           asset.height ?? null,
+          asset.sha256 ?? null,
           asset.etag,
           searchText,
           asset.createdBy,

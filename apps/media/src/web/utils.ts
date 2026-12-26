@@ -167,6 +167,11 @@ export function formatMediaError(err: unknown, fallback = "操作失败"): strin
     MEDIA_UPLOAD_CONFLICT: "上传会话冲突，请重试",
     MEDIA_UPLOAD_SIZE_MISMATCH: "上传体积与声明不一致",
     MEDIA_PURGE_FORBIDDEN: "当前处于受保护模式，请前往博客后台联动清理",
+    INVALID_IMPORT_URL: "请输入合法的 http(s) 图片外链地址",
+    IMPORT_URL_BLOCKED: "出于安全限制，仅允许转存公网域名图片（禁止内网/IP/本站地址）",
+    IMPORT_HOTLINK_FORBIDDEN:
+      "目标站点存在防盗链或拒绝访问（HTTP 401/403），请复制图片后直接粘贴上传",
+    IMPORT_FETCH_FAILED: "拉取远端图片失败或超时，请检查链接是否可公网访问",
     MEDIA_STORAGE_NOT_CONFIGURED: "对象存储未配置",
     MEDIA_SERVICE_UNAVAILABLE: "媒体服务暂不可用，请稍后再试",
     MEDIA_REQUEST_FAILED: "请求失败，请稍后重试",

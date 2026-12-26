@@ -1,6 +1,7 @@
 import type { MediaAssetDto, PurgePolicy } from "@level-insouciant/media-client"
 import {
   AlertTriangle,
+  Check,
   ExternalLink,
   Info,
   RotateCcw,
@@ -20,21 +21,25 @@ import {
 export function TrashView({
   items,
   selectedId,
+  checkedIds,
   purgePolicy,
   delivery,
   activeQuery = "",
   onClearQuery,
   onSelect,
+  onToggleCheck,
   onRestore,
   onRequestPurge,
 }: {
   items: MediaAssetDto[]
   selectedId: string | null
+  checkedIds?: ReadonlySet<string>
   purgePolicy: PurgePolicy
   delivery?: DeliveryConfig
   activeQuery?: string
   onClearQuery?: () => void
   onSelect: (asset: MediaAssetDto, options?: { openInspector?: boolean }) => void
+  onToggleCheck?: (asset: MediaAssetDto, index: number, shiftKey: boolean) => void
   onRestore: (asset: MediaAssetDto) => void
   onRequestPurge: (asset: MediaAssetDto) => void
 }) {
@@ -102,23 +107,49 @@ export function TrashView({
           </div>
 
           <div className="divide-y divide-border">
-            {items.map((asset) => {
+            {items.map((asset, index) => {
               const isPurgeFailed = asset.status === "PURGE_FAILED"
               const selected = asset.id === selectedId
+              const checked = !isPurgeFailed && (checkedIds?.has(asset.id) ?? false)
 
               return (
                 <div
                   key={asset.id}
                   className={`grid grid-cols-1 gap-3 px-4 py-3 transition lg:grid-cols-[minmax(0,1fr)_auto_auto_auto_auto] lg:items-center lg:gap-4 ${
-                    selected ? "bg-accent-soft" : "hover:bg-surface-subtle/80"
+                    checked || selected
+                      ? "bg-accent-soft"
+                      : "hover:bg-surface-subtle/80"
                   }`}
                 >
-                  <button
-                    type="button"
-                    onClick={() => onSelect(asset, { openInspector: true })}
-                    aria-label={`检视回收站图片 ${asset.displayName}`}
-                    className="flex min-w-0 items-center gap-3 text-left focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
-                  >
+                  <div className="flex min-w-0 items-center gap-3">
+                    {onToggleCheck ? (
+                      <button
+                        type="button"
+                        role="checkbox"
+                        disabled={isPurgeFailed}
+                        aria-checked={checked}
+                        aria-label={`选择回收站图片 ${asset.displayName}`}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          if (!isPurgeFailed) {
+                            onToggleCheck(asset, index, e.shiftKey)
+                          }
+                        }}
+                        className={`inline-flex size-4.5 shrink-0 items-center justify-center rounded border transition focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-35 ${
+                          checked
+                            ? "border-accent bg-accent text-white"
+                            : "border-border-strong bg-surface hover:border-accent"
+                        }`}
+                      >
+                        {checked ? <Check className="size-3" /> : null}
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={() => onSelect(asset, { openInspector: true })}
+                      aria-label={`检视回收站图片 ${asset.displayName}`}
+                      className="flex min-w-0 flex-1 items-center gap-3 text-left focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
+                    >
                     <div
                       className={`size-11 shrink-0 overflow-hidden rounded-md border bg-matte p-0.5 ${
                         selected ? "border-accent" : "border-border"
@@ -153,7 +184,8 @@ export function TrashView({
                         {asset.objectKey}
                       </p>
                     </div>
-                  </button>
+                    </button>
+                  </div>
 
                   <div className="lg:w-28">
                     {isPurgeFailed ? (

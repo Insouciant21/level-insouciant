@@ -22,6 +22,7 @@ export type AssetRow = {
   size_bytes: number
   width?: number | null
   height?: number | null
+  sha256?: string | null
   etag: string | null
   status: string
   version: number
@@ -86,6 +87,7 @@ export function toAssetDto(row: AssetRow): MediaAssetDto {
     sizeBytes: row.size_bytes,
     width: typeof row.width === "number" ? row.width : null,
     height: typeof row.height === "number" ? row.height : null,
+    sha256: typeof row.sha256 === "string" ? row.sha256 : null,
     etag: row.etag,
     status: row.status as MediaAssetStatus,
     version: row.version,
@@ -123,6 +125,7 @@ export function toUploadSessionDto(
   options?: {
     uploadToken?: string
     asset?: MediaAssetDto | null
+    deduplicated?: boolean
   }
 ): UploadSessionDto {
   const base = originUrl.replace(/\/+$/, "")
@@ -141,6 +144,7 @@ export function toUploadSessionDto(
     status: row.status as UploadSessionStatus,
     errorCode: row.error_code,
     ...(options?.asset !== undefined ? { asset: options.asset } : {}),
+    ...(options?.deduplicated ? { deduplicated: true } : {}),
   }
 }
 

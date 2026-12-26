@@ -22,6 +22,7 @@ export type UploadQueueItem = {
   status: "pending" | "uploading" | "success" | "error"
   error?: string
   asset?: MediaAssetDto
+  deduplicated?: boolean
   assetRemoved?: "trashed" | "purged"
 }
 
@@ -257,7 +258,9 @@ export function UploadQueueHud({
                             ? "已彻底删除"
                             : item.assetRemoved === "trashed"
                               ? "已移入回收站"
-                              : "已完成"
+                              : item.deduplicated
+                                ? "已秒传复用"
+                                : "已完成"
                           : item.error || "上传失败"}
                   </p>
                 </div>

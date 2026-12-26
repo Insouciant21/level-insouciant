@@ -15,12 +15,20 @@ import {
   purgeCdnCacheUrlWithRetryQueue,
   retryQueuedCdnPurges,
 } from "../src/worker/cdn-purge"
-import { generateToken, sha256Hex } from "../src/worker/crypto"
+import {
+  generateToken,
+  sha256Hex,
+  sha256HexBytes,
+} from "../src/worker/crypto"
 import { reconcileStaleUploadSessions } from "../src/worker/reconcile"
 import {
   streamValidatedImageToR2,
   UploadStreamError,
 } from "../src/worker/upload-stream"
+import {
+  assertSafeImportUrl,
+  importImageFromUrl,
+} from "../src/worker/url-import"
 
 const VALID_PNG_HEADER = new Uint8Array([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
@@ -1264,5 +1272,284 @@ describe("media worker core", () => {
       })
     ).toBe(true)
     expect(capturedPayloads[0]?.files).toEqual([pngUrl])
+  })
+
+  it("deduplicates uploads via pre-flight and streaming SHA-256 without reusing TRASHED assets", async () => {
+    const token = await seedToken("dedup-test", [
+      "assets:read",
+      "assets:upload",
+      "assets:trash",
+    ])
+
+    // Multi-chunk PNG (>64 bytes so streaming DigestStream path executes)
+    const pngBytes = new Uint8Array(256)
+    pngBytes.set(VALID_PNG_HEADER, 0)
+    pngBytes.fill(0xab, VALID_PNG_HEADER.length)
+    const expectedHash = await sha256HexBytes(pngBytes)
+
+    // 1. Initial streaming upload
+    const create1 = await SELF.fetch("https://media.test/api/v1/uploads", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token.secret}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        filename: "first.png",
+        mimeType: "image/png",
+        sizeBytes: pngBytes.byteLength,
+      }),
+    })
+    expect(create1.status).toBe(201)
+    const { data: s1 } = (await create1.json()) as { data: UploadSessionDto }
+    const put1 = await SELF.fetch(s1.uploadUrl, {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${s1.uploadToken}`,
+        "Content-Type": "image/png",
+        "Content-Length": String(pngBytes.byteLength),
+      },
+      body: pngBytes,
+    })
+    expect(put1.status).toBe(201)
+    const { data: firstAsset } = (await put1.json()) as {
+      data: MediaAssetDto
+    }
+    expect(firstAsset.sha256).toBe(expectedHash)
+
+    // 2. Pre-flight dedup with sha256 -> 200 COMPLETED immediately without PUT
+    const create2 = await SELF.fetch("https://media.test/api/v1/uploads", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token.secret}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        filename: "duplicate-copy.png",
+        mimeType: "image/png",
+        sizeBytes: pngBytes.byteLength,
+        sha256: expectedHash,
+      }),
+    })
+    expect(create2.status).toBe(200)
+    const { data: s2 } = (await create2.json()) as { data: UploadSessionDto }
+    expect(s2.status).toBe("COMPLETED")
+    expect(s2.deduplicated).toBe(true)
+    expect(s2.asset?.id).toBe(firstAsset.id)
+
+    // 3. Post-upload streaming dedup without pre-flight sha256 -> reuses asset & cleans redundant R2 object
+    const create3 = await SELF.fetch("https://media.test/api/v1/uploads", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token.secret}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        filename: "no-preflight.png",
+        mimeType: "image/png",
+        sizeBytes: pngBytes.byteLength,
+      }),
+    })
+    expect(create3.status).toBe(201)
+    const { data: s3 } = (await create3.json()) as { data: UploadSessionDto }
+    const put3 = await SELF.fetch(s3.uploadUrl, {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${s3.uploadToken}`,
+        "Content-Type": "image/png",
+        "Content-Length": String(pngBytes.byteLength),
+      },
+      body: pngBytes,
+    })
+    expect(put3.status).toBe(200)
+    const put3Json = (await put3.json()) as {
+      data: MediaAssetDto
+      deduplicated?: boolean
+    }
+    expect(put3Json.deduplicated).toBe(true)
+    expect(put3Json.data.id).toBe(firstAsset.id)
+    expect(await env.BUCKET.head(s3.objectKey)).toBeNull()
+
+    // 4. Trash firstAsset -> uploading identical bytes must NOT reuse TRASHED asset
+    const trashRes = await SELF.fetch(
+      `https://media.test/api/v1/assets/${firstAsset.id}/trash`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token.secret}` },
+      }
+    )
+    expect(trashRes.status).toBe(200)
+
+    const create4 = await SELF.fetch("https://media.test/api/v1/uploads", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token.secret}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        filename: "after-trash.png",
+        mimeType: "image/png",
+        sizeBytes: pngBytes.byteLength,
+        sha256: expectedHash,
+      }),
+    })
+    expect(create4.status).toBe(201)
+    const { data: s4 } = (await create4.json()) as { data: UploadSessionDto }
+    expect(s4.status).toBe("PENDING")
+    expect(s4.deduplicated).toBeUndefined()
+  })
+
+  it("enforces SSRF guards on URL import, handles hotlink 403, and deduplicates imports", async () => {
+    const blockedUrls = [
+      "http://localhost/a.png",
+      "http://127.0.0.1/a.png",
+      "http://169.254.169.254/latest/meta-data",
+      "http://[::1]/a.png",
+      "http://2130706433/a.png",
+      "http://0x7f000001/a.png",
+      "https://user:pass@cdn.example.com/a.png",
+      "https://cdn.example.com:8443/a.png",
+      "https://internal.local/a.png",
+      "file:///etc/passwd",
+    ]
+    for (const bad of blockedUrls) {
+      expect(() => assertSafeImportUrl(bad)).toThrow()
+    }
+
+    // Blocks redirect to private IP
+    const redirectToPrivate = (async () =>
+      new Response(null, {
+        status: 302,
+        headers: { Location: "http://127.0.0.1/secret.png" },
+      })) as typeof globalThis.fetch
+    await expect(
+      importImageFromUrl(env, {
+        url: "https://cdn.example.com/redirect",
+        createdBy: "admin:test@example.com",
+        fetch: redirectToPrivate,
+      })
+    ).rejects.toThrow("IMPORT_URL_BLOCKED")
+
+    // Maps remote 403 to IMPORT_HOTLINK_FORBIDDEN
+    const forbiddenFetch = (async () =>
+      new Response("Forbidden", { status: 403 })) as typeof globalThis.fetch
+    await expect(
+      importImageFromUrl(env, {
+        url: "https://cdn.example.com/hotlink.png",
+        createdBy: "admin:test@example.com",
+        fetch: forbiddenFetch,
+      })
+    ).rejects.toThrow("IMPORT_HOTLINK_FORBIDDEN")
+
+    // Rejects HTML page pretending to be image
+    const htmlFetch = (async () =>
+      new Response("<html><body>not an image</body></html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html" },
+      })) as typeof globalThis.fetch
+    await expect(
+      importImageFromUrl(env, {
+        url: "https://cdn.example.com/page.png",
+        createdBy: "admin:test@example.com",
+        fetch: htmlFetch,
+      })
+    ).rejects.toThrow("INVALID_MEDIA_SIGNATURE")
+
+    // Imports extensionless URL by magic bytes & deduplicates second import
+    const pngFetch = (async () =>
+      new Response(VALID_PNG_HEADER, {
+        status: 200,
+        headers: { "Content-Type": "application/octet-stream" },
+      })) as typeof globalThis.fetch
+
+    const first = await importImageFromUrl(env, {
+      url: "https://cdn.example.com/media/asset-12345",
+      createdBy: "admin:test@example.com",
+      fetch: pngFetch,
+    })
+    expect(first.deduplicated).toBe(false)
+    expect(first.asset.mimeType).toBe("image/png")
+    expect(first.asset.originalFilename).toBe("asset-12345.png")
+    expect(first.asset.width).toBe(1)
+    expect(first.asset.height).toBe(1)
+
+    const second = await importImageFromUrl(env, {
+      url: "https://cdn.example.com/media/same-bytes",
+      createdBy: "admin:test@example.com",
+      fetch: pngFetch,
+    })
+    expect(second.deduplicated).toBe(true)
+    expect(second.asset.id).toBe(first.asset.id)
+  })
+
+  it("supports format filtering, sorting, and storage stats aggregation", async () => {
+    const token = await seedToken("stats-test", [
+      "assets:read",
+      "assets:upload",
+      "assets:trash",
+    ])
+
+    const smallPng = new Uint8Array(64)
+    smallPng.set(VALID_PNG_HEADER, 0)
+    const bigJpeg = makeJpegBytes(512)
+
+    // Upload both via multipart
+    const uploadMultipart = async (
+      name: string,
+      type: string,
+      bytes: Uint8Array
+    ) => {
+      const form = new FormData()
+      form.append("file", new File([bytes], name, { type }))
+      const res = await SELF.fetch("https://media.test/api/v1/assets", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token.secret}` },
+        body: form,
+      })
+      expect(res.status).toBe(201)
+      return ((await res.json()) as { data: MediaAssetDto }).data
+    }
+
+    const a1 = await uploadMultipart("small.png", "image/png", smallPng)
+    const a2 = await uploadMultipart("big.jpg", "image/jpeg", bigJpeg)
+
+    // Filter by mimeType
+    const pngOnly = (await (
+      await SELF.fetch(
+        "https://media.test/api/v1/assets?mimeType=image/png",
+        { headers: { Authorization: `Bearer ${token.secret}` } }
+      )
+    ).json()) as MediaAssetListResponse
+    expect(pngOnly.items.map((i) => i.id)).toEqual([a1.id])
+
+    // Sort by size_desc
+    const bySizeDesc = (await (
+      await SELF.fetch("https://media.test/api/v1/assets?sort=size_desc", {
+        headers: { Authorization: `Bearer ${token.secret}` },
+      })
+    ).json()) as MediaAssetListResponse
+    expect(bySizeDesc.items.map((i) => i.id)).toEqual([a2.id, a1.id])
+
+    // Stats endpoint
+    const statsJson = (await (
+      await SELF.fetch("https://media.test/api/v1/stats", {
+        headers: { Authorization: `Bearer ${token.secret}` },
+      })
+    ).json()) as {
+      data: {
+        activeCount: number
+        activeBytes: number
+        trashedCount: number
+        byFormat: Array<{ mimeType: string; count: number; sizeBytes: number }>
+        largestAssets: MediaAssetDto[]
+      }
+    }
+    expect(statsJson.data.activeCount).toBe(2)
+    expect(statsJson.data.activeBytes).toBe(
+      smallPng.byteLength + bigJpeg.byteLength
+    )
+    expect(statsJson.data.trashedCount).toBe(0)
+    expect(statsJson.data.largestAssets[0]?.id).toBe(a2.id)
+    expect(statsJson.data.byFormat).toHaveLength(2)
   })
 })

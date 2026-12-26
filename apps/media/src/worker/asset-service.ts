@@ -1,4 +1,5 @@
 import {
+  ACCEPTED_IMAGE_MIMES,
   buildPublicUrl,
   MAX_DIMENSION_PROBE_BYTES,
   MAX_MEDIA_FILE_SIZE,
@@ -9,12 +10,22 @@ import {
   type AcceptedImageMime,
   type MediaAssetDto,
   type MediaAssetListResponse,
+  type MediaAssetSort,
+  type MediaFormatBreakdown,
+  type MediaStorageStats,
   type UploadSessionDto,
 } from "@level-insouciant/media-client"
 
 import type { TokenPrincipal } from "./auth"
 import { purgeCdnCacheUrlWithRetryQueue } from "./cdn-purge"
-import { createId, createObjectKey, generateToken, sha256Hex } from "./crypto"
+import {
+  createId,
+  createObjectKey,
+  generateToken,
+  normalizeSha256Hex,
+  sha256Hex,
+  sha256HexBytes,
+} from "./crypto"
 import {
   buildInsertEventStmt,
   toAssetDto,
@@ -27,20 +38,41 @@ import { getCacheControl, type Env } from "./env"
 const UPLOAD_TTL_MS = 5 * 60 * 1000
 const BUFFERED_LEASE_MS = 5 * 60 * 1000
 const PURGE_LEASE_MS = 2 * 60 * 1000
+const R2_FREE_QUOTA_BYTES = 10 * 1024 * 1024 * 1024
+const ACCEPTED_MIME_SET = new Set<string>(ACCEPTED_IMAGE_MIMES)
 
 export class MediaAppError extends Error {
   readonly code: string
-  readonly status: 400 | 401 | 403 | 404 | 409 | 410 | 413 | 500
+  readonly status: 400 | 401 | 403 | 404 | 409 | 410 | 413 | 422 | 500 | 502
 
   constructor(
     code: string,
-    status: 400 | 401 | 403 | 404 | 409 | 410 | 413 | 500
+    status: 400 | 401 | 403 | 404 | 409 | 410 | 413 | 422 | 500 | 502
   ) {
     super(code)
     this.name = "MediaAppError"
     this.code = code
     this.status = status
   }
+}
+
+export async function findActiveAssetBySha256(
+  env: Env,
+  input: {
+    sha256: string
+    sizeBytes: number
+    mimeType: AcceptedImageMime
+  }
+): Promise<MediaAssetDto | null> {
+  const row = await env.DB.prepare(
+    `SELECT * FROM assets
+     WHERE status = 'ACTIVE' AND sha256 = ? AND size_bytes = ? AND mime_type = ?
+     ORDER BY created_at ASC, id ASC
+     LIMIT 1`
+  )
+    .bind(input.sha256, input.sizeBytes, input.mimeType)
+    .first<AssetRow>()
+  return row ? toAssetDto(row) : null
 }
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -69,17 +101,35 @@ export function canReadUploadSession(
   return false
 }
 
+function resolveOrderBy(sort?: string): string {
+  switch (sort as MediaAssetSort | undefined) {
+    case "created_asc":
+      return "created_at ASC, id ASC"
+    case "size_desc":
+      return "size_bytes DESC, created_at DESC, id DESC"
+    case "size_asc":
+      return "size_bytes ASC, created_at DESC, id DESC"
+    case "created_desc":
+    default:
+      return "created_at DESC, id DESC"
+  }
+}
+
 export async function listAssetsFromDb(
   env: Env,
   input: {
     query?: string
     status?: string
+    mimeType?: string
+    sort?: string
     page?: number
     pageSize?: number
   }
 ): Promise<MediaAssetListResponse> {
   const query = input.query?.trim().toLowerCase() ?? ""
   const statusParam = input.status?.trim().toLowerCase() ?? "active"
+  const mimeParam = input.mimeType?.trim().toLowerCase() ?? ""
+  const orderBy = resolveOrderBy(input.sort?.trim().toLowerCase())
   const page = Math.min(100_000, Math.max(1, Math.floor(input.page ?? 1)))
   const pageSize = Math.min(100, Math.max(1, Math.floor(input.pageSize ?? 24)))
 
@@ -94,6 +144,11 @@ export async function listAssetsFromDb(
     conditions.push("status = 'ACTIVE'")
   }
 
+  if (mimeParam && ACCEPTED_MIME_SET.has(mimeParam)) {
+    conditions.push("mime_type = ?")
+    binds.push(mimeParam)
+  }
+
   if (query) {
     conditions.push("instr(search_text, ?) > 0")
     binds.push(query)
@@ -105,7 +160,7 @@ export async function listAssetsFromDb(
   const [rowsResult, countResult] = await env.DB.batch([
     env.DB.prepare(
       `SELECT * FROM assets ${whereClause}
-       ORDER BY created_at DESC, id DESC
+       ORDER BY ${orderBy}
        LIMIT ? OFFSET ?`
     ).bind(...binds, pageSize, offset),
     env.DB.prepare(
@@ -124,6 +179,66 @@ export async function listAssetsFromDb(
     pageSize,
     total,
     totalPages: Math.max(1, Math.ceil(total / pageSize)),
+  }
+}
+
+export async function getStorageStatsFromDb(
+  env: Env
+): Promise<MediaStorageStats> {
+  const [summaryRes, formatRes, largestRes] = await env.DB.batch([
+    env.DB.prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN status = 'ACTIVE' THEN 1 ELSE 0 END), 0) AS active_count,
+         COALESCE(SUM(CASE WHEN status = 'ACTIVE' THEN size_bytes ELSE 0 END), 0) AS active_bytes,
+         COALESCE(SUM(CASE WHEN status IN ('TRASHED', 'PURGE_FAILED') THEN 1 ELSE 0 END), 0) AS trashed_count,
+         COALESCE(SUM(CASE WHEN status IN ('TRASHED', 'PURGE_FAILED') THEN size_bytes ELSE 0 END), 0) AS trashed_bytes
+       FROM assets
+       WHERE status IN ('ACTIVE', 'TRASHED', 'PURGE_FAILED')`
+    ),
+    env.DB.prepare(
+      `SELECT mime_type, COUNT(*) AS count, COALESCE(SUM(size_bytes), 0) AS size_bytes
+       FROM assets
+       WHERE status = 'ACTIVE'
+       GROUP BY mime_type
+       ORDER BY size_bytes DESC, mime_type ASC`
+    ),
+    env.DB.prepare(
+      `SELECT * FROM assets
+       WHERE status = 'ACTIVE'
+       ORDER BY size_bytes DESC, id DESC
+       LIMIT 10`
+    ),
+  ])
+
+  const summary = (summaryRes?.results?.[0] ?? {}) as {
+    active_count?: number
+    active_bytes?: number
+    trashed_count?: number
+    trashed_bytes?: number
+  }
+  const formatRows = (formatRes?.results ?? []) as Array<{
+    mime_type: string
+    count: number
+    size_bytes: number
+  }>
+  const largestRows = (largestRes?.results ?? []) as AssetRow[]
+
+  const byFormat: MediaFormatBreakdown[] = formatRows
+    .filter((row) => ACCEPTED_MIME_SET.has(row.mime_type))
+    .map((row) => ({
+      mimeType: row.mime_type as AcceptedImageMime,
+      count: Number(row.count ?? 0),
+      sizeBytes: Number(row.size_bytes ?? 0),
+    }))
+
+  return {
+    activeCount: Number(summary.active_count ?? 0),
+    activeBytes: Number(summary.active_bytes ?? 0),
+    trashedCount: Number(summary.trashed_count ?? 0),
+    trashedBytes: Number(summary.trashed_bytes ?? 0),
+    quotaBytes: R2_FREE_QUOTA_BYTES,
+    byFormat,
+    largestAssets: largestRows.map(toAssetDto),
   }
 }
 
@@ -228,6 +343,7 @@ export async function createUploadSessionInDb(
     displayName?: string
     mimeType: string
     sizeBytes: number
+    sha256?: string | null
     createdBy: string
     originUrl: string
     idempotencyKey?: string | null
@@ -255,6 +371,7 @@ export async function createUploadSessionInDb(
   const displayName = (input.displayName?.trim() || filename).slice(0, 200)
   const idempotencyKey = input.idempotencyKey?.trim().slice(0, 128) || null
   const rotateToken = Boolean(input.rotateToken)
+  const preflightSha256 = normalizeSha256Hex(input.sha256)
 
   if (idempotencyKey) {
     const existing = await env.DB.prepare(
@@ -273,6 +390,39 @@ export async function createUploadSessionInDb(
         originUrl: input.originUrl,
         rotateToken,
       })
+    }
+  }
+
+  // Pre-flight instant deduplication when caller supplies valid SHA-256 matching an ACTIVE asset
+  if (preflightSha256) {
+    const existingAsset = await findActiveAssetBySha256(env, {
+      sha256: preflightSha256,
+      sizeBytes: input.sizeBytes,
+      mimeType,
+    })
+    if (existingAsset) {
+      const nowIso = new Date().toISOString()
+      const base = input.originUrl.replace(/\/+$/, "")
+      const dedupUploadId = `dedup-${existingAsset.id}`
+      return {
+        session: {
+          uploadId: dedupUploadId,
+          assetId: existingAsset.id,
+          objectKey: existingAsset.objectKey,
+          uploadUrl: `${base}/api/v1/uploads/${encodeURIComponent(dedupUploadId)}`,
+          expiresAt: nowIso,
+          maxBytes: MAX_MEDIA_FILE_SIZE,
+          expectedSize: existingAsset.sizeBytes,
+          mimeType: existingAsset.mimeType,
+          originalFilename: existingAsset.originalFilename,
+          displayName: existingAsset.displayName,
+          status: "COMPLETED",
+          errorCode: null,
+          asset: existingAsset,
+          deduplicated: true,
+        },
+        created: false,
+      }
     }
   }
 
@@ -370,7 +520,7 @@ export async function saveBufferedImageWithSession(
     maxBytes: number
     createdBy: string
   }
-): Promise<MediaAssetDto> {
+): Promise<{ asset: MediaAssetDto; deduplicated: boolean }> {
   const filename = input.filename.trim()
   if (!filename || filename.length > 255) {
     throw new MediaAppError("INVALID_MEDIA_FILE", 400)
@@ -392,6 +542,16 @@ export async function saveBufferedImageWithSession(
       error instanceof Error ? error.message : "INVALID_MEDIA_FILE",
       400
     )
+  }
+
+  const contentSha256 = await sha256HexBytes(input.bytes)
+  const existingAsset = await findActiveAssetBySha256(env, {
+    sha256: contentSha256,
+    sizeBytes: input.bytes.byteLength,
+    mimeType,
+  })
+  if (existingAsset) {
+    return { asset: existingAsset, deduplicated: true }
   }
 
   const now = new Date()
@@ -502,6 +662,7 @@ export async function saveBufferedImageWithSession(
     sizeBytes: putObject.size,
     width: dims?.width ?? null,
     height: dims?.height ?? null,
+    sha256: contentSha256,
     etag: putObject.etag,
     status: "ACTIVE",
     version: 1,
@@ -522,9 +683,9 @@ export async function saveBufferedImageWithSession(
       env.DB.prepare(
         `INSERT OR IGNORE INTO assets (
           id, display_name, object_key, public_url, original_filename,
-          mime_type, size_bytes, width, height, etag, status, version, search_text,
+          mime_type, size_bytes, width, height, sha256, etag, status, version, search_text,
           created_by, created_at, updated_at
-        ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1, ?, ?, ?, ?
+        ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1, ?, ?, ?, ?
         WHERE changes() = 1`
       ).bind(
         asset.id,
@@ -536,6 +697,7 @@ export async function saveBufferedImageWithSession(
         asset.sizeBytes,
         asset.width ?? null,
         asset.height ?? null,
+        contentSha256,
         asset.etag,
         searchText,
         asset.createdBy,
@@ -556,7 +718,7 @@ export async function saveBufferedImageWithSession(
     ])
 
     if ((sessionUpdateRes?.meta?.changes ?? 0) === 1) {
-      return asset
+      return { asset, deduplicated: false }
     }
 
     const latest = await env.DB.prepare(
@@ -570,7 +732,7 @@ export async function saveBufferedImageWithSession(
       )
         .bind(assetId)
         .first<AssetRow>()
-      if (committed) return toAssetDto(committed)
+      if (committed) return { asset: toAssetDto(committed), deduplicated: false }
     }
 
     // Session was expired/failed before commit: mark CLEANUP_PENDING so object cannot orphan.
@@ -590,7 +752,7 @@ export async function saveBufferedImageWithSession(
         .bind(assetId)
         .first<AssetRow>()
       if (committed) {
-        return toAssetDto(committed)
+        return { asset: toAssetDto(committed), deduplicated: false }
       }
     } catch {
       // Session remains UPLOADING for scheduled reconciliation.
