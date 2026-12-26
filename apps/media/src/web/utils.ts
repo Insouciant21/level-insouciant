@@ -1,4 +1,25 @@
 import { useEffect, useState } from "react"
+import {
+  buildTransformedImageUrl,
+  type ImageTransformPreset,
+} from "@level-insouciant/media-client"
+
+export type DeliveryConfig = {
+  publicBaseUrl: string
+  imageTransformsEnabled: boolean
+}
+
+export function resolveMediaPreviewUrl(
+  publicUrl: string,
+  preset: ImageTransformPreset,
+  delivery?: DeliveryConfig | null
+): string {
+  if (!delivery) return publicUrl
+  return buildTransformedImageUrl(publicUrl, preset, {
+    enabled: delivery.imageTransformsEnabled,
+    publicBaseUrl: delivery.publicBaseUrl,
+  })
+}
 
 export type ThemePreference = "light" | "system" | "dark"
 export type ResolvedTheme = "light" | "dark"
@@ -176,8 +197,20 @@ export function buildMarkdownSnippet(displayName: string, url: string): string {
   return `![${escapeMarkdownAlt(displayName)}](${safeUrl})`
 }
 
-export function buildHtmlSnippet(displayName: string, url: string): string {
-  return `<img src="${escapeHtmlAttr(url)}" alt="${escapeHtmlAttr(displayName)}" loading="lazy" />`
+export function buildHtmlSnippet(
+  displayName: string,
+  url: string,
+  dimensions?: { width?: number | null; height?: number | null }
+): string {
+  const widthAttr =
+    typeof dimensions?.width === "number" && dimensions.width > 0
+      ? ` width="${dimensions.width}"`
+      : ""
+  const heightAttr =
+    typeof dimensions?.height === "number" && dimensions.height > 0
+      ? ` height="${dimensions.height}"`
+      : ""
+  return `<img src="${escapeHtmlAttr(url)}" alt="${escapeHtmlAttr(displayName)}"${widthAttr}${heightAttr} loading="lazy" />`
 }
 
 export async function copyToClipboard(text: string): Promise<boolean> {

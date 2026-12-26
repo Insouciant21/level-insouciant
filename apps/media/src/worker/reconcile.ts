@@ -1,6 +1,8 @@
 import {
   buildPublicUrl,
+  MAX_DIMENSION_PROBE_BYTES,
   normalizeSearchText,
+  parseImageDimensions,
   validateImageSignature,
   type AcceptedImageMime,
   type MediaAssetDto,
@@ -26,36 +28,50 @@ async function verifyR2ObjectForSession(
   bucket: R2Bucket,
   session: UploadSessionRow,
   head: R2Object
-): Promise<"valid" | "invalid" | "read_error"> {
-  if (head.size !== session.expected_size) return "invalid"
-  if (head.httpMetadata?.contentType !== session.mime_type) return "invalid"
-  if (head.customMetadata?.sessionId !== session.id) return "invalid"
+): Promise<
+  | { status: "valid"; width: number | null; height: number | null }
+  | { status: "invalid" }
+  | { status: "read_error" }
+> {
+  if (head.size !== session.expected_size) return { status: "invalid" }
+  if (head.httpMetadata?.contentType !== session.mime_type) {
+    return { status: "invalid" }
+  }
+  if (head.customMetadata?.sessionId !== session.id) {
+    return { status: "invalid" }
+  }
 
-  const headerLength = Math.min(head.size, 64)
-  if (headerLength <= 0) return "invalid"
+  const probeLength = Math.min(head.size, MAX_DIMENSION_PROBE_BYTES)
+  if (probeLength <= 0) return { status: "invalid" }
 
   let ranged: R2ObjectBody | null
   try {
     ranged = await bucket.get(session.object_key, {
-      range: { offset: 0, length: headerLength },
+      range: { offset: 0, length: probeLength },
     })
   } catch {
-    return "read_error"
+    return { status: "read_error" }
   }
-  if (!ranged) return "read_error"
+  if (!ranged) return { status: "read_error" }
 
-  let headerBytes: Uint8Array
+  let probeBytes: Uint8Array
   try {
-    headerBytes = new Uint8Array(await ranged.arrayBuffer())
+    probeBytes = new Uint8Array(await ranged.arrayBuffer())
   } catch {
-    return "read_error"
+    return { status: "read_error" }
   }
 
   try {
-    validateImageSignature(headerBytes, session.mime_type as AcceptedImageMime)
-    return "valid"
+    const mime = session.mime_type as AcceptedImageMime
+    validateImageSignature(probeBytes, mime)
+    const dims = parseImageDimensions(probeBytes, mime)
+    return {
+      status: "valid",
+      width: dims?.width ?? null,
+      height: dims?.height ?? null,
+    }
   } catch {
-    return "invalid"
+    return { status: "invalid" }
   }
 }
 
@@ -194,7 +210,7 @@ export async function reconcileStaleUploadSessions(
       head
     )
 
-    if (verification === "read_error") {
+    if (verification.status === "read_error") {
       await env.DB.prepare(
         `UPDATE upload_sessions
          SET lease_expires_at = ?, updated_at = ?
@@ -213,7 +229,7 @@ export async function reconcileStaleUploadSessions(
       continue
     }
 
-    if (verification === "valid") {
+    if (verification.status === "valid") {
       const publicUrl = buildPublicUrl(env.PUBLIC_BASE_URL, session.object_key)
       const searchText = normalizeSearchText(
         session.display_name,
@@ -227,6 +243,8 @@ export async function reconcileStaleUploadSessions(
         originalFilename: session.original_filename,
         mimeType: session.mime_type as AcceptedImageMime,
         sizeBytes: head.size,
+        width: verification.width,
+        height: verification.height,
         etag: head.etag,
         status: "ACTIVE",
         version: 1,
@@ -246,9 +264,9 @@ export async function reconcileStaleUploadSessions(
         env.DB.prepare(
           `INSERT OR IGNORE INTO assets (
             id, display_name, object_key, public_url, original_filename,
-            mime_type, size_bytes, etag, status, version, search_text,
+            mime_type, size_bytes, width, height, etag, status, version, search_text,
             created_by, created_at, updated_at
-          ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1, ?, ?, ?, ?
+          ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1, ?, ?, ?, ?
           WHERE changes() = 1`
         ).bind(
           assetDto.id,
@@ -258,6 +276,8 @@ export async function reconcileStaleUploadSessions(
           assetDto.originalFilename,
           assetDto.mimeType,
           assetDto.sizeBytes,
+          assetDto.width ?? null,
+          assetDto.height ?? null,
           assetDto.etag,
           searchText,
           assetDto.createdBy,

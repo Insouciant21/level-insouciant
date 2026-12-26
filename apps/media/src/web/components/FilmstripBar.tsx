@@ -2,14 +2,18 @@ import { useEffect, useRef } from "react"
 import type { MediaAssetDto } from "@level-insouciant/media-client"
 import { ChevronLeft, ChevronRight, Maximize2 } from "lucide-react"
 
+import { resolveMediaPreviewUrl, type DeliveryConfig } from "../utils"
+
 export function FilmstripBar({
   items,
   selectedId,
+  delivery,
   onSelect,
   onOpenLightbox,
 }: {
   items: MediaAssetDto[]
   selectedId: string | null
+  delivery?: DeliveryConfig
   onSelect: (asset: MediaAssetDto) => void
   onOpenLightbox: (asset: MediaAssetDto) => void
 }) {
@@ -83,7 +87,7 @@ export function FilmstripBar({
               }`}
             >
               <img
-                src={asset.publicUrl}
+                src={resolveMediaPreviewUrl(asset.publicUrl, "thumb", delivery)}
                 alt={asset.displayName}
                 loading="lazy"
                 className="size-full object-contain"

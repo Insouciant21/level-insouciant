@@ -13,6 +13,7 @@ import { uploadDirectBytes } from "@level-insouciant/media-client"
 export type AdminMeResponse = {
   email: string
   publicBaseUrl: string
+  imageTransformsEnabled?: boolean
   purgePolicy: PurgePolicy
   maxFileSize: number
   maxMultipartSize: number

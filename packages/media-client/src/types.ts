@@ -59,6 +59,8 @@ export type MediaAssetDto = {
   originalFilename: string
   mimeType: AcceptedImageMime
   sizeBytes: number
+  width?: number | null
+  height?: number | null
   etag: string | null
   status: MediaAssetStatus
   version: number

@@ -159,7 +159,7 @@ function MediaPicker({
                 >
                   <div className="aspect-square bg-black/20">
                     <img
-                      src={asset.publicUrl}
+                      src={asset.thumbnailUrl ?? asset.publicUrl}
                       alt=""
                       loading="lazy"
                       decoding="async"

@@ -1264,6 +1264,12 @@ function StudioApp() {
                           selectedId={selectedId}
                           viewMode={viewMode}
                           density={density}
+                          delivery={{
+                            publicBaseUrl: me.publicBaseUrl,
+                            imageTransformsEnabled: Boolean(
+                              me.imageTransformsEnabled
+                            ),
+                          }}
                           onSelect={handleSelectAsset}
                           onOpenLightbox={(asset) => {
                             setPinnedAsset(null)
@@ -1291,6 +1297,12 @@ function StudioApp() {
                           <FilmstripBar
                             items={visibleItems}
                             selectedId={selectedId}
+                            delivery={{
+                              publicBaseUrl: me.publicBaseUrl,
+                              imageTransformsEnabled: Boolean(
+                                me.imageTransformsEnabled
+                              ),
+                            }}
                             onSelect={(asset) => {
                               setPinnedAsset(null)
                               setSelectedId(asset.id)
@@ -1309,6 +1321,12 @@ function StudioApp() {
                       items={visibleItems}
                       selectedId={selectedId}
                       purgePolicy={me.purgePolicy}
+                      delivery={{
+                        publicBaseUrl: me.publicBaseUrl,
+                        imageTransformsEnabled: Boolean(
+                          me.imageTransformsEnabled
+                        ),
+                      }}
                       activeQuery={debouncedQuery}
                       onClearQuery={() => setSearchInput("")}
                       onSelect={handleSelectAsset}
@@ -1386,6 +1404,10 @@ function StudioApp() {
                 asset={selectedAsset}
                 mode={tab === "trash" ? "trash" : "library"}
                 purgePolicy={me.purgePolicy}
+                delivery={{
+                  publicBaseUrl: me.publicBaseUrl,
+                  imageTransformsEnabled: Boolean(me.imageTransformsEnabled),
+                }}
                 backdrop={backdrop}
                 onBackdropChange={setBackdrop}
                 onOpenLightbox={(asset) => setLightboxId(asset.id)}
@@ -1426,6 +1448,10 @@ function StudioApp() {
           asset={selectedAsset}
           mode={tab === "trash" ? "trash" : "library"}
           purgePolicy={me.purgePolicy}
+          delivery={{
+            publicBaseUrl: me.publicBaseUrl,
+            imageTransformsEnabled: Boolean(me.imageTransformsEnabled),
+          }}
           backdrop={backdrop}
           onBackdropChange={setBackdrop}
           onOpenLightbox={(asset) => {

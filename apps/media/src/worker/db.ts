@@ -20,6 +20,8 @@ export type AssetRow = {
   original_filename: string
   mime_type: string
   size_bytes: number
+  width?: number | null
+  height?: number | null
   etag: string | null
   status: string
   version: number
@@ -82,6 +84,8 @@ export function toAssetDto(row: AssetRow): MediaAssetDto {
     originalFilename: row.original_filename,
     mimeType: row.mime_type as AcceptedImageMime,
     sizeBytes: row.size_bytes,
+    width: typeof row.width === "number" ? row.width : null,
+    height: typeof row.height === "number" ? row.height : null,
     etag: row.etag,
     status: row.status as MediaAssetStatus,
     version: row.version,

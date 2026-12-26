@@ -12,6 +12,10 @@ import { measure } from "@/server/performance"
 
 import { CodeBlockFigure } from "@/components/blog/code-block-figure"
 import { normalizeMdxSource, type parseMdxTree } from "@/lib/mdx"
+import {
+  getBlogMediaDeliveryCacheKey,
+  resolveBlogMediaUrl,
+} from "@/lib/media/delivery"
 import { createHeadingIdFactory, extractTableOfContents } from "@/lib/toc"
 import { cn } from "@/lib/utils"
 
@@ -78,7 +82,9 @@ let renderedBytes = 0
 const MAX_CACHE_BYTES = 16 * 1024 * 1024
 
 function sourceKey(source: string) {
-  return createHash("sha256").update(source).digest("hex")
+  return createHash("sha256")
+    .update(`${getBlogMediaDeliveryCacheKey()}\0${source}`)
+    .digest("hex")
 }
 
 async function compileSource(source: string) {
@@ -154,15 +160,19 @@ async function renderSource(source: string, key: string) {
     headings[headingIndex++]?.id ?? fallbackId(text)
   let firstImage = true
   function BodyImage({
+    src,
     loading,
     fetchPriority,
     ...props
   }: ComponentPropsWithoutRef<"img">) {
     const defer = !firstImage && fetchPriority !== "high"
     firstImage = false
+    const resolvedSrc =
+      typeof src === "string" ? resolveBlogMediaUrl(src, "display") : src
     return (
       <img
         {...props}
+        src={resolvedSrc}
         fetchPriority={fetchPriority}
         loading={loading ?? (defer ? "lazy" : undefined)}
       />

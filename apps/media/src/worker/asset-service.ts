@@ -1,7 +1,9 @@
 import {
   buildPublicUrl,
+  MAX_DIMENSION_PROBE_BYTES,
   MAX_MEDIA_FILE_SIZE,
   normalizeSearchText,
+  parseImageDimensions,
   validateImageFileMetadata,
   validateImageSignature,
   type AcceptedImageMime,
@@ -483,6 +485,13 @@ export async function saveBufferedImageWithSession(
   const completedAt = new Date().toISOString()
   const publicUrl = buildPublicUrl(env.PUBLIC_BASE_URL, objectKey)
   const searchText = normalizeSearchText(displayName, filename)
+  const dims = parseImageDimensions(
+    input.bytes.subarray(
+      0,
+      Math.min(input.bytes.byteLength, MAX_DIMENSION_PROBE_BYTES)
+    ),
+    mimeType
+  )
   const asset: MediaAssetDto = {
     id: assetId,
     displayName,
@@ -491,6 +500,8 @@ export async function saveBufferedImageWithSession(
     originalFilename: filename,
     mimeType,
     sizeBytes: putObject.size,
+    width: dims?.width ?? null,
+    height: dims?.height ?? null,
     etag: putObject.etag,
     status: "ACTIVE",
     version: 1,
@@ -511,9 +522,9 @@ export async function saveBufferedImageWithSession(
       env.DB.prepare(
         `INSERT OR IGNORE INTO assets (
           id, display_name, object_key, public_url, original_filename,
-          mime_type, size_bytes, etag, status, version, search_text,
+          mime_type, size_bytes, width, height, etag, status, version, search_text,
           created_by, created_at, updated_at
-        ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1, ?, ?, ?, ?
+        ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1, ?, ?, ?, ?
         WHERE changes() = 1`
       ).bind(
         asset.id,
@@ -523,6 +534,8 @@ export async function saveBufferedImageWithSession(
         asset.originalFilename,
         asset.mimeType,
         asset.sizeBytes,
+        asset.width ?? null,
+        asset.height ?? null,
         asset.etag,
         searchText,
         asset.createdBy,

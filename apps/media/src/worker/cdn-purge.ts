@@ -8,6 +8,8 @@ const MAX_CDN_PURGE_ATTEMPTS = 48
 
 /**
  * Best-effort Cloudflare Zone exact-URL CDN cache purge after R2 object deletion.
+ * Note: Cloudflare automatically purges all `/cdn-cgi/image/...` transformed variants
+ * when the original source URL is purged, and rejects purging `/cdn-cgi/` paths directly.
  * Returns:
  *   - `null` when CF_ZONE_ID / CF_CACHE_PURGE_TOKEN are not configured
  *   - `true` when Cloudflare confirmed cache purge success
@@ -100,9 +102,9 @@ export async function enqueueFailedCdnPurge(
 }
 
 /**
- * Runs best-effort exact-URL CDN cache purge and persists failed attempts in
- * `cdn_purge_queue` so cron reconciliation retries them without touching the
- * already-finalized R2 deletion, D1 DELETED tombstone, or PURGED event.
+ * Runs best-effort exact-URL CDN cache purge for the original image URL
+ * (which also purges all Cloudflare Image Transformations variants) and
+ * persists failed attempts in `cdn_purge_queue` for cron retries.
  */
 export async function purgeCdnCacheUrlWithRetryQueue(
   env: Pick<Env, "DB" | "CF_ZONE_ID" | "CF_CACHE_PURGE_TOKEN">,

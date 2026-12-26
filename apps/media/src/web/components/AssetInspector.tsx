@@ -22,7 +22,9 @@ import {
   formatBytes,
   formatFullDateTime,
   formatShortMime,
+  resolveMediaPreviewUrl,
   useMediaQuery,
+  type DeliveryConfig,
   type PreviewBackdrop,
 } from "../utils"
 
@@ -41,6 +43,7 @@ export type AssetInspectorBodyProps = {
   asset: MediaAssetDto | null
   mode: "library" | "trash"
   purgePolicy: PurgePolicy
+  delivery?: DeliveryConfig
   backdrop: PreviewBackdrop
   onBackdropChange: (next: PreviewBackdrop) => void
   onOpenLightbox: (asset: MediaAssetDto) => void
@@ -57,6 +60,7 @@ function AssetInspectorDetail({
   asset,
   mode,
   purgePolicy,
+  delivery,
   backdrop,
   onBackdropChange,
   onOpenLightbox,
@@ -98,15 +102,32 @@ function AssetInspectorDetail({
     }
   }, [asset.displayName, editing])
 
-  // Decouple image dimensions from displayName so renaming does NOT erase resolution
+  const previewUrl = resolveMediaPreviewUrl(asset.publicUrl, "thumb", delivery)
+  const previewIsOriginal = previewUrl === asset.publicUrl
+  const serverDims =
+    typeof asset.width === "number" &&
+    asset.width > 0 &&
+    typeof asset.height === "number" &&
+    asset.height > 0
+      ? { w: asset.width, h: asset.height }
+      : null
+
+  // Decouple image dimensions from displayName so renaming does NOT erase resolution.
+  // Only trust DOM naturalWidth/naturalHeight when rendering the lossless original URL.
   useEffect(() => {
+    if (serverDims || !previewIsOriginal) {
+      setNaturalDims(null)
+      return
+    }
     const img = imgRef.current
     if (img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
       setNaturalDims({ w: img.naturalWidth, h: img.naturalHeight })
     } else {
       setNaturalDims(null)
     }
-  }, [asset.id, asset.publicUrl])
+  }, [asset.id, asset.publicUrl, previewIsOriginal, serverDims?.w, serverDims?.h])
+
+  const displayDims = serverDims ?? (previewIsOriginal ? naturalDims : null)
 
   const isPurgeFailed = asset.status === "PURGE_FAILED"
 
@@ -219,9 +240,10 @@ function AssetInspectorDetail({
           >
             <img
               ref={imgRef}
-              src={asset.publicUrl}
+              src={previewUrl}
               alt={asset.displayName}
               onLoad={(e) => {
+                if (serverDims || !previewIsOriginal) return
                 const img = e.currentTarget
                 if (img.naturalWidth > 0 && img.naturalHeight > 0) {
                   setNaturalDims({ w: img.naturalWidth, h: img.naturalHeight })
@@ -382,7 +404,10 @@ function AssetInspectorDetail({
                 onClick={() =>
                   void handleCopy(
                     "html",
-                    buildHtmlSnippet(asset.displayName, asset.publicUrl),
+                    buildHtmlSnippet(asset.displayName, asset.publicUrl, {
+                      width: displayDims?.w ?? asset.width,
+                      height: displayDims?.h ?? asset.height,
+                    }),
                     "HTML <img>"
                   )
                 }
@@ -429,11 +454,11 @@ function AssetInspectorDetail({
                 {formatShortMime(asset.mimeType)} · {formatBytes(asset.sizeBytes)}
               </dd>
             </div>
-            {naturalDims ? (
+            {displayDims ? (
               <div className="flex items-center justify-between gap-2 px-3 py-2">
                 <dt className="text-muted">原始分辨率</dt>
                 <dd className="font-mono text-fg tabular-nums">
-                  {naturalDims.w} × {naturalDims.h} px
+                  {displayDims.w} × {displayDims.h} px
                 </dd>
               </div>
             ) : null}

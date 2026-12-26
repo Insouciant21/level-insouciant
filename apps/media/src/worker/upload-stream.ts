@@ -1,4 +1,6 @@
 import {
+  MAX_DIMENSION_PROBE_BYTES,
+  parseImageDimensions,
   validateImageSignature,
   type AcceptedImageMime,
 } from "@level-insouciant/media-client"
@@ -32,7 +34,12 @@ export async function streamValidatedImageToR2(input: {
   expectedSize: number
   expectedMime: AcceptedImageMime
   cacheControl: string
-}): Promise<{ etag: string; sizeBytes: number }> {
+}): Promise<{
+  etag: string
+  sizeBytes: number
+  width: number | null
+  height: number | null
+}> {
   const {
     body,
     bucket,
@@ -106,7 +113,13 @@ export async function streamValidatedImageToR2(input: {
       if (!object) {
         throw new UploadStreamError("MEDIA_UPLOAD_CONFLICT", 409)
       }
-      return { etag: object.etag, sizeBytes: object.size }
+      const dims = parseImageDimensions(header, expectedMime)
+      return {
+        etag: object.etag,
+        sizeBytes: object.size,
+        width: dims?.width ?? null,
+        height: dims?.height ?? null,
+      }
     } catch (error) {
       if (error instanceof UploadStreamError) throw error
       throw new UploadStreamError("MEDIA_REQUEST_FAILED", 500, {
@@ -121,6 +134,10 @@ export async function streamValidatedImageToR2(input: {
   const abortController = new AbortController()
   let activeWriter: WritableStreamDefaultWriter<Uint8Array> | null = null
   let forwardedBytes = header.byteLength
+  const probeLimit = Math.min(expectedSize, MAX_DIMENSION_PROBE_BYTES)
+  const probeBuffer = new Uint8Array(probeLimit)
+  probeBuffer.set(header.subarray(0, probeLimit), 0)
+  let probeFilled = Math.min(header.byteLength, probeLimit)
   let heldTailByte: Uint8Array | null = null
   let upstreamEndedNormally = false
   let upstreamErroredBeforeSize = false
@@ -133,6 +150,12 @@ export async function streamValidatedImageToR2(input: {
   const byteCounter = new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, controller) {
       if (chunk.byteLength === 0) return
+      if (probeFilled < probeLimit) {
+        const remaining = probeLimit - probeFilled
+        const take = Math.min(remaining, chunk.byteLength)
+        probeBuffer.set(chunk.subarray(0, take), probeFilled)
+        probeFilled += take
+      }
       forwardedBytes += chunk.byteLength
       if (forwardedBytes > expectedSize) {
         sizeExceeded = true
@@ -280,7 +303,16 @@ export async function streamValidatedImageToR2(input: {
     if (!object) {
       throw new UploadStreamError("MEDIA_UPLOAD_CONFLICT", 409)
     }
-    return { etag: object.etag, sizeBytes: object.size }
+    const dims = parseImageDimensions(
+      probeBuffer.subarray(0, probeFilled),
+      expectedMime
+    )
+    return {
+      etag: object.etag,
+      sizeBytes: object.size,
+      width: dims?.width ?? null,
+      height: dims?.height ?? null,
+    }
   }
 
   // 3. Storage rejected early while client was still streaming -> 500 ambiguous.

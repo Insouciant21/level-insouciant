@@ -253,7 +253,12 @@ export function createUploadRoutes() {
       return c.json({ error: "MEDIA_UPLOAD_CONFLICT" }, 409)
     }
 
-    let uploadResult: { etag: string; sizeBytes: number }
+    let uploadResult: {
+      etag: string
+      sizeBytes: number
+      width: number | null
+      height: number | null
+    }
     try {
       uploadResult = await streamValidatedImageToR2({
         body: c.req.raw.body,
@@ -339,6 +344,8 @@ export function createUploadRoutes() {
       originalFilename: session.original_filename,
       mimeType: session.mime_type as AcceptedImageMime,
       sizeBytes: uploadResult.sizeBytes,
+      width: uploadResult.width,
+      height: uploadResult.height,
       etag: uploadResult.etag,
       status: "ACTIVE",
       version: 1,
@@ -360,9 +367,9 @@ export function createUploadRoutes() {
         c.env.DB.prepare(
           `INSERT OR IGNORE INTO assets (
             id, display_name, object_key, public_url, original_filename,
-            mime_type, size_bytes, etag, status, version, search_text,
+            mime_type, size_bytes, width, height, etag, status, version, search_text,
             created_by, created_at, updated_at
-          ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1, ?, ?, ?, ?
+          ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1, ?, ?, ?, ?
           WHERE changes() = 1`
         ).bind(
           asset.id,
@@ -372,6 +379,8 @@ export function createUploadRoutes() {
           asset.originalFilename,
           asset.mimeType,
           asset.sizeBytes,
+          asset.width ?? null,
+          asset.height ?? null,
           asset.etag,
           searchText,
           asset.createdBy,

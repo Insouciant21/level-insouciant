@@ -162,7 +162,7 @@ const MediaAssetCard = memo(function MediaAssetCard({
       >
         <div className="aspect-[16/10] overflow-hidden bg-black/20">
           <img
-            src={asset.publicUrl}
+            src={asset.thumbnailUrl ?? asset.publicUrl}
             alt={asset.displayName}
             loading={priority ? "eager" : "lazy"}
             decoding="async"
