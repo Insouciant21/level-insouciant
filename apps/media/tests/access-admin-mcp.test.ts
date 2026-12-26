@@ -630,6 +630,9 @@ describe("MCP Streamable HTTP endpoint", () => {
     expect(toolsJson.result.tools.map((t) => t.name)).toContain(
       "upload_small_image"
     )
+    expect(toolsJson.result.tools.map((t) => t.name)).toContain(
+      "import_image_from_url"
+    )
 
     // Inline small image upload
     let bin = ""

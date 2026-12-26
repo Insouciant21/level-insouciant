@@ -15,6 +15,10 @@ import {
 } from "lucide-react"
 
 import {
+  formatAssetByCopyPreset,
+  type CopyPresetState,
+} from "../copy-presets"
+import {
   backdropClassName,
   buildHtmlSnippet,
   buildMarkdownSnippet,
@@ -44,6 +48,7 @@ export type AssetInspectorBodyProps = {
   mode: "library" | "trash"
   purgePolicy: PurgePolicy
   delivery?: DeliveryConfig
+  copyPreset?: CopyPresetState
   backdrop: PreviewBackdrop
   onBackdropChange: (next: PreviewBackdrop) => void
   onOpenLightbox: (asset: MediaAssetDto) => void
@@ -61,6 +66,7 @@ function AssetInspectorDetail({
   mode,
   purgePolicy,
   delivery,
+  copyPreset,
   backdrop,
   onBackdropChange,
   onOpenLightbox,
@@ -421,6 +427,34 @@ function AssetInspectorDetail({
                 HTML
               </button>
             </div>
+
+            {copyPreset?.active === "custom" ? (
+              <button
+                type="button"
+                onClick={() =>
+                  void handleCopy(
+                    "custom",
+                    formatAssetByCopyPreset(
+                      {
+                        ...asset,
+                        width: displayDims?.w ?? asset.width,
+                        height: displayDims?.h ?? asset.height,
+                      },
+                      copyPreset
+                    ),
+                    "自定义模板"
+                  )
+                }
+                className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-accent/40 bg-accent-soft text-xs font-medium text-accent transition hover:border-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
+              >
+                {copiedKey === "custom" ? (
+                  <Check className="size-3.5 text-success" />
+                ) : (
+                  <Copy className="size-3.5" />
+                )}
+                按自定义模板复制
+              </button>
+            ) : null}
 
             <div className="flex items-center gap-1.5">
               <input

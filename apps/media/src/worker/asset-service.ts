@@ -1,4 +1,5 @@
 import {
+  ACCEPTED_IMAGE_MIMES,
   buildPublicUrl,
   MAX_DIMENSION_PROBE_BYTES,
   MAX_MEDIA_FILE_SIZE,
@@ -9,12 +10,22 @@ import {
   type AcceptedImageMime,
   type MediaAssetDto,
   type MediaAssetListResponse,
+  type MediaAssetSort,
+  type MediaFormatBreakdown,
+  type MediaStorageStats,
   type UploadSessionDto,
 } from "@level-insouciant/media-client"
 
 import type { TokenPrincipal } from "./auth"
 import { purgeCdnCacheUrlWithRetryQueue } from "./cdn-purge"
-import { createId, createObjectKey, generateToken, sha256Hex } from "./crypto"
+import {
+  createId,
+  createObjectKey,
+  generateToken,
+  normalizeSha256Hex,
+  sha256Hex,
+  sha256HexBytes,
+} from "./crypto"
 import {
   buildInsertEventStmt,
   toAssetDto,
@@ -27,20 +38,277 @@ import { getCacheControl, type Env } from "./env"
 const UPLOAD_TTL_MS = 5 * 60 * 1000
 const BUFFERED_LEASE_MS = 5 * 60 * 1000
 const PURGE_LEASE_MS = 2 * 60 * 1000
+const R2_FREE_QUOTA_BYTES = 10 * 1024 * 1024 * 1024
+const ACCEPTED_MIME_SET = new Set<string>(ACCEPTED_IMAGE_MIMES)
 
 export class MediaAppError extends Error {
   readonly code: string
-  readonly status: 400 | 401 | 403 | 404 | 409 | 410 | 413 | 500
+  readonly status: 400 | 401 | 403 | 404 | 409 | 410 | 413 | 422 | 500 | 502
 
   constructor(
     code: string,
-    status: 400 | 401 | 403 | 404 | 409 | 410 | 413 | 500
+    status: 400 | 401 | 403 | 404 | 409 | 410 | 413 | 422 | 500 | 502
   ) {
     super(code)
     this.name = "MediaAppError"
     this.code = code
     this.status = status
   }
+}
+
+export async function findActiveAssetBySha256(
+  env: Env,
+  input: {
+    sha256: string
+    sizeBytes: number
+    mimeType: AcceptedImageMime
+    createdBy: string | null
+    canReadAllAssets: boolean
+  }
+): Promise<MediaAssetDto | null> {
+  const allowAll = input.canReadAllAssets ? 1 : 0
+  if (allowAll === 0 && !input.createdBy) {
+    return null
+  }
+  const row = await env.DB.prepare(
+    `SELECT * FROM assets
+     WHERE status = 'ACTIVE' AND sha256 = ? AND size_bytes = ? AND mime_type = ?
+       AND (? = 1 OR created_by = ?)
+     ORDER BY created_at ASC, id ASC
+     LIMIT 1`
+  )
+    .bind(
+      input.sha256,
+      input.sizeBytes,
+      input.mimeType,
+      allowAll,
+      input.createdBy ?? ""
+    )
+    .first<AssetRow>()
+  return row ? toAssetDto(row) : null
+}
+
+/**
+ * Atomically commits a COMPLETED upload session in D1, either inserting a new
+ * ACTIVE asset + CREATED event OR pointing the session to the winning ACTIVE
+ * duplicate and recording `cleanup_object_key` for safe post-commit R2 cleanup.
+ * Guarantees:
+ *   1. Session ownership is atomically decided BEFORE any R2 deletion (prevents cron race).
+ *   2. Concurrent identical uploads produce at most ONE ACTIVE asset and ONE CREATED event.
+ *   3. Callers without `assets:read` only deduplicate against their own `created_by`.
+ */
+export async function commitUploadedAssetAtomically(
+  env: Env,
+  input: {
+    sessionId: string
+    tempObjectKey: string
+    asset: MediaAssetDto
+    sha256: string
+    expectedSha256?: string | null
+    searchText: string
+    canReadAllAssets: boolean
+    completedAt: string
+  }
+): Promise<
+  | { outcome: "created"; asset: MediaAssetDto }
+  | { outcome: "deduplicated"; asset: MediaAssetDto }
+  | { outcome: "hash_mismatch" }
+  | { outcome: "session_not_uploading" }
+> {
+  if (input.expectedSha256 && input.expectedSha256 !== input.sha256) {
+    const backoffIso = new Date(Date.now() + 2 * 60 * 1000).toISOString()
+    const claim = await env.DB.prepare(
+      `UPDATE upload_sessions
+       SET status = 'CLEANUP_PENDING', error_code = 'MEDIA_UPLOAD_CONFLICT',
+           lease_expires_at = ?, updated_at = ?
+       WHERE id = ? AND status = 'UPLOADING'`
+    )
+      .bind(backoffIso, input.completedAt, input.sessionId)
+      .run()
+
+    if ((claim.meta?.changes ?? 0) === 0) {
+      return { outcome: "session_not_uploading" }
+    }
+
+    try {
+      await env.BUCKET.delete(input.tempObjectKey)
+      await env.DB.prepare(
+        `UPDATE upload_sessions
+         SET status = 'FAILED', error_code = 'MEDIA_UPLOAD_CONFLICT', updated_at = ?
+         WHERE id = ? AND status = 'CLEANUP_PENDING'`
+      )
+        .bind(new Date().toISOString(), input.sessionId)
+        .run()
+        .catch(() => undefined)
+    } catch {
+      // Session remains CLEANUP_PENDING so cron reconciliation removes the temp R2 object.
+    }
+
+    return { outcome: "hash_mismatch" }
+  }
+
+  const allowAll = input.canReadAllAssets ? 1 : 0
+  const ownerFilter = input.asset.createdBy ?? ""
+  const canDedup = allowAll === 1 || ownerFilter.length > 0
+
+  const [sessionUpdateRes, assetInsertRes, , dedupUpdateRes] =
+    await env.DB.batch([
+      env.DB.prepare(
+        `UPDATE upload_sessions
+         SET status = 'COMPLETED', error_code = NULL, updated_at = ?
+         WHERE id = ? AND status = 'UPLOADING'`
+      ).bind(input.completedAt, input.sessionId),
+      canDedup
+        ? env.DB.prepare(
+            `INSERT OR IGNORE INTO assets (
+              id, display_name, object_key, public_url, original_filename,
+              mime_type, size_bytes, width, height, sha256, etag, status, version, search_text,
+              created_by, created_at, updated_at
+            ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1, ?, ?, ?, ?
+            WHERE changes() = 1
+              AND NOT EXISTS (
+                SELECT 1 FROM assets
+                WHERE status = 'ACTIVE' AND sha256 = ? AND size_bytes = ? AND mime_type = ?
+                  AND (? = 1 OR created_by = ?)
+              )`
+          ).bind(
+            input.asset.id,
+            input.asset.displayName,
+            input.asset.objectKey,
+            input.asset.publicUrl,
+            input.asset.originalFilename,
+            input.asset.mimeType,
+            input.asset.sizeBytes,
+            input.asset.width ?? null,
+            input.asset.height ?? null,
+            input.sha256,
+            input.asset.etag,
+            input.searchText,
+            input.asset.createdBy,
+            input.asset.createdAt,
+            input.asset.updatedAt,
+            input.sha256,
+            input.asset.sizeBytes,
+            input.asset.mimeType,
+            allowAll,
+            ownerFilter
+          )
+        : env.DB.prepare(
+            `INSERT OR IGNORE INTO assets (
+              id, display_name, object_key, public_url, original_filename,
+              mime_type, size_bytes, width, height, sha256, etag, status, version, search_text,
+              created_by, created_at, updated_at
+            ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1, ?, ?, ?, ?
+            WHERE changes() = 1`
+          ).bind(
+            input.asset.id,
+            input.asset.displayName,
+            input.asset.objectKey,
+            input.asset.publicUrl,
+            input.asset.originalFilename,
+            input.asset.mimeType,
+            input.asset.sizeBytes,
+            input.asset.width ?? null,
+            input.asset.height ?? null,
+            input.sha256,
+            input.asset.etag,
+            input.searchText,
+            input.asset.createdBy,
+            input.asset.createdAt,
+            input.asset.updatedAt
+          ),
+      buildInsertEventStmt(
+        env.DB,
+        {
+          assetId: input.asset.id,
+          assetVersion: 1,
+          eventType: "CREATED",
+          payload: input.asset,
+          createdAt: input.completedAt,
+        },
+        { onlyIfUpdated: true }
+      ),
+      canDedup
+        ? env.DB.prepare(
+            `UPDATE upload_sessions
+             SET asset_id = (
+                   SELECT id FROM assets
+                   WHERE status = 'ACTIVE' AND sha256 = ? AND size_bytes = ? AND mime_type = ?
+                     AND (? = 1 OR created_by = ?)
+                   ORDER BY created_at ASC, id ASC
+                   LIMIT 1
+                 ),
+                 deduplicated = 1,
+                 cleanup_object_key = ?,
+                 updated_at = ?
+             WHERE id = ?
+               AND status = 'COMPLETED'
+               AND deduplicated = 0
+               AND NOT EXISTS (SELECT 1 FROM assets WHERE id = upload_sessions.asset_id)
+               AND EXISTS (
+                 SELECT 1 FROM assets
+                 WHERE status = 'ACTIVE' AND sha256 = ? AND size_bytes = ? AND mime_type = ?
+                   AND (? = 1 OR created_by = ?)
+               )`
+          ).bind(
+            input.sha256,
+            input.asset.sizeBytes,
+            input.asset.mimeType,
+            allowAll,
+            ownerFilter,
+            input.tempObjectKey,
+            input.completedAt,
+            input.sessionId,
+            input.sha256,
+            input.asset.sizeBytes,
+            input.asset.mimeType,
+            allowAll,
+            ownerFilter
+          )
+        : env.DB.prepare(`SELECT 0 WHERE 0`),
+    ])
+
+  if ((sessionUpdateRes?.meta?.changes ?? 0) === 0) {
+    return { outcome: "session_not_uploading" }
+  }
+
+  if ((assetInsertRes?.meta?.changes ?? 0) === 1) {
+    return { outcome: "created", asset: input.asset }
+  }
+
+  if ((dedupUpdateRes?.meta?.changes ?? 0) === 1) {
+    // Best-effort cleanup of the now-unreferenced temporary R2 object.
+    // If delete throws or ack is lost, `cleanup_object_key` remains in D1 for cron retry.
+    try {
+      await env.BUCKET.delete(input.tempObjectKey)
+      await env.DB.prepare(
+        `UPDATE upload_sessions SET cleanup_object_key = NULL WHERE id = ?`
+      )
+        .bind(input.sessionId)
+        .run()
+        .catch(() => undefined)
+    } catch {
+      // Cron reconciliation will clean up `cleanup_object_key`.
+    }
+
+    const updatedSession = await env.DB.prepare(
+      `SELECT asset_id FROM upload_sessions WHERE id = ?`
+    )
+      .bind(input.sessionId)
+      .first<{ asset_id: string }>()
+    if (updatedSession) {
+      const winnerRow = await env.DB.prepare(
+        `SELECT * FROM assets WHERE id = ?`
+      )
+        .bind(updatedSession.asset_id)
+        .first<AssetRow>()
+      if (winnerRow) {
+        return { outcome: "deduplicated", asset: toAssetDto(winnerRow) }
+      }
+    }
+  }
+
+  throw new MediaAppError("MEDIA_REQUEST_FAILED", 500)
 }
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -69,17 +337,35 @@ export function canReadUploadSession(
   return false
 }
 
+function resolveOrderBy(sort?: string): string {
+  switch (sort as MediaAssetSort | undefined) {
+    case "created_asc":
+      return "created_at ASC, id ASC"
+    case "size_desc":
+      return "size_bytes DESC, created_at DESC, id DESC"
+    case "size_asc":
+      return "size_bytes ASC, created_at DESC, id DESC"
+    case "created_desc":
+    default:
+      return "created_at DESC, id DESC"
+  }
+}
+
 export async function listAssetsFromDb(
   env: Env,
   input: {
     query?: string
     status?: string
+    mimeType?: string
+    sort?: string
     page?: number
     pageSize?: number
   }
 ): Promise<MediaAssetListResponse> {
   const query = input.query?.trim().toLowerCase() ?? ""
   const statusParam = input.status?.trim().toLowerCase() ?? "active"
+  const mimeParam = input.mimeType?.trim().toLowerCase() ?? ""
+  const orderBy = resolveOrderBy(input.sort?.trim().toLowerCase())
   const page = Math.min(100_000, Math.max(1, Math.floor(input.page ?? 1)))
   const pageSize = Math.min(100, Math.max(1, Math.floor(input.pageSize ?? 24)))
 
@@ -94,6 +380,11 @@ export async function listAssetsFromDb(
     conditions.push("status = 'ACTIVE'")
   }
 
+  if (mimeParam && ACCEPTED_MIME_SET.has(mimeParam)) {
+    conditions.push("mime_type = ?")
+    binds.push(mimeParam)
+  }
+
   if (query) {
     conditions.push("instr(search_text, ?) > 0")
     binds.push(query)
@@ -105,7 +396,7 @@ export async function listAssetsFromDb(
   const [rowsResult, countResult] = await env.DB.batch([
     env.DB.prepare(
       `SELECT * FROM assets ${whereClause}
-       ORDER BY created_at DESC, id DESC
+       ORDER BY ${orderBy}
        LIMIT ? OFFSET ?`
     ).bind(...binds, pageSize, offset),
     env.DB.prepare(
@@ -127,6 +418,66 @@ export async function listAssetsFromDb(
   }
 }
 
+export async function getStorageStatsFromDb(
+  env: Env
+): Promise<MediaStorageStats> {
+  const [summaryRes, formatRes, largestRes] = await env.DB.batch([
+    env.DB.prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN status = 'ACTIVE' THEN 1 ELSE 0 END), 0) AS active_count,
+         COALESCE(SUM(CASE WHEN status = 'ACTIVE' THEN size_bytes ELSE 0 END), 0) AS active_bytes,
+         COALESCE(SUM(CASE WHEN status IN ('TRASHED', 'PURGE_FAILED') THEN 1 ELSE 0 END), 0) AS trashed_count,
+         COALESCE(SUM(CASE WHEN status IN ('TRASHED', 'PURGE_FAILED') THEN size_bytes ELSE 0 END), 0) AS trashed_bytes
+       FROM assets
+       WHERE status IN ('ACTIVE', 'TRASHED', 'PURGE_FAILED')`
+    ),
+    env.DB.prepare(
+      `SELECT mime_type, COUNT(*) AS count, COALESCE(SUM(size_bytes), 0) AS size_bytes
+       FROM assets
+       WHERE status = 'ACTIVE'
+       GROUP BY mime_type
+       ORDER BY size_bytes DESC, mime_type ASC`
+    ),
+    env.DB.prepare(
+      `SELECT * FROM assets
+       WHERE status = 'ACTIVE'
+       ORDER BY size_bytes DESC, id DESC
+       LIMIT 10`
+    ),
+  ])
+
+  const summary = (summaryRes?.results?.[0] ?? {}) as {
+    active_count?: number
+    active_bytes?: number
+    trashed_count?: number
+    trashed_bytes?: number
+  }
+  const formatRows = (formatRes?.results ?? []) as Array<{
+    mime_type: string
+    count: number
+    size_bytes: number
+  }>
+  const largestRows = (largestRes?.results ?? []) as AssetRow[]
+
+  const byFormat: MediaFormatBreakdown[] = formatRows
+    .filter((row) => ACCEPTED_MIME_SET.has(row.mime_type))
+    .map((row) => ({
+      mimeType: row.mime_type as AcceptedImageMime,
+      count: Number(row.count ?? 0),
+      sizeBytes: Number(row.size_bytes ?? 0),
+    }))
+
+  return {
+    activeCount: Number(summary.active_count ?? 0),
+    activeBytes: Number(summary.active_bytes ?? 0),
+    trashedCount: Number(summary.trashed_count ?? 0),
+    trashedBytes: Number(summary.trashed_bytes ?? 0),
+    quotaBytes: R2_FREE_QUOTA_BYTES,
+    byFormat,
+    largestAssets: largestRows.map(toAssetDto),
+  }
+}
+
 export async function getAssetFromDb(
   env: Env,
   id: string
@@ -140,6 +491,29 @@ export async function getAssetFromDb(
   return toAssetDto(row)
 }
 
+/**
+ * Redacts cross-owner metadata (original owner email, display name, original filename)
+ * when a deduplicated asset is returned to a caller that only holds a short-lived
+ * uploadToken or lacks `assets:read` scope.
+ */
+export function redactCrossOwnerAsset(
+  asset: MediaAssetDto,
+  session: Pick<
+    UploadSessionRow,
+    "created_by" | "display_name" | "original_filename"
+  >
+): MediaAssetDto {
+  if (asset.createdBy === session.created_by) {
+    return asset
+  }
+  return {
+    ...asset,
+    displayName: session.display_name,
+    originalFilename: session.original_filename,
+    createdBy: null,
+  }
+}
+
 async function resolveExistingIdempotentSession(
   env: Env,
   existing: UploadSessionRow,
@@ -147,6 +521,7 @@ async function resolveExistingIdempotentSession(
     filename: string
     mimeType: AcceptedImageMime
     sizeBytes: number
+    sha256: string | null
     originUrl: string
     rotateToken: boolean
   }
@@ -159,12 +534,23 @@ async function resolveExistingIdempotentSession(
     throw new MediaAppError("MEDIA_UPLOAD_CONFLICT", 409)
   }
 
+  if (
+    existing.expected_sha256 &&
+    input.sha256 &&
+    existing.expected_sha256 !== input.sha256
+  ) {
+    throw new MediaAppError("MEDIA_UPLOAD_CONFLICT", 409)
+  }
+
   const nowIso = new Date().toISOString()
 
   if (existing.status === "COMPLETED") {
     const assetRow = await env.DB.prepare(`SELECT * FROM assets WHERE id = ?`)
       .bind(existing.asset_id)
       .first<AssetRow>()
+    if (input.sha256 && assetRow?.sha256 && assetRow.sha256 !== input.sha256) {
+      throw new MediaAppError("MEDIA_UPLOAD_CONFLICT", 409)
+    }
     return {
       session: toUploadSessionDto(existing, input.originUrl, {
         asset: assetRow ? toAssetDto(assetRow) : null,
@@ -187,7 +573,10 @@ async function resolveExistingIdempotentSession(
 
     // Do NOT silently rotate the winning session's token on concurrent/normal idempotent replay;
     // return 409 so the original winner's uploadToken stays valid unless rotation is explicitly requested.
-    if (!input.rotateToken) {
+    if (
+      !input.rotateToken ||
+      (existing.expected_sha256 ?? null) !== (input.sha256 ?? null)
+    ) {
       throw new MediaAppError("MEDIA_UPLOAD_CONFLICT", 409)
     }
 
@@ -228,7 +617,9 @@ export async function createUploadSessionInDb(
     displayName?: string
     mimeType: string
     sizeBytes: number
+    sha256?: string | null
     createdBy: string
+    canReadAllAssets?: boolean
     originUrl: string
     idempotencyKey?: string | null
     rotateToken?: boolean
@@ -255,6 +646,9 @@ export async function createUploadSessionInDb(
   const displayName = (input.displayName?.trim() || filename).slice(0, 200)
   const idempotencyKey = input.idempotencyKey?.trim().slice(0, 128) || null
   const rotateToken = Boolean(input.rotateToken)
+  const canReadAllAssets = Boolean(input.canReadAllAssets)
+  const allowCrossOwnerDedup = canReadAllAssets ? 1 : 0
+  const preflightSha256 = normalizeSha256Hex(input.sha256)
 
   if (idempotencyKey) {
     const existing = await env.DB.prepare(
@@ -270,9 +664,126 @@ export async function createUploadSessionInDb(
         filename,
         mimeType,
         sizeBytes: input.sizeBytes,
+        sha256: preflightSha256,
         originUrl: input.originUrl,
         rotateToken,
       })
+    }
+  }
+
+  // Atomic pre-flight instant deduplication: verify target is still ACTIVE and authorized
+  // inside the INSERT ... SELECT transaction itself so concurrent trashing cleanly falls back
+  // to creating a normal PENDING upload session instead of returning a stale ACTIVE snapshot.
+  if (preflightSha256 && (allowCrossOwnerDedup === 1 || input.createdBy.length > 0)) {
+    const now = new Date()
+    const nowIso = now.toISOString()
+    const expiresAt = new Date(now.getTime() + UPLOAD_TTL_MS).toISOString()
+    const uploadId = createId()
+    const placeholderObjectKey = `dedup/${uploadId}`
+    const { secret: internalToken } = generateToken("up")
+    const tokenDigest = await sha256Hex(internalToken)
+
+    try {
+      const [insertRes, assetRes] = await env.DB.batch([
+        env.DB.prepare(
+          `INSERT INTO upload_sessions (
+            id, token_digest, asset_id, object_key, original_filename,
+            display_name, mime_type, expected_size, idempotency_key,
+            created_by, status, deduplicated, allow_cross_owner_dedup,
+            expected_sha256, expires_at, created_at, updated_at
+          )
+          SELECT ?, ?, a.id, ?, ?, ?, ?, ?, ?, ?, 'COMPLETED', 1, ?, ?, ?, ?, ?
+          FROM assets a
+          WHERE a.status = 'ACTIVE'
+            AND a.sha256 = ? AND a.size_bytes = ? AND a.mime_type = ?
+            AND (? = 1 OR a.created_by = ?)
+          ORDER BY a.created_at ASC, a.id ASC
+          LIMIT 1`
+        ).bind(
+          uploadId,
+          tokenDigest,
+          placeholderObjectKey,
+          filename,
+          displayName,
+          mimeType,
+          input.sizeBytes,
+          idempotencyKey,
+          input.createdBy,
+          allowCrossOwnerDedup,
+          preflightSha256,
+          expiresAt,
+          nowIso,
+          nowIso,
+          preflightSha256,
+          input.sizeBytes,
+          mimeType,
+          allowCrossOwnerDedup,
+          input.createdBy
+        ),
+        env.DB.prepare(
+          `SELECT a.* FROM upload_sessions u
+           JOIN assets a ON a.id = u.asset_id
+           WHERE u.id = ?
+           LIMIT 1`
+        ).bind(uploadId),
+      ])
+
+      if ((insertRes?.meta?.changes ?? 0) === 1) {
+        const matchedRow = (assetRes?.results?.[0] ?? null) as AssetRow | null
+        if (matchedRow) {
+          const matchedAsset = toAssetDto(matchedRow)
+          const dedupRow: UploadSessionRow = {
+            id: uploadId,
+            token_digest: tokenDigest,
+            asset_id: matchedAsset.id,
+            object_key: placeholderObjectKey,
+            original_filename: filename,
+            display_name: displayName,
+            mime_type: mimeType,
+            expected_size: input.sizeBytes,
+            idempotency_key: idempotencyKey,
+            created_by: input.createdBy,
+            status: "COMPLETED",
+            error_code: null,
+            deduplicated: 1,
+            allow_cross_owner_dedup: allowCrossOwnerDedup,
+            cleanup_object_key: null,
+            expected_sha256: preflightSha256,
+            expires_at: expiresAt,
+            created_at: nowIso,
+            updated_at: nowIso,
+          }
+
+          return {
+            session: toUploadSessionDto(dedupRow, input.originUrl, {
+              asset: matchedAsset,
+              deduplicated: true,
+            }),
+            created: false,
+          }
+        }
+      }
+    } catch (error) {
+      if (idempotencyKey) {
+        const winner = await env.DB.prepare(
+          `SELECT * FROM upload_sessions
+           WHERE created_by = ? AND idempotency_key = ?
+           LIMIT 1`
+        )
+          .bind(input.createdBy, idempotencyKey)
+          .first<UploadSessionRow>()
+        if (winner) {
+          return resolveExistingIdempotentSession(env, winner, {
+            filename,
+            mimeType,
+            sizeBytes: input.sizeBytes,
+            sha256: preflightSha256,
+            originUrl: input.originUrl,
+            rotateToken: false,
+          })
+        }
+      }
+      throw error
     }
   }
 
@@ -290,8 +801,9 @@ export async function createUploadSessionInDb(
       `INSERT INTO upload_sessions (
         id, token_digest, asset_id, object_key, original_filename,
         display_name, mime_type, expected_size, idempotency_key,
-        created_by, status, expires_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)`
+        created_by, status, allow_cross_owner_dedup, expected_sha256,
+        expires_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?)`
     )
       .bind(
         uploadId,
@@ -304,6 +816,8 @@ export async function createUploadSessionInDb(
         input.sizeBytes,
         idempotencyKey,
         input.createdBy,
+        allowCrossOwnerDedup,
+        preflightSha256,
         expiresAt,
         nowIso,
         nowIso
@@ -325,6 +839,7 @@ export async function createUploadSessionInDb(
           filename,
           mimeType,
           sizeBytes: input.sizeBytes,
+          sha256: preflightSha256,
           originUrl: input.originUrl,
           rotateToken: false,
         })
@@ -369,8 +884,9 @@ export async function saveBufferedImageWithSession(
     bytes: Uint8Array
     maxBytes: number
     createdBy: string
+    canReadAllAssets?: boolean
   }
-): Promise<MediaAssetDto> {
+): Promise<{ asset: MediaAssetDto; deduplicated: boolean }> {
   const filename = input.filename.trim()
   if (!filename || filename.length > 255) {
     throw new MediaAppError("INVALID_MEDIA_FILE", 400)
@@ -394,6 +910,19 @@ export async function saveBufferedImageWithSession(
     )
   }
 
+  const canReadAllAssets = Boolean(input.canReadAllAssets)
+  const contentSha256 = await sha256HexBytes(input.bytes)
+  const existingAsset = await findActiveAssetBySha256(env, {
+    sha256: contentSha256,
+    sizeBytes: input.bytes.byteLength,
+    mimeType,
+    createdBy: input.createdBy,
+    canReadAllAssets,
+  })
+  if (existingAsset) {
+    return { asset: existingAsset, deduplicated: true }
+  }
+
   const now = new Date()
   const nowIso = now.toISOString()
   const expiresAt = new Date(now.getTime() + UPLOAD_TTL_MS).toISOString()
@@ -411,8 +940,8 @@ export async function saveBufferedImageWithSession(
     `INSERT INTO upload_sessions (
       id, token_digest, asset_id, object_key, original_filename,
       display_name, mime_type, expected_size, created_by,
-      status, expires_at, lease_expires_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'UPLOADING', ?, ?, ?, ?)`
+      status, allow_cross_owner_dedup, expires_at, lease_expires_at, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'UPLOADING', ?, ?, ?, ?, ?)`
   )
     .bind(
       sessionId,
@@ -424,6 +953,7 @@ export async function saveBufferedImageWithSession(
       mimeType,
       input.bytes.byteLength,
       input.createdBy,
+      canReadAllAssets ? 1 : 0,
       expiresAt,
       leaseExpiresAt,
       nowIso,
@@ -502,6 +1032,7 @@ export async function saveBufferedImageWithSession(
     sizeBytes: putObject.size,
     width: dims?.width ?? null,
     height: dims?.height ?? null,
+    sha256: contentSha256,
     etag: putObject.etag,
     status: "ACTIVE",
     version: 1,
@@ -513,64 +1044,40 @@ export async function saveBufferedImageWithSession(
   }
 
   try {
-    const [sessionUpdateRes] = await env.DB.batch([
-      env.DB.prepare(
-        `UPDATE upload_sessions
-         SET status = 'COMPLETED', error_code = NULL, updated_at = ?
-         WHERE id = ? AND status = 'UPLOADING'`
-      ).bind(completedAt, sessionId),
-      env.DB.prepare(
-        `INSERT OR IGNORE INTO assets (
-          id, display_name, object_key, public_url, original_filename,
-          mime_type, size_bytes, width, height, etag, status, version, search_text,
-          created_by, created_at, updated_at
-        ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1, ?, ?, ?, ?
-        WHERE changes() = 1`
-      ).bind(
-        asset.id,
-        asset.displayName,
-        asset.objectKey,
-        asset.publicUrl,
-        asset.originalFilename,
-        asset.mimeType,
-        asset.sizeBytes,
-        asset.width ?? null,
-        asset.height ?? null,
-        asset.etag,
-        searchText,
-        asset.createdBy,
-        asset.createdAt,
-        asset.updatedAt
-      ),
-      buildInsertEventStmt(
-        env.DB,
-        {
-          assetId: asset.id,
-          assetVersion: 1,
-          eventType: "CREATED",
-          payload: asset,
-          createdAt: completedAt,
-        },
-        { onlyIfUpdated: true }
-      ),
-    ])
+    const commit = await commitUploadedAssetAtomically(env, {
+      sessionId,
+      tempObjectKey: objectKey,
+      asset,
+      sha256: contentSha256,
+      searchText,
+      canReadAllAssets,
+      completedAt,
+    })
 
-    if ((sessionUpdateRes?.meta?.changes ?? 0) === 1) {
-      return asset
+    if (commit.outcome === "created") {
+      return { asset: commit.asset, deduplicated: false }
+    }
+    if (commit.outcome === "deduplicated") {
+      return { asset: commit.asset, deduplicated: true }
     }
 
     const latest = await env.DB.prepare(
-      `SELECT status FROM upload_sessions WHERE id = ?`
+      `SELECT status, asset_id, deduplicated FROM upload_sessions WHERE id = ?`
     )
       .bind(sessionId)
-      .first<{ status: string }>()
+      .first<{ status: string; asset_id: string; deduplicated?: number }>()
     if (latest?.status === "COMPLETED") {
       const committed = await env.DB.prepare(
         `SELECT * FROM assets WHERE id = ?`
       )
-        .bind(assetId)
+        .bind(latest.asset_id)
         .first<AssetRow>()
-      if (committed) return toAssetDto(committed)
+      if (committed) {
+        return {
+          asset: toAssetDto(committed),
+          deduplicated: latest.deduplicated === 1,
+        }
+      }
     }
 
     // Session was expired/failed before commit: mark CLEANUP_PENDING so object cannot orphan.
@@ -584,13 +1091,23 @@ export async function saveBufferedImageWithSession(
   } catch (error) {
     if (error instanceof MediaAppError) throw error
     try {
-      const committed = await env.DB.prepare(
-        `SELECT * FROM assets WHERE id = ?`
+      const latest = await env.DB.prepare(
+        `SELECT status, asset_id, deduplicated FROM upload_sessions WHERE id = ?`
       )
-        .bind(assetId)
-        .first<AssetRow>()
-      if (committed) {
-        return toAssetDto(committed)
+        .bind(sessionId)
+        .first<{ status: string; asset_id: string; deduplicated?: number }>()
+      if (latest?.status === "COMPLETED") {
+        const committed = await env.DB.prepare(
+          `SELECT * FROM assets WHERE id = ?`
+        )
+          .bind(latest.asset_id)
+          .first<AssetRow>()
+        if (committed) {
+          return {
+            asset: toAssetDto(committed),
+            deduplicated: latest.deduplicated === 1,
+          }
+        }
       }
     } catch {
       // Session remains UPLOADING for scheduled reconciliation.

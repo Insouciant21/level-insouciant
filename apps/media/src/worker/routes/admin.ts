@@ -9,6 +9,7 @@ import {
 import type { AdminIdentity, AdminIdentityProvider } from "../access"
 import {
   createUploadSessionInDb,
+  getStorageStatsFromDb,
   isPlainObject,
   listAssetsFromDb,
   MediaAppError,
@@ -21,6 +22,9 @@ import type { AppVariables } from "../auth"
 import { createId, generateToken, sha256Hex } from "../crypto"
 import { toTokenDto, type TokenRow } from "../db"
 import { getPurgePolicy, isImageTransformsEnabled, type Env } from "../env"
+import { importImageFromUrl } from "../url-import"
+
+const MAX_BATCH_IDS = 50
 
 type AdminVariables = AppVariables & {
   adminIdentity: AdminIdentity | null
@@ -99,10 +103,17 @@ export function createAdminRoutes(
     const result = await listAssetsFromDb(c.env, {
       query: c.req.query("query"),
       status: c.req.query("status"),
+      mimeType: c.req.query("mimeType"),
+      sort: c.req.query("sort"),
       page: Number.isFinite(pageRaw) ? pageRaw : 1,
       pageSize: Number.isFinite(pageSizeRaw) ? pageSizeRaw : 24,
     })
     return c.json(result)
+  })
+
+  router.get("/admin-api/stats", async (c) => {
+    const stats = await getStorageStatsFromDb(c.env)
+    return c.json({ data: stats })
   })
 
   router.post("/admin-api/uploads", async (c) => {
@@ -130,7 +141,9 @@ export function createAdminRoutes(
           typeof rawBody.sizeBytes === "number"
             ? rawBody.sizeBytes
             : Number.NaN,
+        sha256: typeof rawBody.sha256 === "string" ? rawBody.sha256 : null,
         createdBy: `admin:${identity.email}`,
+        canReadAllAssets: true,
         originUrl: new URL(c.req.url).origin,
         idempotencyKey: c.req.header("Idempotency-Key"),
         rotateToken,
@@ -139,6 +152,112 @@ export function createAdminRoutes(
     } catch (error) {
       return handleError(c, error)
     }
+  })
+
+  router.post("/admin-api/assets/import-url", async (c) => {
+    const identity = c.get("adminIdentity")!
+    let rawBody: unknown
+    try {
+      rawBody = await c.req.json()
+    } catch {
+      return c.json({ error: "INVALID_IMPORT_URL" }, 400)
+    }
+    if (!isPlainObject(rawBody) || typeof rawBody.url !== "string") {
+      return c.json({ error: "INVALID_IMPORT_URL" }, 400)
+    }
+
+    try {
+      const { asset, deduplicated } = await importImageFromUrl(c.env, {
+        url: rawBody.url,
+        displayName:
+          typeof rawBody.displayName === "string"
+            ? rawBody.displayName
+            : undefined,
+        createdBy: `admin:${identity.email}`,
+        canReadAllAssets: true,
+      })
+      return c.json(
+        { data: asset, deduplicated },
+        deduplicated ? 200 : 201
+      )
+    } catch (error) {
+      return handleError(c, error)
+    }
+  })
+
+  const parseBatchIds = (rawBody: unknown): string[] | null => {
+    if (!isPlainObject(rawBody) || !Array.isArray(rawBody.ids)) return null
+    const unique: string[] = []
+    const seen = new Set<string>()
+    for (const item of rawBody.ids) {
+      if (typeof item !== "string") return null
+      const trimmed = item.trim()
+      if (!trimmed || seen.has(trimmed)) continue
+      seen.add(trimmed)
+      unique.push(trimmed)
+    }
+    if (unique.length === 0 || unique.length > MAX_BATCH_IDS) return null
+    return unique
+  }
+
+  router.post("/admin-api/assets/batch-trash", async (c) => {
+    let rawBody: unknown
+    try {
+      rawBody = await c.req.json()
+    } catch {
+      return c.json({ error: "MEDIA_REQUEST_FAILED" }, 400)
+    }
+    const ids = parseBatchIds(rawBody)
+    if (!ids) {
+      return c.json({ error: "MEDIA_REQUEST_FAILED" }, 400)
+    }
+
+    const succeeded = []
+    const failed: Array<{ id: string; error: string }> = []
+    for (const id of ids) {
+      try {
+        succeeded.push(await trashAssetInDb(c.env, id))
+      } catch (error) {
+        failed.push({
+          id,
+          error:
+            error instanceof MediaAppError
+              ? error.code
+              : "MEDIA_REQUEST_FAILED",
+        })
+      }
+    }
+    return c.json({ succeeded, failed })
+  })
+
+  router.post("/admin-api/assets/batch-restore", async (c) => {
+    let rawBody: unknown
+    try {
+      rawBody = await c.req.json()
+    } catch {
+      return c.json({ error: "MEDIA_REQUEST_FAILED" }, 400)
+    }
+    const ids = parseBatchIds(rawBody)
+    if (!ids) {
+      return c.json({ error: "MEDIA_REQUEST_FAILED" }, 400)
+    }
+
+    const succeeded = []
+    const failed: Array<{ id: string; error: string }> = []
+    for (const id of ids) {
+      try {
+        succeeded.push(await restoreAssetInDb(c.env, id))
+      } catch (error) {
+        failed.push({
+          id,
+          error:
+            error instanceof MediaAppError
+              ? error.code
+              : "MEDIA_REQUEST_FAILED",
+        })
+      }
+    }
+    return c.json({ succeeded, failed })
   })
 
   router.patch("/admin-api/assets/:id", async (c) => {

@@ -22,6 +22,7 @@ export type AssetRow = {
   size_bytes: number
   width?: number | null
   height?: number | null
+  sha256?: string | null
   etag: string | null
   status: string
   version: number
@@ -62,6 +63,10 @@ export type UploadSessionRow = {
   error_code: string | null
   expires_at: string
   lease_expires_at?: string | null
+  deduplicated?: number | null
+  allow_cross_owner_dedup?: number | null
+  cleanup_object_key?: string | null
+  expected_sha256?: string | null
   created_at: string
   updated_at: string
 }
@@ -86,6 +91,7 @@ export function toAssetDto(row: AssetRow): MediaAssetDto {
     sizeBytes: row.size_bytes,
     width: typeof row.width === "number" ? row.width : null,
     height: typeof row.height === "number" ? row.height : null,
+    sha256: typeof row.sha256 === "string" ? row.sha256 : null,
     etag: row.etag,
     status: row.status as MediaAssetStatus,
     version: row.version,
@@ -123,13 +129,22 @@ export function toUploadSessionDto(
   options?: {
     uploadToken?: string
     asset?: MediaAssetDto | null
+    deduplicated?: boolean
   }
 ): UploadSessionDto {
   const base = originUrl.replace(/\/+$/, "")
+  const isDeduplicated =
+    options?.deduplicated !== undefined
+      ? options.deduplicated
+      : row.deduplicated === 1
+  const resolvedObjectKey =
+    row.status === "COMPLETED" && options?.asset
+      ? options.asset.objectKey
+      : row.object_key
   return {
     uploadId: row.id,
     assetId: row.asset_id,
-    objectKey: row.object_key,
+    objectKey: resolvedObjectKey,
     uploadUrl: `${base}/api/v1/uploads/${encodeURIComponent(row.id)}`,
     ...(options?.uploadToken ? { uploadToken: options.uploadToken } : {}),
     expiresAt: row.expires_at,
@@ -141,6 +156,7 @@ export function toUploadSessionDto(
     status: row.status as UploadSessionStatus,
     errorCode: row.error_code,
     ...(options?.asset !== undefined ? { asset: options.asset } : {}),
+    ...(isDeduplicated ? { deduplicated: true } : {}),
   }
 }
 

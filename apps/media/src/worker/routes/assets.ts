@@ -3,6 +3,7 @@ import { MAX_MULTIPART_FILE_SIZE } from "@level-insouciant/media-client"
 
 import {
   getAssetFromDb,
+  getStorageStatsFromDb,
   isPlainObject,
   listAssetsFromDb,
   MediaAppError,
@@ -19,6 +20,7 @@ import {
   type Env,
 } from "../env"
 import { readBoundedBody } from "../http-utils"
+import { importImageFromUrl } from "../url-import"
 
 const MULTIPART_OVERHEAD_BYTES = 64 * 1024
 
@@ -49,11 +51,57 @@ export function createAssetRoutes() {
     const result = await listAssetsFromDb(c.env, {
       query: c.req.query("query"),
       status: c.req.query("status"),
+      mimeType: c.req.query("mimeType"),
+      sort: c.req.query("sort"),
       page: Number.isFinite(pageRaw) ? pageRaw : 1,
       pageSize: Number.isFinite(pageSizeRaw) ? pageSizeRaw : 24,
     })
     return c.json(result)
   })
+
+  router.get("/api/v1/stats", requireAnyScope("assets:read"), async (c) => {
+    const stats = await getStorageStatsFromDb(c.env)
+    return c.json({ data: stats })
+  })
+
+  router.post(
+    "/api/v1/assets/import-url",
+    requireAnyScope("assets:upload"),
+    async (c) => {
+      const principal = c.get("principal")!
+      let rawBody: unknown
+      try {
+        rawBody = await c.req.json()
+      } catch {
+        return c.json({ error: "INVALID_IMPORT_URL" }, 400)
+      }
+      if (!isPlainObject(rawBody) || typeof rawBody.url !== "string") {
+        return c.json({ error: "INVALID_IMPORT_URL" }, 400)
+      }
+
+      try {
+        const { asset, deduplicated } = await importImageFromUrl(c.env, {
+          url: rawBody.url,
+          displayName:
+            typeof rawBody.displayName === "string"
+              ? rawBody.displayName
+              : undefined,
+          createdBy: principal.tokenId,
+          canReadAllAssets: principal.scopes.has("assets:read"),
+        })
+        return c.json(
+          {
+            data: { ...asset, url: asset.publicUrl },
+            url: asset.publicUrl,
+            deduplicated,
+          },
+          deduplicated ? 200 : 201
+        )
+      } catch (error) {
+        return handleError(c, error)
+      }
+    }
+  )
 
   // PicGo / Typora compatible single-file multipart upload (strictly bounded even without Content-Length).
   router.post("/api/v1/assets", requireAnyScope("assets:upload"), async (c) => {
@@ -102,17 +150,25 @@ export function createAssetRoutes() {
 
     try {
       const fileBytes = new Uint8Array(await file.arrayBuffer())
-      const asset = await saveBufferedImageWithSession(c.env, {
-        filename: file.name,
-        displayName: customDisplayName || undefined,
-        mimeType: file.type,
-        bytes: fileBytes,
-        maxBytes: maxMultipartBytes,
-        createdBy: principal.tokenId,
-      })
+      const { asset, deduplicated } = await saveBufferedImageWithSession(
+        c.env,
+        {
+          filename: file.name,
+          displayName: customDisplayName || undefined,
+          mimeType: file.type,
+          bytes: fileBytes,
+          maxBytes: maxMultipartBytes,
+          createdBy: principal.tokenId,
+          canReadAllAssets: principal.scopes.has("assets:read"),
+        }
+      )
       return c.json(
-        { data: { ...asset, url: asset.publicUrl }, url: asset.publicUrl },
-        201
+        {
+          data: { ...asset, url: asset.publicUrl },
+          url: asset.publicUrl,
+          deduplicated,
+        },
+        deduplicated ? 200 : 201
       )
     } catch (error) {
       return handleError(c, error)

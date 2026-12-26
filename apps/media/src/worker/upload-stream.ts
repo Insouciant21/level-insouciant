@@ -5,6 +5,8 @@ import {
   type AcceptedImageMime,
 } from "@level-insouciant/media-client"
 
+import { bytesToHex, sha256HexBytes } from "./crypto"
+
 export class UploadStreamError extends Error {
   readonly code: string
   readonly status: 400 | 409 | 500
@@ -39,6 +41,7 @@ export async function streamValidatedImageToR2(input: {
   sizeBytes: number
   width: number | null
   height: number | null
+  sha256: string
 }> {
   const {
     body,
@@ -114,11 +117,13 @@ export async function streamValidatedImageToR2(input: {
         throw new UploadStreamError("MEDIA_UPLOAD_CONFLICT", 409)
       }
       const dims = parseImageDimensions(header, expectedMime)
+      const sha256 = await sha256HexBytes(header)
       return {
         etag: object.etag,
         sizeBytes: object.size,
         width: dims?.width ?? null,
         height: dims?.height ?? null,
+        sha256,
       }
     } catch (error) {
       if (error instanceof UploadStreamError) throw error
@@ -131,6 +136,10 @@ export async function streamValidatedImageToR2(input: {
   reader.releaseLock()
 
   const fixed = new FixedLengthStream(expectedSize)
+  const digestStream = new crypto.DigestStream("SHA-256")
+  const digestWriter = digestStream.getWriter()
+  // Attach rejection handler upfront so aborts never surface as unhandled rejections
+  void digestStream.digest.catch(() => undefined)
   const abortController = new AbortController()
   let activeWriter: WritableStreamDefaultWriter<Uint8Array> | null = null
   let forwardedBytes = header.byteLength
@@ -148,7 +157,7 @@ export async function streamValidatedImageToR2(input: {
   // Hold the final 1 byte until EOF (flush) so a delayed oversized trailing chunk
   // can NEVER allow R2 to commit a full expectedSize object before rejection.
   const byteCounter = new TransformStream<Uint8Array, Uint8Array>({
-    transform(chunk, controller) {
+    async transform(chunk, controller) {
       if (chunk.byteLength === 0) return
       if (probeFilled < probeLimit) {
         const remaining = probeLimit - probeFilled
@@ -160,11 +169,13 @@ export async function streamValidatedImageToR2(input: {
       if (forwardedBytes > expectedSize) {
         sizeExceeded = true
         heldTailByte = null
+        await digestWriter.abort().catch(() => undefined)
         controller.error(
           new UploadStreamError("MEDIA_UPLOAD_SIZE_MISMATCH", 400)
         )
         return
       }
+      await digestWriter.write(chunk)
       if (forwardedBytes === expectedSize) {
         heldTailByte = chunk.slice(chunk.byteLength - 1)
         if (chunk.byteLength > 1) {
@@ -174,8 +185,9 @@ export async function streamValidatedImageToR2(input: {
       }
       controller.enqueue(chunk)
     },
-    flush(controller) {
+    async flush(controller) {
       upstreamEndedNormally = true
+      await digestWriter.close().catch(() => undefined)
       if (heldTailByte) {
         const tail = heldTailByte
         heldTailByte = null
@@ -208,8 +220,10 @@ export async function streamValidatedImageToR2(input: {
     const writer = fixed.writable.getWriter()
     activeWriter = writer
     try {
+      await digestWriter.write(header)
       await writer.write(header)
     } catch (err) {
+      await digestWriter.abort(err).catch(() => undefined)
       await writer.abort(err).catch(() => undefined)
       await body.cancel(err).catch(() => undefined)
       throw err
@@ -277,6 +291,7 @@ export async function streamValidatedImageToR2(input: {
     upstreamErroredBeforeSize ||
     (upstreamEndedNormally && forwardedBytes !== expectedSize)
   ) {
+    await digestWriter.abort().catch(() => undefined)
     let cleanupFailed = false
     if (putResult.status === "fulfilled" && putResult.value) {
       try {
@@ -307,22 +322,26 @@ export async function streamValidatedImageToR2(input: {
       probeBuffer.subarray(0, probeFilled),
       expectedMime
     )
+    const digestBuf = await digestStream.digest
     return {
       etag: object.etag,
       sizeBytes: object.size,
       width: dims?.width ?? null,
       height: dims?.height ?? null,
+      sha256: bytesToHex(new Uint8Array(digestBuf)),
     }
   }
 
   // 3. Storage rejected early while client was still streaming -> 500 ambiguous.
   if (putRejectedBeforeUpstreamEnd || putResult.status === "rejected") {
+    await digestWriter.abort().catch(() => undefined)
     throw new UploadStreamError("MEDIA_REQUEST_FAILED", 500, {
       ambiguousR2State: true,
     })
   }
 
   // 4. Fallback client stream abort before expectedSize -> 400.
+  await digestWriter.abort().catch(() => undefined)
   let cleanupFailed = false
   if (putResult.status === "fulfilled" && putResult.value) {
     try {

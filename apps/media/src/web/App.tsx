@@ -12,19 +12,25 @@ import { Drawer } from "@base-ui/react/drawer"
 import {
   ACCEPTED_IMAGE_MIMES,
   createUploadScheduler,
+  type AcceptedImageMime,
   type MediaAssetDto,
+  type MediaAssetSort,
+  type MediaStorageStats,
 } from "@level-insouciant/media-client"
 import {
   AlertCircle,
+  ArrowUpDown,
   BookOpen,
   ChevronLeft,
   ChevronRight,
   Film,
   Grid2x2,
   Grid3x3,
+  HardDrive,
   Images,
   KeyRound,
   LayoutGrid,
+  Link2,
   List,
   LoaderCircle,
   Menu as MenuIcon,
@@ -42,8 +48,11 @@ import {
 } from "lucide-react"
 
 import {
+  batchRestoreAdminAssets,
+  batchTrashAdminAssets,
   fetchAdminAssets,
   fetchMe,
+  fetchStorageStats,
   purgeAdminAsset,
   renameAdminAsset,
   restoreAdminAsset,
@@ -61,8 +70,11 @@ import {
   AssetInspectorBody,
   MobileInspectorDrawer,
 } from "./components/AssetInspector"
+import { BatchActionBar } from "./components/BatchActionBar"
 import { ConfirmDialog } from "./components/ConfirmDialog"
+import { CopyPresetPopover } from "./components/CopyPresetPopover"
 import { FilmstripBar } from "./components/FilmstripBar"
+import { ImportUrlDialog } from "./components/ImportUrlDialog"
 import {
   pushStudioToast,
   StudioToastProvider,
@@ -75,6 +87,14 @@ import {
   type UploadQueueItem,
 } from "./components/UploadHud"
 import {
+  formatAssetByCopyPreset,
+  getCopyPresetLabel,
+  getCopyPresetShortLabel,
+  useCopyPreset,
+} from "./copy-presets"
+import {
+  copyToClipboard,
+  formatBytes,
   formatMediaError,
   hasActiveModalOrMenu,
   isEditableElement,
@@ -92,9 +112,32 @@ const AssetLightbox = lazy(() =>
 const GuidesPanel = lazy(() =>
   import("./components/GuidesPanel").then((m) => ({ default: m.GuidesPanel }))
 )
+const StorageOverviewDialog = lazy(() =>
+  import("./components/StorageOverviewDialog").then((m) => ({
+    default: m.StorageOverviewDialog,
+  }))
+)
 const TokenPanel = lazy(() =>
   import("./components/TokenPanel").then((m) => ({ default: m.TokenPanel }))
 )
+
+const MIME_FILTER_OPTIONS: Array<{
+  value: "" | AcceptedImageMime
+  label: string
+}> = [
+  { value: "", label: "全部" },
+  { value: "image/png", label: "PNG" },
+  { value: "image/jpeg", label: "JPG" },
+  { value: "image/webp", label: "WEBP" },
+  { value: "image/gif", label: "GIF" },
+]
+
+const SORT_OPTIONS: Array<{ value: MediaAssetSort; label: string }> = [
+  { value: "created_desc", label: "最新上传" },
+  { value: "created_asc", label: "最早上传" },
+  { value: "size_desc", label: "体积最大" },
+  { value: "size_asc", label: "体积最小" },
+]
 
 type TabKey = "library" | "trash" | "tokens" | "guides"
 
@@ -238,6 +281,11 @@ function ThemeTriToggle({
 
 function StudioApp() {
   const { preference: themePref, setPreference: setThemePref } = useStudioTheme()
+  const {
+    preset: copyPreset,
+    setActivePreset: setActiveCopyPreset,
+    setCustomTemplate: setCustomCopyTemplate,
+  } = useCopyPreset()
   const isMdUp = useMediaQuery("(min-width: 48rem)")
   const isXlUp = useMediaQuery("(min-width: 80rem)")
 
@@ -255,9 +303,11 @@ function StudioApp() {
   const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false)
   const [backdrop, setBackdrop] = useState<PreviewBackdrop>("checker")
 
-  // Search & list state
+  // Search, filter, sort & list state
   const [searchInput, setSearchInput] = useState("")
   const [debouncedQuery, setDebouncedQuery] = useState("")
+  const [mimeFilter, setMimeFilter] = useState<"" | AcceptedImageMime>("")
+  const [sort, setSort] = useState<MediaAssetSort>("created_desc")
   const [page, setPage] = useState(1)
   const [items, setItems] = useState<MediaAssetDto[]>([])
   const [loadedViewKey, setLoadedViewKey] = useState<string | null>(null)
@@ -266,10 +316,20 @@ function StudioApp() {
   const [totalPages, setTotalPages] = useState(1)
   const [loading, setLoading] = useState(false)
 
-  // Selection, pinned uploaded asset fallback, lightbox & purge confirm
+  // Storage overview & URL import modal
+  const [stats, setStats] = useState<MediaStorageStats | null>(null)
+  const [statsLoading, setStatsLoading] = useState(false)
+  const [statsError, setStatsError] = useState<string | null>(null)
+  const [storageDialogOpen, setStorageDialogOpen] = useState(false)
+  const [importDialogOpen, setImportDialogOpen] = useState(false)
+
+  // Selection, multi-select batch state, pinned uploaded asset fallback, lightbox & purge confirm
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const selectedIdRef = useRef<string | null>(selectedId)
   selectedIdRef.current = selectedId
+  const [checkedIds, setCheckedIds] = useState<Set<string>>(() => new Set())
+  const lastCheckedIdRef = useRef<string | null>(null)
+  const [batchBusy, setBatchBusy] = useState(false)
   const [pinnedAsset, setPinnedAsset] = useState<MediaAssetDto | null>(null)
   const [lightboxId, setLightboxId] = useState<string | null>(null)
   const [purgeTarget, setPurgeTarget] = useState<MediaAssetDto | null>(null)
@@ -284,14 +344,19 @@ function StudioApp() {
   const uploadQueueRef = useRef<UploadQueueItem[]>([])
   uploadQueueRef.current = uploadQueue
   const activeUploadIdsRef = useRef(new Set<string>())
-  const batchOutcomeRef = useRef(new Map<string, "success" | "error">())
+  const batchOutcomeRef = useRef(
+    new Map<string, "success" | "dedup" | "error">()
+  )
   const [draggingFiles, setDraggingFiles] = useState(false)
   const dragDepthRef = useRef(0)
 
   const effectiveQuery =
     tab === "library" || tab === "trash" ? debouncedQuery : ""
-  const currentViewKey = `${tab}|${effectiveQuery}|${page}`
+  const currentViewKey = `${tab}|${effectiveQuery}|${mimeFilter}|${sort}|${page}`
+  const currentViewKeyRef = useRef(currentViewKey)
+  currentViewKeyRef.current = currentViewKey
   const requestIdRef = useRef(0)
+  const statsReqIdRef = useRef(0)
   const abortControllerRef = useRef<AbortController | null>(null)
   const activeTabRef = useRef<TabKey>(tab)
   activeTabRef.current = tab
@@ -340,6 +405,39 @@ function StudioApp() {
     return () => window.clearTimeout(timer)
   }, [debouncedQuery, searchInput])
 
+  const loadStats = useCallback(async () => {
+    const reqId = ++statsReqIdRef.current
+    setStatsLoading(true)
+    setStatsError(null)
+    try {
+      const next = await fetchStorageStats()
+      if (reqId !== statsReqIdRef.current) return
+      setStats(next)
+    } catch (err) {
+      if (reqId !== statsReqIdRef.current) return
+      setStatsError(formatMediaError(err, "获取存储统计失败"))
+    } finally {
+      if (reqId === statsReqIdRef.current) {
+        setStatsLoading(false)
+      }
+    }
+  }, [])
+
+  const loadStatsRef = useRef(loadStats)
+  loadStatsRef.current = loadStats
+
+  useEffect(() => {
+    if (me) {
+      void loadStats()
+    }
+  }, [loadStats, me])
+
+  // Clear multi-selection whenever view parameters change
+  useEffect(() => {
+    setCheckedIds(new Set())
+    lastCheckedIdRef.current = null
+  }, [currentViewKey])
+
   const loadAssets = useCallback(
     async (options?: { invalidateOnError?: boolean }) => {
       if (tab !== "library" && tab !== "trash") {
@@ -353,7 +451,7 @@ function StudioApp() {
       const controller = new AbortController()
       abortControllerRef.current = controller
       const reqId = ++requestIdRef.current
-      const viewKey = `${tab}|${effectiveQuery}|${page}`
+      const viewKey = `${tab}|${effectiveQuery}|${mimeFilter}|${sort}|${page}`
 
       setLoading(true)
       setLoadError(null)
@@ -362,6 +460,8 @@ function StudioApp() {
           {
             query: effectiveQuery,
             status: tab === "trash" ? "trashed" : "active",
+            mimeType: mimeFilter,
+            sort,
             page,
             pageSize: 24,
           },
@@ -397,7 +497,7 @@ function StudioApp() {
         }
       }
     },
-    [effectiveQuery, page, tab]
+    [effectiveQuery, mimeFilter, page, sort, tab]
   )
 
   const loadAssetsRef = useRef(loadAssets)
@@ -419,6 +519,43 @@ function StudioApp() {
   )
   const visibleTotal = viewMatchesLoaded ? total : 0
   const visibleTotalPages = viewMatchesLoaded ? totalPages : 1
+
+  const selectableVisibleIds = useMemo(
+    () =>
+      new Set(
+        visibleItems
+          .filter((item) => tab !== "trash" || item.status !== "PURGE_FAILED")
+          .map((item) => item.id)
+      ),
+    [tab, visibleItems]
+  )
+
+  const effectiveCheckedIds = useMemo(() => {
+    if (checkedIds.size === 0) return checkedIds
+    const next = new Set<string>()
+    for (const id of checkedIds) {
+      if (selectableVisibleIds.has(id)) next.add(id)
+    }
+    return next.size === checkedIds.size ? checkedIds : next
+  }, [checkedIds, selectableVisibleIds])
+
+  // Prune stale checked IDs and shift anchor when same-page list updates drop items
+  useEffect(() => {
+    setCheckedIds((curr) => {
+      if (curr.size === 0) return curr
+      const next = new Set<string>()
+      for (const id of curr) {
+        if (selectableVisibleIds.has(id)) next.add(id)
+      }
+      return next.size === curr.size ? curr : next
+    })
+    if (
+      lastCheckedIdRef.current &&
+      !selectableVisibleIds.has(lastCheckedIdRef.current)
+    ) {
+      lastCheckedIdRef.current = null
+    }
+  }, [selectableVisibleIds])
 
   // Keep selectedAsset resolved from current visible list, falling back to pinned uploaded asset
   const selectedFromList = useMemo(
@@ -470,12 +607,18 @@ function StudioApp() {
         )
       )
       try {
-        const asset = await uploadAdminFile(item.file)
-        batchOutcomeRef.current.set(item.id, "success")
+        const { asset, deduplicated } = await uploadAdminFile(item.file)
+        batchOutcomeRef.current.set(item.id, deduplicated ? "dedup" : "success")
         setUploadQueue((curr) =>
           curr.map((row) =>
             row.id === item.id
-              ? { ...row, status: "success", asset, assetRemoved: undefined }
+              ? {
+                  ...row,
+                  status: "success",
+                  asset,
+                  deduplicated,
+                  assetRemoved: undefined,
+                }
               : row
           )
         )
@@ -491,16 +634,28 @@ function StudioApp() {
         activeUploadIdsRef.current.delete(item.id)
         if (activeUploadIdsRef.current.size === 0) {
           let success = 0
+          let dedup = 0
           let error = 0
           for (const outcome of batchOutcomeRef.current.values()) {
-            if (outcome === "success") success += 1
-            else error += 1
+            if (outcome === "dedup") {
+              success += 1
+              dedup += 1
+            } else if (outcome === "success") {
+              success += 1
+            } else {
+              error += 1
+            }
           }
           batchOutcomeRef.current.clear()
 
           if (success > 0 && error === 0) {
             pushStudioToast({
-              title: `已上传 ${success} 张图片`,
+              title:
+                dedup === success
+                  ? `已秒传复用 ${dedup} 张相同图片`
+                  : dedup > 0
+                    ? `已处理 ${success} 张图片（含 ${dedup} 张秒传复用）`
+                    : `已上传 ${success} 张图片`,
               tone: "success",
             })
           } else if (success > 0 && error > 0) {
@@ -517,8 +672,11 @@ function StudioApp() {
             })
           }
 
-          if (success > 0 && activeTabRef.current === "library") {
-            void loadAssetsRef.current()
+          if (success > 0) {
+            void loadStatsRef.current()
+            if (activeTabRef.current === "library") {
+              void loadAssetsRef.current()
+            }
           }
         }
       }
@@ -627,6 +785,16 @@ function StudioApp() {
     }
 
     function onKeyDown(e: KeyboardEvent) {
+      if (
+        e.key === "Escape" &&
+        !e.defaultPrevented &&
+        !hasActiveModalOrMenu() &&
+        !isEditableElement(e.target)
+      ) {
+        setCheckedIds((curr) => (curr.size > 0 ? new Set() : curr))
+        lastCheckedIdRef.current = null
+        return
+      }
       if (
         e.key === "/" &&
         !e.defaultPrevented &&
@@ -742,6 +910,7 @@ function StudioApp() {
       if (activeTabRef.current === "library" || activeTabRef.current === "trash") {
         void loadAssetsRef.current({ invalidateOnError: true })
       }
+      void loadStatsRef.current()
       return true
     } catch (err) {
       pushStudioToast({
@@ -776,6 +945,7 @@ function StudioApp() {
       if (activeTabRef.current === "library" || activeTabRef.current === "trash") {
         void loadAssetsRef.current({ invalidateOnError: true })
       }
+      void loadStatsRef.current()
       return true
     } catch (err) {
       pushStudioToast({
@@ -784,6 +954,185 @@ function StudioApp() {
         tone: "error",
       })
       return false
+    }
+  }
+
+  function handleToggleCheck(
+    asset: MediaAssetDto,
+    index: number,
+    shiftKey: boolean
+  ) {
+    // Capture prior anchor synchronously BEFORE updating ref / queuing state updater
+    const prevAnchorId = lastCheckedIdRef.current
+    const anchorIndex = prevAnchorId
+      ? visibleItems.findIndex((item) => item.id === prevAnchorId)
+      : -1
+    const snapshotItems = visibleItems
+    const currentTab = tab
+
+    lastCheckedIdRef.current = asset.id
+
+    setCheckedIds((curr) => {
+      const next = new Set(curr)
+      if (shiftKey && anchorIndex >= 0 && anchorIndex < snapshotItems.length) {
+        const start = Math.min(anchorIndex, index)
+        const end = Math.max(anchorIndex, index)
+        const shouldSelect = !curr.has(asset.id)
+        for (let i = start; i <= end; i += 1) {
+          const target = snapshotItems[i]
+          if (!target) continue
+          if (currentTab === "trash" && target.status === "PURGE_FAILED") {
+            continue
+          }
+          if (shouldSelect) next.add(target.id)
+          else next.delete(target.id)
+        }
+      } else if (next.has(asset.id)) {
+        next.delete(asset.id)
+      } else {
+        next.add(asset.id)
+      }
+      return next
+    })
+  }
+
+  async function handleBatchCopy() {
+    const selectedAssets = visibleItems.filter((item) =>
+      effectiveCheckedIds.has(item.id)
+    )
+    if (selectedAssets.length === 0) return
+    const text = selectedAssets
+      .map((asset) => formatAssetByCopyPreset(asset, copyPreset))
+      .join("\n")
+    const ok = await copyToClipboard(text)
+    if (ok) {
+      pushStudioToast({
+        title: `已批量复制 ${selectedAssets.length} 张图片的${getCopyPresetLabel(copyPreset.active)}`,
+        tone: "success",
+      })
+    } else {
+      pushStudioToast({
+        title: "剪贴板写入失败",
+        tone: "error",
+      })
+    }
+  }
+
+  async function handleBatchTrash() {
+    const ids = visibleItems
+      .filter((item) => effectiveCheckedIds.has(item.id))
+      .map((item) => item.id)
+    if (ids.length === 0 || batchBusy) return
+    const snapshotViewKey = currentViewKeyRef.current
+    setBatchBusy(true)
+    try {
+      const res = await batchTrashAdminAssets(ids)
+      const trashedMap = new Map(res.succeeded.map((a) => [a.id, a]))
+      if (currentViewKeyRef.current === snapshotViewKey) {
+        setItems((curr) => curr.filter((row) => !trashedMap.has(row.id)))
+        setTotal((curr) => Math.max(0, curr - res.succeeded.length))
+        setCheckedIds((curr) => {
+          if (curr.size === 0 || trashedMap.size === 0) return curr
+          const next = new Set(curr)
+          for (const id of trashedMap.keys()) next.delete(id)
+          return next.size === curr.size ? curr : next
+        })
+        if (
+          lastCheckedIdRef.current &&
+          trashedMap.has(lastCheckedIdRef.current)
+        ) {
+          lastCheckedIdRef.current = null
+        }
+        if (selectedIdRef.current && trashedMap.has(selectedIdRef.current)) {
+          setSelectedId(null)
+          setPinnedAsset(null)
+          setMobileInspectorOpen(false)
+        }
+      }
+      setUploadQueue((curr) => {
+        let next = curr
+        for (const trashed of res.succeeded) {
+          next = applyAssetUpdateToQueue(next, trashed, "trashed")
+        }
+        return next
+      })
+      pushStudioToast({
+        title:
+          res.failed.length > 0
+            ? `批量移入回收站：${res.succeeded.length} 成功 / ${res.failed.length} 失败`
+            : `已将 ${res.succeeded.length} 张图片移入回收站`,
+        tone: res.failed.length > 0 ? "info" : "success",
+      })
+      if (activeTabRef.current === "library" || activeTabRef.current === "trash") {
+        void loadAssetsRef.current({ invalidateOnError: true })
+      }
+      void loadStatsRef.current()
+    } catch (err) {
+      pushStudioToast({
+        title: "批量移入回收站失败",
+        description: formatMediaError(err),
+        tone: "error",
+      })
+    } finally {
+      setBatchBusy(false)
+    }
+  }
+
+  async function handleBatchRestore() {
+    const ids = visibleItems
+      .filter(
+        (item) =>
+          effectiveCheckedIds.has(item.id) && item.status !== "PURGE_FAILED"
+      )
+      .map((item) => item.id)
+    if (ids.length === 0 || batchBusy) return
+    const snapshotViewKey = currentViewKeyRef.current
+    setBatchBusy(true)
+    try {
+      const res = await batchRestoreAdminAssets(ids)
+      const restoredMap = new Map(res.succeeded.map((a) => [a.id, a]))
+      if (currentViewKeyRef.current === snapshotViewKey) {
+        setItems((curr) => curr.filter((row) => !restoredMap.has(row.id)))
+        setTotal((curr) => Math.max(0, curr - res.succeeded.length))
+        setCheckedIds((curr) => {
+          if (curr.size === 0 || restoredMap.size === 0) return curr
+          const next = new Set(curr)
+          for (const id of restoredMap.keys()) next.delete(id)
+          return next.size === curr.size ? curr : next
+        })
+        if (
+          lastCheckedIdRef.current &&
+          restoredMap.has(lastCheckedIdRef.current)
+        ) {
+          lastCheckedIdRef.current = null
+        }
+      }
+      setUploadQueue((curr) => {
+        let next = curr
+        for (const restored of res.succeeded) {
+          next = applyAssetUpdateToQueue(next, restored, undefined)
+        }
+        return next
+      })
+      pushStudioToast({
+        title:
+          res.failed.length > 0
+            ? `批量恢复：${res.succeeded.length} 成功 / ${res.failed.length} 失败`
+            : `已恢复 ${res.succeeded.length} 张图片`,
+        tone: res.failed.length > 0 ? "info" : "success",
+      })
+      if (activeTabRef.current === "library" || activeTabRef.current === "trash") {
+        void loadAssetsRef.current({ invalidateOnError: true })
+      }
+      void loadStatsRef.current()
+    } catch (err) {
+      pushStudioToast({
+        title: "批量恢复失败",
+        description: formatMediaError(err),
+        tone: "error",
+      })
+    } finally {
+      setBatchBusy(false)
     }
   }
 
@@ -816,6 +1165,7 @@ function StudioApp() {
       if (activeTabRef.current === "library" || activeTabRef.current === "trash") {
         void loadAssetsRef.current({ invalidateOnError: true })
       }
+      void loadStatsRef.current()
     } catch (err) {
       pushStudioToast({
         title: "彻底删除失败",
@@ -835,8 +1185,11 @@ function StudioApp() {
     setTab(next)
     setSearchInput("")
     setDebouncedQuery("")
+    setMimeFilter("")
     setPage(1)
     setSelectedId(null)
+    setCheckedIds(new Set())
+    lastCheckedIdRef.current = null
     setPinnedAsset(null)
     setLightboxId(null)
     setMobileInspectorOpen(false)
@@ -915,6 +1268,66 @@ function StudioApp() {
       </nav>
 
       <div className="space-y-3 border-t border-border p-3">
+        {compact ? (
+          <button
+            type="button"
+            onClick={() => {
+              setStorageDialogOpen(true)
+              void loadStatsRef.current()
+            }}
+            title="R2 存储概览"
+            aria-label="打开 R2 存储概览"
+            className="flex h-8 w-full items-center justify-center rounded-xl border border-border bg-surface text-muted transition hover:border-accent hover:text-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
+          >
+            <HardDrive className="size-4" />
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => {
+              setStorageDialogOpen(true)
+              void loadStatsRef.current()
+            }}
+            className="w-full rounded-xl border border-border bg-surface/80 px-3 py-2.5 text-left transition hover:border-accent/60 focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
+          >
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <span className="inline-flex items-center gap-1.5 font-medium text-fg">
+                <HardDrive className="size-3.5 text-accent" />
+                R2 存储空间
+              </span>
+              <span className="font-mono text-[10px] text-subtle tabular-nums">
+                {stats ? `${stats.activeCount} 张` : "…"}
+              </span>
+            </div>
+            <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-border">
+              <div
+                className="h-full rounded-full bg-accent transition-all"
+                style={{
+                  width: stats
+                    ? `${Math.max(
+                        stats.activeBytes + stats.trashedBytes > 0 ? 3 : 0,
+                        Math.min(
+                          100,
+                          ((stats.activeBytes + stats.trashedBytes) /
+                            (stats.quotaBytes || 10 * 1024 * 1024 * 1024)) *
+                            100
+                        )
+                      )}%`
+                    : "0%",
+                }}
+              />
+            </div>
+            <p className="mt-1.5 flex items-center justify-between font-mono text-[10px] text-muted tabular-nums">
+              <span>
+                {stats
+                  ? formatBytes(stats.activeBytes + stats.trashedBytes)
+                  : "统计中…"}
+              </span>
+              <span>/ 10 GB</span>
+            </p>
+          </button>
+        )}
+
         <ThemeTriToggle
           preference={themePref}
           onChange={setThemePref}
@@ -1142,6 +1555,12 @@ function StudioApp() {
 
             {showAssetWorkbench ? (
               <>
+                <CopyPresetPopover
+                  preset={copyPreset}
+                  onSelectPreset={setActiveCopyPreset}
+                  onChangeCustomTemplate={setCustomCopyTemplate}
+                />
+
                 <button
                   type="button"
                   onClick={() => void loadAssetsRef.current()}
@@ -1176,6 +1595,17 @@ function StudioApp() {
                 </button>
               </>
             ) : null}
+
+            <button
+              type="button"
+              onClick={() => setImportDialogOpen(true)}
+              title="从外部图片 URL 转存至 R2"
+              aria-label="外链 URL 转存"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border-strong bg-surface px-2.5 text-xs font-medium text-fg transition hover:border-accent hover:text-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
+            >
+              <Link2 className="size-3.5" />
+              <span className="hidden sm:inline">转存</span>
+            </button>
 
             <button
               type="button"
@@ -1223,6 +1653,61 @@ function StudioApp() {
             <div className="mx-auto flex w-full max-w-[1440px] flex-1 flex-col">
               {showAssetWorkbench ? (
                 <>
+                  {/* Format filter & sort studio sub-bar */}
+                  <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                    <div
+                      role="group"
+                      aria-label="按图片格式筛选"
+                      className="flex flex-wrap items-center gap-1"
+                    >
+                      {MIME_FILTER_OPTIONS.map((opt) => {
+                        const active = mimeFilter === opt.value
+                        return (
+                          <button
+                            key={opt.label}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() => {
+                              setMimeFilter(opt.value)
+                              setPage(1)
+                            }}
+                            className={`h-7 rounded-lg px-2.5 font-mono text-[11px] font-medium transition focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none ${
+                              active
+                                ? "bg-accent-soft text-accent ring-1 ring-accent/40"
+                                : "border border-border bg-surface text-muted hover:border-border-strong hover:text-fg"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        )
+                      })}
+                    </div>
+
+                    <label className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface px-2.5 py-1 text-xs text-muted">
+                      <ArrowUpDown className="size-3.5 text-subtle" />
+                      <span className="sr-only">排序方式</span>
+                      <select
+                        value={sort}
+                        onChange={(e) => {
+                          setSort(e.target.value as MediaAssetSort)
+                          setPage(1)
+                        }}
+                        aria-label="排序方式"
+                        className="bg-transparent text-xs font-medium text-fg outline-none"
+                      >
+                        {SORT_OPTIONS.map((opt) => (
+                          <option
+                            key={opt.value}
+                            value={opt.value}
+                            className="bg-surface text-fg"
+                          >
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+
                   {loading && !viewMatchesLoaded ? (
                     <AssetCanvasSkeleton viewMode={viewMode} density={density} />
                   ) : loadError && !viewMatchesLoaded ? (
@@ -1238,18 +1723,21 @@ function StudioApp() {
                     </div>
                   ) : tab === "library" ? (
                     visibleItems.length === 0 ? (
-                      debouncedQuery ? (
+                      debouncedQuery || mimeFilter ? (
                         <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-border-strong bg-surface/60 px-6 py-16 text-center">
                           <Search className="size-6 text-subtle" />
                           <p className="mt-3 text-sm font-medium text-fg">
-                            未找到匹配「{debouncedQuery}」的图片
+                            当前筛选条件下未找到匹配图片
                           </p>
                           <button
                             type="button"
-                            onClick={() => setSearchInput("")}
+                            onClick={() => {
+                              setSearchInput("")
+                              setMimeFilter("")
+                            }}
                             className="mt-3 rounded-lg border border-border-strong bg-surface px-3 py-1.5 text-xs font-medium text-fg hover:border-accent hover:text-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
                           >
-                            清除搜索条件
+                            清除筛选条件
                           </button>
                         </div>
                       ) : (
@@ -1262,6 +1750,7 @@ function StudioApp() {
                         <AssetCanvas
                           items={visibleItems}
                           selectedId={selectedId}
+                          checkedIds={effectiveCheckedIds}
                           viewMode={viewMode}
                           density={density}
                           delivery={{
@@ -1270,7 +1759,9 @@ function StudioApp() {
                               me.imageTransformsEnabled
                             ),
                           }}
+                          copyPreset={copyPreset}
                           onSelect={handleSelectAsset}
+                          onToggleCheck={handleToggleCheck}
                           onOpenLightbox={(asset) => {
                             setPinnedAsset(null)
                             setSelectedId(asset.id)
@@ -1293,7 +1784,7 @@ function StudioApp() {
                           onTrash={(asset) => void handleTrash(asset)}
                         />
 
-                        {showFilmstrip ? (
+                        {showFilmstrip && effectiveCheckedIds.size === 0 ? (
                           <FilmstripBar
                             items={visibleItems}
                             selectedId={selectedId}
@@ -1320,6 +1811,7 @@ function StudioApp() {
                     <TrashView
                       items={visibleItems}
                       selectedId={selectedId}
+                      checkedIds={effectiveCheckedIds}
                       purgePolicy={me.purgePolicy}
                       delivery={{
                         publicBaseUrl: me.publicBaseUrl,
@@ -1327,9 +1819,19 @@ function StudioApp() {
                           me.imageTransformsEnabled
                         ),
                       }}
-                      activeQuery={debouncedQuery}
-                      onClearQuery={() => setSearchInput("")}
+                      activeQuery={
+                        debouncedQuery ||
+                        (mimeFilter
+                          ? MIME_FILTER_OPTIONS.find((o) => o.value === mimeFilter)
+                              ?.label ?? ""
+                          : "")
+                      }
+                      onClearQuery={() => {
+                        setSearchInput("")
+                        setMimeFilter("")
+                      }}
                       onSelect={handleSelectAsset}
+                      onToggleCheck={handleToggleCheck}
                       onRestore={(asset) => void handleRestore(asset)}
                       onRequestPurge={(asset) => setPurgeTarget(asset)}
                     />
@@ -1408,6 +1910,7 @@ function StudioApp() {
                   publicBaseUrl: me.publicBaseUrl,
                   imageTransformsEnabled: Boolean(me.imageTransformsEnabled),
                 }}
+                copyPreset={copyPreset}
                 backdrop={backdrop}
                 onBackdropChange={setBackdrop}
                 onOpenLightbox={(asset) => setLightboxId(asset.id)}
@@ -1452,6 +1955,7 @@ function StudioApp() {
             publicBaseUrl: me.publicBaseUrl,
             imageTransformsEnabled: Boolean(me.imageTransformsEnabled),
           }}
+          copyPreset={copyPreset}
           backdrop={backdrop}
           onBackdropChange={setBackdrop}
           onOpenLightbox={(asset) => {
@@ -1524,6 +2028,83 @@ function StudioApp() {
                 tone: "error",
               })
             }
+          />
+        </Suspense>
+      ) : null}
+
+      {/* Batch multi-select floating glass action bar */}
+      {showAssetWorkbench ? (
+        <BatchActionBar
+          mode={tab === "trash" ? "trash" : "library"}
+          selectedCount={effectiveCheckedIds.size}
+          selectablePageCount={selectableVisibleIds.size}
+          copyPresetLabel={getCopyPresetShortLabel(copyPreset.active)}
+          busy={batchBusy}
+          inspectorOffset={showAssetWorkbench && showInspector}
+          onSelectAllPage={() => {
+            setCheckedIds(new Set(selectableVisibleIds))
+          }}
+          onClearSelection={() => {
+            setCheckedIds(new Set())
+            lastCheckedIdRef.current = null
+          }}
+          onBatchCopy={() => void handleBatchCopy()}
+          onBatchTrash={() => void handleBatchTrash()}
+          onBatchRestore={() => void handleBatchRestore()}
+        />
+      ) : null}
+
+      {/* External URL Fetch-to-R2 Import Dialog */}
+      <ImportUrlDialog
+        open={importDialogOpen}
+        onOpenChange={setImportDialogOpen}
+        onImported={({ asset, deduplicated }) => {
+          pushStudioToast({
+            title: deduplicated
+              ? `已秒传复用「${asset.displayName}」`
+              : `已转存「${asset.displayName}」至 R2`,
+            tone: "success",
+          })
+          setTab("library")
+          setSearchInput("")
+          setDebouncedQuery("")
+          setMimeFilter("")
+          setPage(1)
+          setPinnedAsset(asset)
+          setSelectedId(asset.id)
+          if (!isXlUp) setMobileInspectorOpen(true)
+          else setShowInspector(true)
+          void loadAssetsRef.current()
+          void loadStatsRef.current()
+        }}
+      />
+
+      {/* Lazy R2 Storage Overview Dialog */}
+      {storageDialogOpen ? (
+        <Suspense fallback={null}>
+          <StorageOverviewDialog
+            open={storageDialogOpen}
+            onOpenChange={setStorageDialogOpen}
+            stats={stats}
+            loading={statsLoading}
+            error={statsError}
+            delivery={{
+              publicBaseUrl: me.publicBaseUrl,
+              imageTransformsEnabled: Boolean(me.imageTransformsEnabled),
+            }}
+            onRefresh={() => void loadStatsRef.current()}
+            onOpenTrash={() => switchTab("trash")}
+            onSelectAsset={(asset) => {
+              setTab("library")
+              setSearchInput("")
+              setDebouncedQuery("")
+              setMimeFilter("")
+              setPage(1)
+              setPinnedAsset(asset)
+              setSelectedId(asset.id)
+              if (!isXlUp) setMobileInspectorOpen(true)
+              else setShowInspector(true)
+            }}
           />
         </Suspense>
       ) : null}

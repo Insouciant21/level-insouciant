@@ -8,6 +8,7 @@ import {
   isPlainObject,
   listAssetsFromDb,
   MediaAppError,
+  redactCrossOwnerAsset,
   renameAssetInDb,
   restoreAssetInDb,
   saveBufferedImageWithSession,
@@ -26,6 +27,7 @@ import {
 } from "../db"
 import { getAllowedOrigins, type Env } from "../env"
 import { readBoundedBody } from "../http-utils"
+import { importImageFromUrl } from "../url-import"
 
 const MAX_MCP_INLINE_BYTES = 512 * 1024
 // Maximum base64 characters for 512 KiB = ceil(524288 / 3) * 4 = 699052
@@ -43,6 +45,14 @@ const MCP_TOOLS = [
       properties: {
         query: { type: "string" },
         status: { type: "string", enum: ["active", "trashed", "all"] },
+        mimeType: {
+          type: "string",
+          enum: ["image/jpeg", "image/png", "image/webp", "image/gif"],
+        },
+        sort: {
+          type: "string",
+          enum: ["created_desc", "created_asc", "size_desc", "size_asc"],
+        },
         page: { type: "integer", minimum: 1 },
         pageSize: { type: "integer", minimum: 1, maximum: 100 },
       },
@@ -74,6 +84,7 @@ const MCP_TOOLS = [
           enum: ["image/jpeg", "image/png", "image/webp", "image/gif"],
         },
         sizeBytes: { type: "integer", minimum: 1 },
+        sha256: { type: "string" },
         idempotencyKey: { type: "string" },
       },
     },
@@ -105,6 +116,19 @@ const MCP_TOOLS = [
           enum: ["image/jpeg", "image/png", "image/webp", "image/gif"],
         },
         base64: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "import_image_from_url",
+    description:
+      "Fetch a public external image URL (<= 20 MiB), validate magic bytes, deduplicate by SHA-256, and store it permanently in R2.",
+    inputSchema: {
+      type: "object",
+      required: ["url"],
+      properties: {
+        url: { type: "string" },
+        displayName: { type: "string" },
       },
     },
   },
@@ -159,6 +183,12 @@ const ACCEPTED_MIMES_SET = new Set([
   "image/gif",
 ])
 const ASSET_STATUS_FILTER_SET = new Set(["active", "trashed", "all"])
+const ASSET_SORT_SET = new Set([
+  "created_desc",
+  "created_asc",
+  "size_desc",
+  "size_asc",
+])
 
 function assertOptionalString(
   args: Record<string, unknown>,
@@ -223,6 +253,17 @@ function validateMcpToolArgs(
       ) {
         throw new McpInvalidParamsError('Field "status" has invalid enum value')
       }
+      assertOptionalString(args, "mimeType")
+      if (
+        typeof args.mimeType === "string" &&
+        !ACCEPTED_MIMES_SET.has(args.mimeType)
+      ) {
+        throw new McpInvalidParamsError('Field "mimeType" has invalid enum value')
+      }
+      assertOptionalString(args, "sort")
+      if (typeof args.sort === "string" && !ASSET_SORT_SET.has(args.sort)) {
+        throw new McpInvalidParamsError('Field "sort" has invalid enum value')
+      }
       assertOptionalInt(args, "page", 1)
       assertOptionalInt(args, "pageSize", 1, 100)
       return
@@ -246,7 +287,13 @@ function validateMcpToolArgs(
         throw new McpInvalidParamsError('Field "mimeType" has invalid enum value')
       }
       assertRequiredInt(args, "sizeBytes", 1)
+      assertOptionalString(args, "sha256")
       assertOptionalString(args, "idempotencyKey")
+      return
+
+    case "import_image_from_url":
+      assertRequiredString(args, "url")
+      assertOptionalString(args, "displayName")
       return
 
     case "get_upload_status":
@@ -312,6 +359,9 @@ async function runTool(
       return listAssetsFromDb(env, {
         query: typeof args.query === "string" ? args.query : undefined,
         status: typeof args.status === "string" ? args.status : undefined,
+        mimeType:
+          typeof args.mimeType === "string" ? args.mimeType : undefined,
+        sort: typeof args.sort === "string" ? args.sort : undefined,
         page: typeof args.page === "number" ? args.page : undefined,
         pageSize: typeof args.pageSize === "number" ? args.pageSize : undefined,
       })
@@ -333,7 +383,9 @@ async function runTool(
         mimeType: typeof args.mimeType === "string" ? args.mimeType : "",
         sizeBytes:
           typeof args.sizeBytes === "number" ? args.sizeBytes : Number.NaN,
+        sha256: typeof args.sha256 === "string" ? args.sha256 : null,
         createdBy: principal.tokenId,
+        canReadAllAssets: principal.scopes.has("assets:read"),
         originUrl,
         idempotencyKey:
           typeof args.idempotencyKey === "string" ? args.idempotencyKey : null,
@@ -369,7 +421,12 @@ async function runTool(
         )
           .bind(row.asset_id)
           .first<AssetRow>()
-        asset = assetRow ? toAssetDto(assetRow) : null
+        if (assetRow) {
+          const fullDto = toAssetDto(assetRow)
+          asset = principal.scopes.has("assets:read")
+            ? fullDto
+            : redactCrossOwnerAsset(fullDto, row)
+        }
       }
       return toUploadSessionDto(row, originUrl, { asset })
     }
@@ -386,7 +443,7 @@ async function runTool(
       }
 
       const bytes = decodeBoundedBase64(base64)
-      const asset = await saveBufferedImageWithSession(env, {
+      const { asset, deduplicated } = await saveBufferedImageWithSession(env, {
         filename,
         displayName:
           typeof args.displayName === "string" ? args.displayName : undefined,
@@ -394,10 +451,30 @@ async function runTool(
         bytes,
         maxBytes: MAX_MCP_INLINE_BYTES,
         createdBy: principal.tokenId,
+        canReadAllAssets: principal.scopes.has("assets:read"),
       })
 
       return {
         ...asset,
+        deduplicated,
+        markdown: `![${asset.displayName}](${asset.publicUrl})`,
+      }
+    }
+
+    case "import_image_from_url": {
+      requireToolScope(principal, "assets:upload")
+      const url = typeof args.url === "string" ? args.url.trim() : ""
+      if (!url) throw new MediaAppError("INVALID_IMPORT_URL", 400)
+      const { asset, deduplicated } = await importImageFromUrl(env, {
+        url,
+        displayName:
+          typeof args.displayName === "string" ? args.displayName : undefined,
+        createdBy: principal.tokenId,
+        canReadAllAssets: principal.scopes.has("assets:read"),
+      })
+      return {
+        ...asset,
+        deduplicated,
         markdown: `![${asset.displayName}](${asset.publicUrl})`,
       }
     }

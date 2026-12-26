@@ -8,9 +8,11 @@ import {
 
 import {
   canReadUploadSession,
+  commitUploadedAssetAtomically,
   createUploadSessionInDb,
   isPlainObject,
   MediaAppError,
+  redactCrossOwnerAsset,
 } from "../asset-service"
 import {
   authenticateBearerToken,
@@ -19,7 +21,6 @@ import {
 } from "../auth"
 import { sha256Hex } from "../crypto"
 import {
-  buildInsertEventStmt,
   toAssetDto,
   toUploadSessionDto,
   type AssetRow,
@@ -100,7 +101,9 @@ export function createUploadRoutes() {
             typeof rawBody.sizeBytes === "number"
               ? rawBody.sizeBytes
               : Number.NaN,
+          sha256: typeof rawBody.sha256 === "string" ? rawBody.sha256 : null,
           createdBy: principal.tokenId,
+          canReadAllAssets: principal.scopes.has("assets:read"),
           originUrl: new URL(c.req.url).origin,
           idempotencyKey: c.req.header("Idempotency-Key"),
           rotateToken,
@@ -171,7 +174,13 @@ export function createUploadRoutes() {
       )
         .bind(session.asset_id)
         .first<AssetRow>()
-      asset = assetRow ? toAssetDto(assetRow) : null
+      if (assetRow) {
+        const fullDto = toAssetDto(assetRow)
+        const canReadAll = Boolean(apiPrincipal?.scopes.has("assets:read"))
+        asset = canReadAll
+          ? fullDto
+          : redactCrossOwnerAsset(fullDto, session)
+      }
     }
 
     const originUrl = new URL(c.req.url).origin
@@ -258,6 +267,7 @@ export function createUploadRoutes() {
       sizeBytes: number
       width: number | null
       height: number | null
+      sha256: string
     }
     try {
       uploadResult = await streamValidatedImageToR2({
@@ -346,6 +356,7 @@ export function createUploadRoutes() {
       sizeBytes: uploadResult.sizeBytes,
       width: uploadResult.width,
       height: uploadResult.height,
+      sha256: uploadResult.sha256,
       etag: uploadResult.etag,
       status: "ACTIVE",
       version: 1,
@@ -357,74 +368,69 @@ export function createUploadRoutes() {
     }
 
     try {
-      // Conditionally commit asset ONLY if this session is still in UPLOADING state.
-      const [sessionUpdateRes] = await c.env.DB.batch([
-        c.env.DB.prepare(
-          `UPDATE upload_sessions
-           SET status = 'COMPLETED', error_code = NULL, updated_at = ?
-           WHERE id = ? AND status = 'UPLOADING'`
-        ).bind(completedAt, session.id),
-        c.env.DB.prepare(
-          `INSERT OR IGNORE INTO assets (
-            id, display_name, object_key, public_url, original_filename,
-            mime_type, size_bytes, width, height, etag, status, version, search_text,
-            created_by, created_at, updated_at
-          ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1, ?, ?, ?, ?
-          WHERE changes() = 1`
-        ).bind(
-          asset.id,
-          asset.displayName,
-          asset.objectKey,
-          asset.publicUrl,
-          asset.originalFilename,
-          asset.mimeType,
-          asset.sizeBytes,
-          asset.width ?? null,
-          asset.height ?? null,
-          asset.etag,
-          searchText,
-          asset.createdBy,
-          asset.createdAt,
-          asset.updatedAt
-        ),
-        buildInsertEventStmt(
-          c.env.DB,
-          {
-            assetId: asset.id,
-            assetVersion: 1,
-            eventType: "CREATED",
-            payload: asset,
-            createdAt: completedAt,
-          },
-          { onlyIfUpdated: true }
-        ),
-      ])
+      const commit = await commitUploadedAssetAtomically(c.env, {
+        sessionId: session.id,
+        tempObjectKey: session.object_key,
+        asset,
+        sha256: uploadResult.sha256,
+        expectedSha256: session.expected_sha256,
+        searchText,
+        canReadAllAssets: session.allow_cross_owner_dedup === 1,
+        completedAt,
+      })
 
-      if ((sessionUpdateRes?.meta?.changes ?? 0) === 1) {
+      if (commit.outcome === "hash_mismatch") {
+        return c.json({ error: "MEDIA_UPLOAD_CONFLICT" }, 409)
+      }
+
+      if (commit.outcome === "created") {
         return c.json(
-          { data: { ...asset, url: asset.publicUrl }, url: asset.publicUrl },
+          {
+            data: { ...commit.asset, url: commit.asset.publicUrl },
+            url: commit.asset.publicUrl,
+            deduplicated: false,
+          },
           201
+        )
+      }
+
+      if (commit.outcome === "deduplicated") {
+        // PUT only authenticates the short-lived uploadToken (not an assets:read Bearer token),
+        // so redact cross-owner metadata (owner email, original filename, display name).
+        const safeDto = redactCrossOwnerAsset(commit.asset, session)
+        return c.json(
+          {
+            data: { ...safeDto, url: safeDto.publicUrl },
+            url: safeDto.publicUrl,
+            deduplicated: true,
+          },
+          200
         )
       }
 
       // Session transitioned concurrently (e.g., cron recovered or timed it out).
       const latestSession = await c.env.DB.prepare(
-        `SELECT status FROM upload_sessions WHERE id = ?`
+        `SELECT status, asset_id, deduplicated FROM upload_sessions WHERE id = ?`
       )
         .bind(session.id)
-        .first<{ status: string }>()
+        .first<{ status: string; asset_id: string; deduplicated?: number }>()
 
       if (latestSession?.status === "COMPLETED") {
         const committed = await c.env.DB.prepare(
           `SELECT * FROM assets WHERE id = ?`
         )
-          .bind(asset.id)
+          .bind(latestSession.asset_id)
           .first<AssetRow>()
         if (committed) {
-          const dto = toAssetDto(committed)
+          const safeDto = redactCrossOwnerAsset(toAssetDto(committed), session)
+          const wasDedup = latestSession.deduplicated === 1
           return c.json(
-            { data: { ...dto, url: dto.publicUrl }, url: dto.publicUrl },
-            201
+            {
+              data: { ...safeDto, url: safeDto.publicUrl },
+              url: safeDto.publicUrl,
+              deduplicated: wasDedup,
+            },
+            wasDedup ? 200 : 201
           )
         }
       }
@@ -447,17 +453,32 @@ export function createUploadRoutes() {
       return c.json({ error: "MEDIA_UPLOAD_CONFLICT" }, 409)
     } catch {
       try {
-        const committed = await c.env.DB.prepare(
-          `SELECT * FROM assets WHERE id = ?`
+        const latestSession = await c.env.DB.prepare(
+          `SELECT status, asset_id, deduplicated FROM upload_sessions WHERE id = ?`
         )
-          .bind(asset.id)
-          .first<AssetRow>()
-        if (committed) {
-          const dto = toAssetDto(committed)
-          return c.json(
-            { data: { ...dto, url: dto.publicUrl }, url: dto.publicUrl },
-            201
+          .bind(session.id)
+          .first<{ status: string; asset_id: string; deduplicated?: number }>()
+        if (latestSession?.status === "COMPLETED") {
+          const committed = await c.env.DB.prepare(
+            `SELECT * FROM assets WHERE id = ?`
           )
+            .bind(latestSession.asset_id)
+            .first<AssetRow>()
+          if (committed) {
+            const safeDto = redactCrossOwnerAsset(
+              toAssetDto(committed),
+              session
+            )
+            const wasDedup = latestSession.deduplicated === 1
+            return c.json(
+              {
+                data: { ...safeDto, url: safeDto.publicUrl },
+                url: safeDto.publicUrl,
+                deduplicated: wasDedup,
+              },
+              wasDedup ? 200 : 201
+            )
+          }
         }
       } catch {
         // Session stays UPLOADING for scheduled reconciliation.

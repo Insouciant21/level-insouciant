@@ -3,6 +3,7 @@ import type {
   MediaAssetDto,
   MediaAssetListFilter,
   MediaAssetListResponse,
+  MediaAssetSort,
   MediaChangesResponse,
   UploadSessionDto,
 } from "./types.js"
@@ -29,6 +30,8 @@ export type MediaServiceClientOptions = {
 export type ListRemoteAssetsQuery = {
   query?: string
   status?: MediaAssetListFilter
+  mimeType?: AcceptedImageMime
+  sort?: MediaAssetSort
   page?: number
   pageSize?: number
 }
@@ -38,6 +41,7 @@ export type CreateUploadSessionInput = {
   displayName?: string
   mimeType: AcceptedImageMime
   sizeBytes: number
+  sha256?: string
   idempotencyKey?: string
 }
 
@@ -123,6 +127,8 @@ export function createMediaServiceClient(options: MediaServiceClientOptions) {
       const params = new URLSearchParams()
       if (query.query?.trim()) params.set("query", query.query.trim())
       if (query.status) params.set("status", query.status)
+      if (query.mimeType) params.set("mimeType", query.mimeType)
+      if (query.sort) params.set("sort", query.sort)
       if (query.page !== undefined) params.set("page", String(query.page))
       if (query.pageSize !== undefined) {
         params.set("pageSize", String(query.pageSize))
@@ -157,6 +163,7 @@ export function createMediaServiceClient(options: MediaServiceClientOptions) {
           displayName: input.displayName,
           mimeType: input.mimeType,
           sizeBytes: input.sizeBytes,
+          ...(input.sha256 ? { sha256: input.sha256 } : {}),
         }),
       })
       return res.data
@@ -253,13 +260,13 @@ export function createMediaServiceClient(options: MediaServiceClientOptions) {
   }
 }
 
-export async function uploadDirectBytes(input: {
+export async function uploadDirectBytesWithMeta(input: {
   uploadUrl: string
   uploadToken: string
   body: Blob | ArrayBuffer | Uint8Array
   contentType: AcceptedImageMime
   fetch?: typeof globalThis.fetch
-}): Promise<MediaAssetDto> {
+}): Promise<{ asset: MediaAssetDto; deduplicated: boolean }> {
   const fetchImpl = input.fetch ?? globalThis.fetch
   const bodyPayload =
     input.body instanceof Uint8Array
@@ -275,6 +282,23 @@ export async function uploadDirectBytes(input: {
     body: bodyPayload,
   })
 
-  const res = await parseJsonResponse<{ data: MediaAssetDto }>(response)
-  return res.data
+  const res = await parseJsonResponse<{
+    data: MediaAssetDto
+    deduplicated?: boolean
+  }>(response)
+  return {
+    asset: res.data,
+    deduplicated: Boolean(res.deduplicated),
+  }
+}
+
+export async function uploadDirectBytes(input: {
+  uploadUrl: string
+  uploadToken: string
+  body: Blob | ArrayBuffer | Uint8Array
+  contentType: AcceptedImageMime
+  fetch?: typeof globalThis.fetch
+}): Promise<MediaAssetDto> {
+  const { asset } = await uploadDirectBytesWithMeta(input)
+  return asset
 }

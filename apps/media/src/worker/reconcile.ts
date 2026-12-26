@@ -8,11 +8,12 @@ import {
   type MediaAssetDto,
 } from "@level-insouciant/media-client"
 
+import { commitUploadedAssetAtomically } from "./asset-service"
 import {
   purgeCdnCacheUrlWithRetryQueue,
   retryQueuedCdnPurges,
 } from "./cdn-purge"
-import { createId } from "./crypto"
+import { bytesToHex, createId } from "./crypto"
 import {
   buildInsertEventStmt,
   toAssetDto,
@@ -29,7 +30,12 @@ async function verifyR2ObjectForSession(
   session: UploadSessionRow,
   head: R2Object
 ): Promise<
-  | { status: "valid"; width: number | null; height: number | null }
+  | {
+      status: "valid"
+      width: number | null
+      height: number | null
+      sha256: string
+    }
   | { status: "invalid" }
   | { status: "read_error" }
 > {
@@ -41,34 +47,67 @@ async function verifyR2ObjectForSession(
     return { status: "invalid" }
   }
 
-  const probeLength = Math.min(head.size, MAX_DIMENSION_PROBE_BYTES)
-  if (probeLength <= 0) return { status: "invalid" }
+  if (head.size <= 0) return { status: "invalid" }
 
-  let ranged: R2ObjectBody | null
+  let obj: R2ObjectBody | null
   try {
-    ranged = await bucket.get(session.object_key, {
-      range: { offset: 0, length: probeLength },
-    })
+    obj = await bucket.get(session.object_key)
   } catch {
     return { status: "read_error" }
   }
-  if (!ranged) return { status: "read_error" }
+  if (!obj) return { status: "read_error" }
 
-  let probeBytes: Uint8Array
+  const probeLimit = Math.min(head.size, MAX_DIMENSION_PROBE_BYTES)
+  const probeBuffer = new Uint8Array(probeLimit)
+  let probeFilled = 0
+  let totalRead = 0
+
+  const digestStream = new crypto.DigestStream("SHA-256")
+  const digestWriter = digestStream.getWriter()
+  void digestStream.digest.catch(() => undefined)
+  const reader = obj.body.getReader()
+
   try {
-    probeBytes = new Uint8Array(await ranged.arrayBuffer())
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value || value.byteLength === 0) continue
+      totalRead += value.byteLength
+      if (probeFilled < probeLimit) {
+        const take = Math.min(probeLimit - probeFilled, value.byteLength)
+        probeBuffer.set(value.subarray(0, take), probeFilled)
+        probeFilled += take
+      }
+      await digestWriter.write(value)
+    }
+    await digestWriter.close()
   } catch {
+    await reader.cancel().catch(() => undefined)
+    await digestWriter.abort().catch(() => undefined)
     return { status: "read_error" }
+  } finally {
+    reader.releaseLock()
+  }
+
+  if (totalRead !== session.expected_size) {
+    return { status: "invalid" }
   }
 
   try {
     const mime = session.mime_type as AcceptedImageMime
-    validateImageSignature(probeBytes, mime)
-    const dims = parseImageDimensions(probeBytes, mime)
+    const probeSlice = probeBuffer.subarray(0, probeFilled)
+    validateImageSignature(probeSlice, mime)
+    const dims = parseImageDimensions(probeSlice, mime)
+    const digestBuf = await digestStream.digest
+    const sha256 = bytesToHex(new Uint8Array(digestBuf))
+    if (session.expected_sha256 && sha256 !== session.expected_sha256) {
+      return { status: "invalid" }
+    }
     return {
       status: "valid",
       width: dims?.width ?? null,
       height: dims?.height ?? null,
+      sha256,
     }
   } catch {
     return { status: "invalid" }
@@ -245,6 +284,7 @@ export async function reconcileStaleUploadSessions(
         sizeBytes: head.size,
         width: verification.width,
         height: verification.height,
+        sha256: verification.sha256,
         etag: head.etag,
         status: "ACTIVE",
         version: 1,
@@ -255,50 +295,21 @@ export async function reconcileStaleUploadSessions(
         deletedAt: null,
       }
 
-      const [sessionClaimRes] = await env.DB.batch([
-        env.DB.prepare(
-          `UPDATE upload_sessions
-           SET status = 'COMPLETED', error_code = NULL, updated_at = ?
-           WHERE id = ? AND status = 'UPLOADING'`
-        ).bind(nowIso, session.id),
-        env.DB.prepare(
-          `INSERT OR IGNORE INTO assets (
-            id, display_name, object_key, public_url, original_filename,
-            mime_type, size_bytes, width, height, etag, status, version, search_text,
-            created_by, created_at, updated_at
-          ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1, ?, ?, ?, ?
-          WHERE changes() = 1`
-        ).bind(
-          assetDto.id,
-          assetDto.displayName,
-          assetDto.objectKey,
-          assetDto.publicUrl,
-          assetDto.originalFilename,
-          assetDto.mimeType,
-          assetDto.sizeBytes,
-          assetDto.width ?? null,
-          assetDto.height ?? null,
-          assetDto.etag,
-          searchText,
-          assetDto.createdBy,
-          assetDto.createdAt,
-          assetDto.updatedAt
-        ),
-        buildInsertEventStmt(
-          env.DB,
-          {
-            assetId: assetDto.id,
-            assetVersion: 1,
-            eventType: "CREATED",
-            payload: assetDto,
-            createdAt: nowIso,
-          },
-          { onlyIfUpdated: true }
-        ),
-      ])
+      const commit = await commitUploadedAssetAtomically(env, {
+        sessionId: session.id,
+        tempObjectKey: session.object_key,
+        asset: assetDto,
+        sha256: verification.sha256,
+        expectedSha256: session.expected_sha256,
+        searchText,
+        canReadAllAssets: session.allow_cross_owner_dedup === 1,
+        completedAt: nowIso,
+      })
 
-      if ((sessionClaimRes?.meta?.changes ?? 0) > 0) {
+      if (commit.outcome === "created" || commit.outcome === "deduplicated") {
         recovered += 1
+      } else if (commit.outcome === "hash_mismatch") {
+        failed += 1
       }
     } else {
       let deleteFailed = false
@@ -539,6 +550,32 @@ export async function reconcileStaleUploadSessions(
         slice.map((url) => purgeCdnCacheUrlWithRetryQueue(env, url, now))
       )
     }
+  }
+
+  // Clean up redundant temporary R2 objects left behind by atomic deduplication
+  try {
+    const { results: dedupCleanups } = await env.DB.prepare(
+      `SELECT u.id, u.cleanup_object_key
+       FROM upload_sessions u
+       WHERE u.cleanup_object_key IS NOT NULL
+         AND NOT EXISTS (SELECT 1 FROM assets a WHERE a.object_key = u.cleanup_object_key)
+       LIMIT 25`
+    ).all<{ id: string; cleanup_object_key: string }>()
+
+    for (const row of dedupCleanups ?? []) {
+      try {
+        await env.BUCKET.delete(row.cleanup_object_key)
+        await env.DB.prepare(
+          `UPDATE upload_sessions SET cleanup_object_key = NULL WHERE id = ?`
+        )
+          .bind(row.id)
+          .run()
+      } catch {
+        // Retry on next reconciliation run
+      }
+    }
+  } catch {
+    // Non-fatal cleanup pass
   }
 
   // Retry previously failed CDN cache purges for already-finalized tombstones
