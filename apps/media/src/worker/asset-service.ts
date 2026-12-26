@@ -104,6 +104,7 @@ export async function commitUploadedAssetAtomically(
     tempObjectKey: string
     asset: MediaAssetDto
     sha256: string
+    expectedSha256?: string | null
     searchText: string
     canReadAllAssets: boolean
     completedAt: string
@@ -111,8 +112,41 @@ export async function commitUploadedAssetAtomically(
 ): Promise<
   | { outcome: "created"; asset: MediaAssetDto }
   | { outcome: "deduplicated"; asset: MediaAssetDto }
+  | { outcome: "hash_mismatch" }
   | { outcome: "session_not_uploading" }
 > {
+  if (input.expectedSha256 && input.expectedSha256 !== input.sha256) {
+    const backoffIso = new Date(Date.now() + 2 * 60 * 1000).toISOString()
+    const claim = await env.DB.prepare(
+      `UPDATE upload_sessions
+       SET status = 'CLEANUP_PENDING', error_code = 'MEDIA_UPLOAD_CONFLICT',
+           lease_expires_at = ?, updated_at = ?
+       WHERE id = ? AND status = 'UPLOADING'`
+    )
+      .bind(backoffIso, input.completedAt, input.sessionId)
+      .run()
+
+    if ((claim.meta?.changes ?? 0) === 0) {
+      return { outcome: "session_not_uploading" }
+    }
+
+    try {
+      await env.BUCKET.delete(input.tempObjectKey)
+      await env.DB.prepare(
+        `UPDATE upload_sessions
+         SET status = 'FAILED', error_code = 'MEDIA_UPLOAD_CONFLICT', updated_at = ?
+         WHERE id = ? AND status = 'CLEANUP_PENDING'`
+      )
+        .bind(new Date().toISOString(), input.sessionId)
+        .run()
+        .catch(() => undefined)
+    } catch {
+      // Session remains CLEANUP_PENDING so cron reconciliation removes the temp R2 object.
+    }
+
+    return { outcome: "hash_mismatch" }
+  }
+
   const allowAll = input.canReadAllAssets ? 1 : 0
   const ownerFilter = input.asset.createdBy ?? ""
   const canDedup = allowAll === 1 || ownerFilter.length > 0

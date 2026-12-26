@@ -1590,6 +1590,25 @@ describe("media worker core", () => {
     const { data: s4 } = (await create4.json()) as { data: UploadSessionDto }
     expect(s4.status).toBe("PENDING")
     expect(s4.deduplicated).toBeUndefined()
+
+    // 6. Declaring expected sha256 of image A but PUTting different same-size bytes B must fail 409 & clean R2
+    const mismatchPut = await SELF.fetch(s4.uploadUrl, {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${s4.uploadToken}`,
+        "Content-Type": "image/png",
+        "Content-Length": String(otherPng.byteLength),
+      },
+      body: otherPng,
+    })
+    expect(mismatchPut.status).toBe(409)
+    expect(await env.BUCKET.head(s4.objectKey)).toBeNull()
+    const failedAsset = await env.DB.prepare(
+      `SELECT id FROM assets WHERE id = ?`
+    )
+      .bind(s4.assetId)
+      .first()
+    expect(failedAsset).toBeNull()
   })
 
   it("atomically deduplicates concurrent identical buffered and streaming uploads and cleans up temp keys", async () => {

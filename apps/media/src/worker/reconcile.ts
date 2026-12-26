@@ -99,11 +99,15 @@ async function verifyR2ObjectForSession(
     validateImageSignature(probeSlice, mime)
     const dims = parseImageDimensions(probeSlice, mime)
     const digestBuf = await digestStream.digest
+    const sha256 = bytesToHex(new Uint8Array(digestBuf))
+    if (session.expected_sha256 && sha256 !== session.expected_sha256) {
+      return { status: "invalid" }
+    }
     return {
       status: "valid",
       width: dims?.width ?? null,
       height: dims?.height ?? null,
-      sha256: bytesToHex(new Uint8Array(digestBuf)),
+      sha256,
     }
   } catch {
     return { status: "invalid" }
@@ -296,6 +300,7 @@ export async function reconcileStaleUploadSessions(
         tempObjectKey: session.object_key,
         asset: assetDto,
         sha256: verification.sha256,
+        expectedSha256: session.expected_sha256,
         searchText,
         canReadAllAssets: session.allow_cross_owner_dedup === 1,
         completedAt: nowIso,
@@ -303,6 +308,8 @@ export async function reconcileStaleUploadSessions(
 
       if (commit.outcome === "created" || commit.outcome === "deduplicated") {
         recovered += 1
+      } else if (commit.outcome === "hash_mismatch") {
+        failed += 1
       }
     } else {
       let deleteFailed = false

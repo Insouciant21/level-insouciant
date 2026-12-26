@@ -1043,6 +1043,11 @@ function StudioApp() {
         ) {
           lastCheckedIdRef.current = null
         }
+        if (selectedIdRef.current && trashedMap.has(selectedIdRef.current)) {
+          setSelectedId(null)
+          setPinnedAsset(null)
+          setMobileInspectorOpen(false)
+        }
       }
       setUploadQueue((curr) => {
         let next = curr
@@ -1051,11 +1056,6 @@ function StudioApp() {
         }
         return next
       })
-      if (selectedIdRef.current && trashedMap.has(selectedIdRef.current)) {
-        setSelectedId(null)
-        setPinnedAsset(null)
-        setMobileInspectorOpen(false)
-      }
       pushStudioToast({
         title:
           res.failed.length > 0

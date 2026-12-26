@@ -373,10 +373,15 @@ export function createUploadRoutes() {
         tempObjectKey: session.object_key,
         asset,
         sha256: uploadResult.sha256,
+        expectedSha256: session.expected_sha256,
         searchText,
         canReadAllAssets: session.allow_cross_owner_dedup === 1,
         completedAt,
       })
+
+      if (commit.outcome === "hash_mismatch") {
+        return c.json({ error: "MEDIA_UPLOAD_CONFLICT" }, 409)
+      }
 
       if (commit.outcome === "created") {
         return c.json(

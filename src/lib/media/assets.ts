@@ -7,7 +7,7 @@ import {
 } from "@prisma/client"
 import {
   MediaServiceError,
-  uploadDirectBytes,
+  uploadDirectBytesWithMeta,
 } from "@level-insouciant/media-client"
 
 import {
@@ -349,15 +349,23 @@ export async function createMediaAsset(input: {
         mimeType: contentType,
         sizeBytes: bytes.byteLength,
       })
-      if (!session.uploadToken) {
-        throw new Error("MEDIA_UPLOAD_CONFLICT")
+      let remoteAsset = session.status === "COMPLETED" ? session.asset : null
+      if (!remoteAsset) {
+        if (!session.uploadToken) {
+          throw new Error("MEDIA_UPLOAD_CONFLICT")
+        }
+        const uploaded = await uploadDirectBytesWithMeta({
+          uploadUrl: session.uploadUrl,
+          uploadToken: session.uploadToken,
+          body: bytes,
+          contentType,
+        })
+        // PUT responses redact cross-owner metadata for short-lived uploadTokens;
+        // re-read the authoritative asset via the server's assets:read client before projecting to PG.
+        remoteAsset = uploaded.deduplicated
+          ? await client.getAsset(uploaded.asset.id)
+          : uploaded.asset
       }
-      const remoteAsset = await uploadDirectBytes({
-        uploadUrl: session.uploadUrl,
-        uploadToken: session.uploadToken,
-        body: bytes,
-        contentType,
-      })
       const projected = await prisma.$transaction(async (tx) => {
         const record = await upsertProjectedMediaAsset(tx, remoteAsset, {
           uploadedByUserId: input.uploadedByUserId,
