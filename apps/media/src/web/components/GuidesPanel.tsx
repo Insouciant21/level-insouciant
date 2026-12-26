@@ -74,7 +74,21 @@ export function GuidesPanel() {
   const isLgUp = useMediaQuery("(min-width: 64rem)")
   const [tab, setTab] = useState<GuideTab>("picgo")
 
-  const picgoConfig = JSON.stringify(
+  const picgoPluginSteps = [
+    "在仓库根目录运行 pnpm --filter picgo-plugin-moeblue-media build 构建插件产物（生成 dist/index.js）。",
+    "Windows（WSL2）请将 package.json、dist/ 与 README.md 复制到持久目录后，在 PicGo 桌面版（≥ 2.3.1）→ 插件设置标题栏右侧点击「导入本地插件」选择该目录并重启（宿主机需有 npm）。",
+    `在「API Tokens」签发 Token（仅上传选 PicGo 预设；如需删图同步回收站再勾选 assets:trash），在「图床设置 → Moeblue Media」填入服务地址 ${origin} 并设为默认图床。`,
+  ]
+
+  const picgoPluginBuildCmd = `# 1. 构建专属插件（支持 50 MiB 上传会话直传、服务端流式写入 R2）
+pnpm --filter picgo-plugin-moeblue-media build
+
+# 2. Windows 宿主机建议复制 package.json、dist/、README.md 到持久目录后导入
+#    PicGo 桌面版（≥ 2.3.1，Node ≥ 16.9）→ 插件设置标题栏右侧「导入本地插件」
+#    或 PicGo-Core CLI（≥ 1.5.0，Node ≥ 16.9，独立于桌面版配置）：
+picgo install /path/to/packages/picgo-plugin-moeblue-media`
+
+  const picgoWebUploaderJson = JSON.stringify(
     {
       url: `${origin}/api/v1/assets`,
       paramName: "file",
@@ -118,21 +132,21 @@ export function GuidesPanel() {
     steps: string[]
     codeLabel: string
     code: string
+    secondaryCodeLabel?: string
+    secondaryCode?: string
   }> = [
     {
       id: "picgo",
       title: "PicGo 插件",
-      subtitle: "自定义图床（Multipart）",
+      subtitle: "专属插件（50 MiB 会话直传）",
       icon: ImageUp,
       limitNote:
-        "单文件上限 5 MB（Multipart 接口）；超出请使用 Typora CLI 流式直传。",
-      steps: [
-        "在「API Tokens」签发一个包含 assets:upload 权限的 Token。",
-        "在 PicGo 中安装 picgo-plugin-custom-uploader，填入下方 JSON 配置并替换 <YOUR_PICGO_TOKEN>。",
-        "上传一张本地截图测试，确认返回公开直链（data.url）。",
-      ],
-      codeLabel: "picgo-custom-uploader.json",
-      code: picgoConfig,
+        "推荐使用仓库专属插件 picgo-plugin-moeblue-media（PicGo 桌面版 ≥ 2.3.1 / PicGo-Core ≥ 1.5.0 / Node ≥ 16.9，支持 50 MiB 会话直传、服务端流式写 R2、魔数识别与可选删图同步回收站）；免构建备选为 picgo-plugin-web-uploader（单文件上限 5 MB）。",
+      steps: picgoPluginSteps,
+      codeLabel: "picgo-plugin-moeblue-media（构建与安装）",
+      code: picgoPluginBuildCmd,
+      secondaryCodeLabel: "备选：picgo-plugin-web-uploader（<= 5 MB 纯 JSON）",
+      secondaryCode: picgoWebUploaderJson,
     },
     {
       id: "typora",
@@ -242,6 +256,12 @@ export function GuidesPanel() {
             </ol>
 
             <CodeBlock label={guide.codeLabel} code={guide.code} />
+            {guide.secondaryCode && guide.secondaryCodeLabel ? (
+              <CodeBlock
+                label={guide.secondaryCodeLabel}
+                code={guide.secondaryCode}
+              />
+            ) : null}
           </Tabs.Panel>
         ))}
       </div>
