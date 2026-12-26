@@ -92,6 +92,7 @@ export default defineConfig(({ mode }) => {
           name: "level-insouciant-media",
         }),
         PUBLIC_BASE_URL: bindings.text("https://pic.moeblue.top"),
+        IMAGE_TRANSFORMS_ENABLED: bindings.text("true"),
         PURGE_POLICY: bindings.text("protected"),
         ALLOWED_ORIGINS: bindings.text(
           "https://blog.moeblue.top,https://media.moeblue.top"

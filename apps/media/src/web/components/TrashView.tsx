@@ -9,12 +9,19 @@ import {
   Trash2,
 } from "lucide-react"
 
-import { formatBytes, formatRelativeDate, formatShortMime } from "../utils"
+import {
+  formatBytes,
+  formatRelativeDate,
+  formatShortMime,
+  resolveMediaPreviewUrl,
+  type DeliveryConfig,
+} from "../utils"
 
 export function TrashView({
   items,
   selectedId,
   purgePolicy,
+  delivery,
   activeQuery = "",
   onClearQuery,
   onSelect,
@@ -24,6 +31,7 @@ export function TrashView({
   items: MediaAssetDto[]
   selectedId: string | null
   purgePolicy: PurgePolicy
+  delivery?: DeliveryConfig
   activeQuery?: string
   onClearQuery?: () => void
   onSelect: (asset: MediaAssetDto, options?: { openInspector?: boolean }) => void
@@ -122,7 +130,11 @@ export function TrashView({
                         </div>
                       ) : (
                         <img
-                          src={asset.publicUrl}
+                          src={resolveMediaPreviewUrl(
+                            asset.publicUrl,
+                            "thumb",
+                            delivery
+                          )}
                           alt={asset.displayName}
                           loading="lazy"
                           className="size-full object-contain"

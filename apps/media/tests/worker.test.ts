@@ -1181,4 +1181,101 @@ describe("media worker core", () => {
       .first()
     expect(afterRetry).toBeNull()
   })
+
+  it("extracts lossless PNG/GIF dimensions on upload and purges transform presets when enabled", async () => {
+    const token = await seedToken("dims-test", [
+      "assets:read",
+      "assets:upload",
+    ])
+
+    // Valid PNG header with IHDR 640x480
+    const pngBytes = new Uint8Array(64)
+    pngBytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0)
+    pngBytes.set([0x00, 0x00, 0x00, 0x0d], 8)
+    pngBytes.set([0x49, 0x48, 0x44, 0x52], 12)
+    const pngView = new DataView(pngBytes.buffer)
+    pngView.setUint32(16, 640, false)
+    pngView.setUint32(20, 480, false)
+
+    const createRes = await SELF.fetch("https://media.test/api/v1/uploads", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token.secret}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        filename: "dims.png",
+        mimeType: "image/png",
+        sizeBytes: pngBytes.byteLength,
+      }),
+    })
+    expect(createRes.status).toBe(201)
+    const { data: session } = (await createRes.json()) as {
+      data: { uploadUrl: string; uploadToken: string }
+    }
+
+    const putRes = await SELF.fetch(session.uploadUrl, {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${session.uploadToken}`,
+        "Content-Type": "image/png",
+        "Content-Length": String(pngBytes.byteLength),
+      },
+      body: pngBytes,
+    })
+    expect(putRes.status).toBe(201)
+    const { data: uploaded } = (await putRes.json()) as {
+      data: { id: string; width: number | null; height: number | null }
+    }
+    expect(uploaded.width).toBe(640)
+    expect(uploaded.height).toBe(480)
+
+    const getRes = await SELF.fetch(
+      `https://media.test/api/v1/assets/${uploaded.id}`,
+      {
+        headers: { Authorization: `Bearer ${token.secret}` },
+      }
+    )
+    expect(getRes.status).toBe(200)
+    const { data: fetched } = (await getRes.json()) as {
+      data: { width: number | null; height: number | null }
+    }
+    expect(fetched.width).toBe(640)
+    expect(fetched.height).toBe(480)
+
+    // CDN purge includes thumb & display presets when IMAGE_TRANSFORMS_ENABLED=true
+    const capturedPayloads: Array<{ files: string[] }> = []
+    const okFetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      capturedPayloads.push(JSON.parse(String(init?.body ?? "{}")) as { files: string[] })
+      return new Response(JSON.stringify({ success: true }), { status: 200 })
+    }) as typeof globalThis.fetch
+
+    const txEnv = {
+      DB: env.DB,
+      PUBLIC_BASE_URL: "https://pic.moeblue.top",
+      IMAGE_TRANSFORMS_ENABLED: "true",
+      CF_ZONE_ID: "cddd6b1e1b1cbcda1f531beaacdb9dd7",
+      CF_CACHE_PURGE_TOKEN: "cf-test-token",
+    }
+    const pngUrl = "https://pic.moeblue.top/media/2026/12/dims.png"
+    expect(
+      await purgeCdnCacheUrlWithRetryQueue(txEnv, pngUrl, new Date(), {
+        fetch: okFetch,
+      })
+    ).toBe(true)
+    expect(capturedPayloads[0]?.files).toEqual([
+      pngUrl,
+      "https://pic.moeblue.top/cdn-cgi/image/width=400,fit=scale-down,format=auto,quality=80,onerror=redirect/media/2026/12/dims.png",
+      "https://pic.moeblue.top/cdn-cgi/image/width=1440,fit=scale-down,format=auto,quality=84,onerror=redirect/media/2026/12/dims.png",
+    ])
+
+    // Animated GIF only purges original URL
+    const gifUrl = "https://pic.moeblue.top/media/2026/12/anim.gif"
+    expect(
+      await purgeCdnCacheUrlWithRetryQueue(txEnv, gifUrl, new Date(), {
+        fetch: okFetch,
+      })
+    ).toBe(true)
+    expect(capturedPayloads[1]?.files).toEqual([gifUrl])
+  })
 })

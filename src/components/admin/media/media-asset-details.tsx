@@ -78,7 +78,7 @@ function MediaAssetDetailsPanel({
         <div className="mt-5 grid gap-4">
           <div className="overflow-hidden border border-white/10 bg-black/20">
             <img
-              src={preview.publicUrl}
+              src={preview.thumbnailUrl ?? preview.publicUrl}
               alt={preview.displayName}
               decoding="async"
               className="max-h-64 w-full object-contain"

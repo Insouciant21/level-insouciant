@@ -1,4 +1,6 @@
 export * from "./types.js"
 export * from "./validation.js"
+export * from "./dimensions.js"
+export * from "./transforms.js"
 export * from "./scheduler.js"
 export * from "./client.js"

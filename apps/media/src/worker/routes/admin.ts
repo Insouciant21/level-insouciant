@@ -20,7 +20,7 @@ import {
 import type { AppVariables } from "../auth"
 import { createId, generateToken, sha256Hex } from "../crypto"
 import { toTokenDto, type TokenRow } from "../db"
-import { getPurgePolicy, type Env } from "../env"
+import { getPurgePolicy, isImageTransformsEnabled, type Env } from "../env"
 
 type AdminVariables = AppVariables & {
   adminIdentity: AdminIdentity | null
@@ -86,6 +86,7 @@ export function createAdminRoutes(
     return c.json({
       email: identity.email,
       publicBaseUrl: c.env.PUBLIC_BASE_URL.replace(/\/+$/, ""),
+      imageTransformsEnabled: isImageTransformsEnabled(c.env),
       purgePolicy: getPurgePolicy(c.env),
       maxFileSize: MAX_MEDIA_FILE_SIZE,
       maxMultipartSize: MAX_MULTIPART_FILE_SIZE,

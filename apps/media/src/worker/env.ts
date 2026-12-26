@@ -15,6 +15,14 @@ export interface Env {
   ADMIN_EMAILS?: string
   CF_ZONE_ID?: string
   CF_CACHE_PURGE_TOKEN?: string
+  IMAGE_TRANSFORMS_ENABLED?: string
+}
+
+export function isImageTransformsEnabled(
+  env: Pick<Env, "IMAGE_TRANSFORMS_ENABLED">
+): boolean {
+  const raw = env.IMAGE_TRANSFORMS_ENABLED?.trim().toLowerCase()
+  return raw === "true" || raw === "1"
 }
 
 export function getPurgePolicy(env: Env): PurgePolicy {

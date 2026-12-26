@@ -17,6 +17,7 @@ import {
   formatDisplayDate,
 } from "@/lib/content"
 import { createArticleMetadata, createArticleJsonLd } from "@/lib/seo"
+import { resolveBlogMediaUrl } from "@/lib/media/delivery"
 import { getSiteConfig } from "@/lib/site-config"
 import { extractTableOfContents } from "@/lib/toc"
 import { notFound } from "@/server/request-context"
@@ -116,7 +117,7 @@ const readingMinutes = estimateReadingMinutes(article.content)
             <figure class="mt-8 overflow-hidden rounded-[0.25rem] border border-[#73766f]/52 bg-[#c6bd99]/45 p-2 shadow-[inset_0_1px_0_rgba(255,252,225,0.16),0_14px_32px_-28px_rgba(0,0,0,0.34)] sm:p-2.5">
               {/* Object-storage domains are runtime-configured, so this URL cannot be statically allowlisted. */}
               <img
-                src={article.cover}
+                src={resolveBlogMediaUrl(article.cover, "display")}
                 alt={article.title}
                 class="max-h-[24rem] w-full rounded-[0.1875rem] object-cover"
               />

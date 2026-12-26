@@ -19,6 +19,8 @@ import {
   formatBytes,
   formatRelativeDate,
   formatShortMime,
+  resolveMediaPreviewUrl,
+  type DeliveryConfig,
 } from "../utils"
 
 export type ViewMode = "grid" | "list"
@@ -89,7 +91,10 @@ function AssetActionMenu({
             <Menu.Item
               onClick={() =>
                 onCopy(
-                  buildHtmlSnippet(asset.displayName, asset.publicUrl),
+                  buildHtmlSnippet(asset.displayName, asset.publicUrl, {
+                    width: asset.width,
+                    height: asset.height,
+                  }),
                   "HTML <img>"
                 )
               }
@@ -171,6 +176,7 @@ export function AssetCanvas({
   selectedId,
   viewMode,
   density,
+  delivery,
   onSelect,
   onOpenLightbox,
   onCopySuccess,
@@ -181,6 +187,7 @@ export function AssetCanvas({
   selectedId: string | null
   viewMode: ViewMode
   density: GridDensity
+  delivery?: DeliveryConfig
   onSelect: (asset: MediaAssetDto, options?: { openInspector?: boolean }) => void
   onOpenLightbox: (asset: MediaAssetDto) => void
   onCopySuccess: (label: string) => void
@@ -240,7 +247,11 @@ export function AssetCanvas({
                     }`}
                   >
                     <img
-                      src={asset.publicUrl}
+                      src={resolveMediaPreviewUrl(
+                        asset.publicUrl,
+                        "thumb",
+                        delivery
+                      )}
                       alt={asset.displayName}
                       loading={index < 8 ? "eager" : "lazy"}
                       decoding="async"
@@ -365,7 +376,11 @@ export function AssetCanvas({
                 }`}
               >
                 <img
-                  src={asset.publicUrl}
+                  src={resolveMediaPreviewUrl(
+                    asset.publicUrl,
+                    "thumb",
+                    delivery
+                  )}
                   alt={asset.displayName}
                   loading={index < 8 ? "eager" : "lazy"}
                   decoding="async"
@@ -406,6 +421,9 @@ export function AssetCanvas({
                   {asset.displayName}
                 </button>
                 <p className="mt-0.5 truncate font-mono text-[11px] text-subtle tabular-nums">
+                  {asset.width && asset.height
+                    ? `${asset.width}×${asset.height} · `
+                    : ""}
                   {formatBytes(asset.sizeBytes)} ·{" "}
                   {formatRelativeDate(asset.createdAt)}
                 </p>

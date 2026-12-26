@@ -91,4 +91,30 @@ describe("MDX render work", () => {
     )
     expect(next.match(/loading="lazy"/g)).toHaveLength(2)
   })
+
+  it("rewrites allowlisted media image URLs to the display preset when enabled", async () => {
+    const prevEnabled = process.env.MEDIA_TRANSFORM_ENABLED
+    const prevBase = process.env.MEDIA_PUBLIC_BASE_URL
+    process.env.MEDIA_TRANSFORM_ENABLED = "true"
+    process.env.MEDIA_PUBLIC_BASE_URL = "https://pic.moeblue.top"
+    try {
+      const html = await renderMdx(
+        [
+          "![shot](https://pic.moeblue.top/media/shot.png)",
+          "![gif](https://pic.moeblue.top/media/anim.gif)",
+          "![ext](https://other.example.com/pic.png)",
+        ].join("\n\n")
+      )
+      expect(html).toContain(
+        'src="https://pic.moeblue.top/cdn-cgi/image/width=1440,fit=scale-down,format=auto,quality=84,onerror=redirect/media/shot.png"'
+      )
+      expect(html).toContain('src="https://pic.moeblue.top/media/anim.gif"')
+      expect(html).toContain('src="https://other.example.com/pic.png"')
+    } finally {
+      if (prevEnabled === undefined) delete process.env.MEDIA_TRANSFORM_ENABLED
+      else process.env.MEDIA_TRANSFORM_ENABLED = prevEnabled
+      if (prevBase === undefined) delete process.env.MEDIA_PUBLIC_BASE_URL
+      else process.env.MEDIA_PUBLIC_BASE_URL = prevBase
+    }
+  })
 })

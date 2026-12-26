@@ -19,6 +19,7 @@ import {
   getRemoteMediaClient,
   type MediaBackendMode,
 } from "@/lib/media/config"
+import { resolveBlogMediaUrl } from "@/lib/media/delivery"
 import { prisma } from "@/lib/prisma"
 import { invalidatePublicPages } from "@/server/public-page-cache"
 import { canonicalizeAssetUrl } from "@/lib/media/reference-sync"
@@ -68,6 +69,7 @@ export type MediaAssetSummary = {
   provider: MediaProviderKey
   objectKey: string
   publicUrl: string
+  thumbnailUrl?: string
   originalFilename: string
   mimeType: string
   sizeBytes: number
@@ -132,6 +134,7 @@ export function toMediaAssetSummary(
     provider: toProviderKey(asset.provider),
     objectKey: asset.objectKey,
     publicUrl: asset.publicUrl,
+    thumbnailUrl: resolveBlogMediaUrl(asset.publicUrl, "thumb"),
     originalFilename: asset.originalFilename,
     mimeType: asset.mimeType,
     sizeBytes: asset.sizeBytes,
