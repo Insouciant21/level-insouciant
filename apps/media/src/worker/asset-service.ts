@@ -573,7 +573,10 @@ async function resolveExistingIdempotentSession(
 
     // Do NOT silently rotate the winning session's token on concurrent/normal idempotent replay;
     // return 409 so the original winner's uploadToken stays valid unless rotation is explicitly requested.
-    if (!input.rotateToken) {
+    if (
+      !input.rotateToken ||
+      (existing.expected_sha256 ?? null) !== (input.sha256 ?? null)
+    ) {
       throw new MediaAppError("MEDIA_UPLOAD_CONFLICT", 409)
     }
 

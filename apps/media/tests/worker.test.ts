@@ -1609,6 +1609,42 @@ describe("media worker core", () => {
       .bind(s4.assetId)
       .first()
     expect(failedAsset).toBeNull()
+
+    // 7. Rotating a PENDING session created without sha256 MUST reject adding a new sha256 (409)
+    const noHashCreate = await SELF.fetch("https://media.test/api/v1/uploads", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token.secret}`,
+        "Content-Type": "application/json",
+        "Idempotency-Key": "rotate-hash-guard-1",
+      },
+      body: JSON.stringify({
+        filename: "rotate-guard.png",
+        mimeType: "image/png",
+        sizeBytes: pngBytes.byteLength,
+      }),
+    })
+    expect(noHashCreate.status).toBe(201)
+
+    const rotateWithNewHash = await SELF.fetch(
+      "https://media.test/api/v1/uploads",
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token.secret}`,
+          "Content-Type": "application/json",
+          "Idempotency-Key": "rotate-hash-guard-1",
+          "X-Rotate-Upload-Token": "1",
+        },
+        body: JSON.stringify({
+          filename: "rotate-guard.png",
+          mimeType: "image/png",
+          sizeBytes: pngBytes.byteLength,
+          sha256: otherHash,
+        }),
+      }
+    )
+    expect(rotateWithNewHash.status).toBe(409)
   })
 
   it("atomically deduplicates concurrent identical buffered and streaming uploads and cleans up temp keys", async () => {
