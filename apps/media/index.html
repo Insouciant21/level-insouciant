@@ -3,9 +3,26 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Moeblue Media Console</title>
+    <meta name="color-scheme" content="light dark" />
+    <title>Moeblue Light-table · Media Studio</title>
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <script>
+      ;(function () {
+        try {
+          var pref = localStorage.getItem("moeblue-media-theme") || "system"
+          var resolved =
+            pref === "dark" ||
+            (pref !== "light" &&
+              window.matchMedia("(prefers-color-scheme: dark)").matches)
+              ? "dark"
+              : "light"
+          document.documentElement.dataset.theme = resolved
+          document.documentElement.dataset.themePref = pref
+        } catch (_e) {}
+      })()
+    </script>
   </head>
-  <body class="bg-[#0e1210] text-[#e7eee5] antialiased">
+  <body class="bg-canvas text-fg antialiased">
     <div id="root"></div>
     <script type="module" src="/src/web/main.tsx"></script>
   </body>

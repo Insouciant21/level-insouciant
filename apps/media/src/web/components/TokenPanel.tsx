@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type FormEvent } from "react"
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react"
+import { Drawer } from "@base-ui/react/drawer"
 import {
   MEDIA_SCOPES,
   MEDIA_TOKEN_PRESETS,
@@ -6,35 +7,93 @@ import {
   type MediaTokenDto,
   type PurgePolicy,
 } from "@level-insouciant/media-client"
-import { Copy, KeyRound, ShieldOff } from "lucide-react"
+import {
+  Check,
+  Clock,
+  Copy,
+  KeyRound,
+  LoaderCircle,
+  Plus,
+  ShieldAlert,
+  ShieldOff,
+  X,
+} from "lucide-react"
 
 import { createToken, fetchTokens, revokeToken } from "../api"
+import {
+  copyToClipboard,
+  formatFullDateTime,
+  formatMediaError,
+  formatRelativeDate,
+} from "../utils"
+import { ConfirmDialog } from "./ConfirmDialog"
+import { pushStudioToast } from "./StudioToast"
+
+type TokenStatusFilter = "all" | "active" | "inactive"
+
+type PresetId = "picgo" | "agent" | "blog"
+
+function getTokenStatus(tok: MediaTokenDto): "revoked" | "expired" | "active" {
+  if (tok.revokedAt) return "revoked"
+  if (tok.expiresAt && new Date(tok.expiresAt).getTime() <= Date.now()) {
+    return "expired"
+  }
+  return "active"
+}
+
+const SCOPE_LABELS: Record<MediaScope, string> = {
+  "assets:read": "读取资产列表与详情",
+  "assets:upload": "上传图片资产",
+  "assets:rename": "重命名图片资产",
+  "assets:trash": "移入回收站",
+  "assets:restore": "从回收站恢复",
+  "assets:purge": "永久删除 R2 原图",
+  "changes:read": "读取增量变更流",
+  "uploads:delegate": "签发直传会话",
+}
 
 export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
   const [tokens, setTokens] = useState<MediaTokenDto[]>([])
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [filter, setFilter] = useState<TokenStatusFilter>("all")
+
+  const [createOpen, setCreateOpen] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const submittingRef = useRef(false)
   const [name, setName] = useState("")
+  const [activePreset, setActivePreset] = useState<PresetId | "custom">("picgo")
   const [scopes, setScopes] = useState<MediaScope[]>([
     ...MEDIA_TOKEN_PRESETS.picgo,
   ])
   const [expiresInDays, setExpiresInDays] = useState<string>("90")
-  const [createdSecret, setCreatedSecret] = useState<string | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const [copied, setCopied] = useState(false)
+  const [formError, setFormError] = useState<string | null>(null)
+
+  const [createdSecret, setCreatedSecret] = useState<{
+    name: string
+    secret: string
+  } | null>(null)
+  const [copiedSecret, setCopiedSecret] = useState(false)
+
+  const [revokeTarget, setRevokeTarget] = useState<MediaTokenDto | null>(null)
+  const [revoking, setRevoking] = useState(false)
 
   const allowPurgeScope = purgePolicy === "standalone"
-  const availableScopes = allowPurgeScope
-    ? MEDIA_SCOPES
-    : MEDIA_SCOPES.filter((scope) => scope !== "assets:purge")
+  const availableScopes = useMemo(
+    () =>
+      allowPurgeScope
+        ? [...MEDIA_SCOPES]
+        : MEDIA_SCOPES.filter((scope) => scope !== "assets:purge"),
+    [allowPurgeScope]
+  )
 
   async function reload() {
     setLoading(true)
+    setLoadError(null)
     try {
       setTokens(await fetchTokens())
     } catch (err) {
-      setError(err instanceof Error ? err.message : "加载 Token 失败")
+      setLoadError(formatMediaError(err, "加载 Token 列表失败"))
     } finally {
       setLoading(false)
     }
@@ -44,18 +103,42 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
     void reload()
   }, [])
 
-  function applyPreset(preset: "picgo" | "agent" | "blog") {
+  const counts = useMemo(() => {
+    let active = 0
+    let expired = 0
+    let revoked = 0
+    for (const tok of tokens) {
+      const st = getTokenStatus(tok)
+      if (st === "active") active += 1
+      else if (st === "expired") expired += 1
+      else revoked += 1
+    }
+    return { total: tokens.length, active, expired, revoked }
+  }, [tokens])
+
+  const filteredTokens = useMemo(() => {
+    return tokens.filter((tok) => {
+      const st = getTokenStatus(tok)
+      if (filter === "active") return st === "active"
+      if (filter === "inactive") return st !== "active"
+      return true
+    })
+  }, [filter, tokens])
+
+  function applyPreset(preset: PresetId) {
     const presetScopes = MEDIA_TOKEN_PRESETS[preset].filter(
       (scope) => allowPurgeScope || scope !== "assets:purge"
     )
+    setActivePreset(preset)
     setScopes([...presetScopes])
   }
 
   function toggleScope(scope: MediaScope) {
     if (!allowPurgeScope && scope === "assets:purge") return
+    setActivePreset("custom")
     setScopes((curr) =>
       curr.includes(scope)
-        ? curr.filter((s) => s !== scope)
+        ? curr.filter((item) => item !== scope)
         : [...curr, scope]
     )
   }
@@ -64,15 +147,13 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
     event.preventDefault()
     if (submittingRef.current) return
 
-    setError(null)
-    setCreatedSecret(null)
-
+    setFormError(null)
     const filteredScopes = allowPurgeScope
       ? scopes
       : scopes.filter((scope) => scope !== "assets:purge")
 
     if (!name.trim() || filteredScopes.length === 0) {
-      setError("请填写名称并至少勾选一个权限")
+      setFormError("请填写 Token 名称并至少勾选一个权限")
       return
     }
 
@@ -86,214 +167,473 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
         scopes: filteredScopes,
         expiresInDays: days,
       })
-      setCreatedSecret(res.secret)
+      setCreatedSecret({ name: res.token.name, secret: res.secret })
+      setCopiedSecret(false)
       setName("")
       setTokens((curr) => [res.token, ...curr])
+      setCreateOpen(false)
+      pushStudioToast({
+        title: `已签发 Token「${res.token.name}」`,
+        description: "密钥仅展示一次，请尽快复制保存。",
+        tone: "success",
+      })
     } catch (err) {
-      setError(err instanceof Error ? err.message : "创建失败")
+      setFormError(formatMediaError(err, "创建 Token 失败"))
     } finally {
       submittingRef.current = false
       setSubmitting(false)
     }
   }
 
-  async function handleRevoke(id: string) {
+  async function handleConfirmRevoke() {
+    if (!revokeTarget) return
+    setRevoking(true)
     try {
-      await revokeToken(id)
+      await revokeToken(revokeTarget.id)
+      const revokedName = revokeTarget.name
+      setRevokeTarget(null)
+      pushStudioToast({
+        title: `已吊销 Token「${revokedName}」`,
+        tone: "info",
+      })
       await reload()
     } catch (err) {
-      setError(err instanceof Error ? err.message : "吊销失败")
+      pushStudioToast({
+        title: "吊销失败",
+        description: formatMediaError(err),
+        tone: "error",
+      })
+    } finally {
+      setRevoking(false)
     }
   }
 
-  async function copySecret() {
+  async function handleCopySecret() {
     if (!createdSecret) return
-    await navigator.clipboard.writeText(createdSecret)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 1800)
+    const ok = await copyToClipboard(createdSecret.secret)
+    if (ok) {
+      setCopiedSecret(true)
+      pushStudioToast({ title: "已复制 API Token 密钥", tone: "success" })
+      setTimeout(() => setCopiedSecret(false), 1800)
+    }
   }
 
   return (
-    <div className="grid gap-6">
-      <form
-        onSubmit={handleCreate}
-        className="rounded-lg border border-white/10 bg-[#141a16] p-5"
-      >
-        <div className="flex items-center gap-2 text-sm font-semibold text-[#edf3e9]">
-          <KeyRound className="size-4 text-emerald-400" />
-          签发新 API Token
-        </div>
-
-        <div className="mt-4 grid gap-4 sm:grid-cols-2">
-          <label className="grid gap-1.5 text-xs text-[#9fb0a1]">
-            Token 名称
-            <input
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              disabled={submitting}
-              placeholder="例如：picgo-mac / blog-server / claude-mcp"
-              className="rounded border border-white/15 bg-black/30 px-3 py-2 text-sm text-[#edf3e9] outline-none focus:border-emerald-400 disabled:opacity-50"
-            />
-          </label>
-          <label className="grid gap-1.5 text-xs text-[#9fb0a1]">
-            有效期
-            <select
-              value={expiresInDays}
-              onChange={(e) => setExpiresInDays(e.target.value)}
-              disabled={submitting}
-              className="rounded border border-white/15 bg-black/30 px-3 py-2 text-sm text-[#edf3e9] outline-none focus:border-emerald-400 disabled:opacity-50"
+    <div className="space-y-5">
+      {/* Header summary + primary action */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          {(
+            [
+              ["all", `全部 (${counts.total})`],
+              ["active", `有效 (${counts.active})`],
+              ["inactive", `已失效 (${counts.expired + counts.revoked})`],
+            ] as const
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setFilter(key)}
+              className={`rounded-lg px-3 py-1.5 font-medium transition tabular-nums ${
+                filter === key
+                  ? "bg-primary-bg text-primary-fg"
+                  : "border border-border bg-surface text-muted hover:text-fg"
+              }`}
             >
-              <option value="30">30 天</option>
-              <option value="90">90 天</option>
-              <option value="365">365 天</option>
-              <option value="never">永不过期</option>
-            </select>
-          </label>
+              {label}
+            </button>
+          ))}
         </div>
 
-        <div className="mt-4">
-          <div className="flex flex-wrap items-center gap-2 text-xs text-[#9fb0a1]">
-            <span>快捷预设：</span>
-            {(["picgo", "agent", "blog"] as const).map((preset) => (
-              <button
-                key={preset}
-                type="button"
-                disabled={submitting}
-                onClick={() => applyPreset(preset)}
-                className="rounded border border-white/15 bg-white/5 px-2.5 py-1 text-[#d7e2d5] hover:border-emerald-400/50 disabled:opacity-50"
-              >
-                {preset === "picgo"
-                  ? "PicGo / Typora (仅上传)"
-                  : preset === "agent"
-                    ? "AI Agent / MCP"
-                    : allowPurgeScope
-                      ? "Blog 服务端 (全权限)"
-                      : "Blog 服务端 (不含永久删除)"}
-              </button>
-            ))}
+        <button
+          type="button"
+          onClick={() => {
+            setFormError(null)
+            setCreateOpen(true)
+          }}
+          className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-primary-bg px-3.5 text-xs font-medium text-primary-fg transition hover:bg-primary-hover"
+        >
+          <Plus className="size-3.5" />
+          签发新 Token
+        </button>
+      </div>
+
+      {/* One-time secret reveal card */}
+      {createdSecret ? (
+        <div className="rounded-xl border border-accent/40 bg-accent-soft p-4">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <KeyRound className="mt-0.5 size-4 shrink-0 text-accent" />
+              <div>
+                <p className="text-[13px] font-semibold text-fg">
+                  新签发密钥：{createdSecret.name}
+                </p>
+                <p className="mt-0.5 text-xs text-muted">
+                  服务端仅保存 SHA-256 摘要，关闭此卡片后无法再次查看明文密钥。
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setCreatedSecret(null)}
+              aria-label="关闭密钥提示"
+              className="rounded-md p-1 text-muted transition hover:bg-surface hover:text-fg"
+            >
+              <X className="size-4" />
+            </button>
+          </div>
+          <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center">
+            <code className="min-w-0 flex-1 overflow-x-auto rounded-lg border border-border-strong bg-surface px-3 py-2 font-mono text-xs text-fg select-all">
+              {createdSecret.secret}
+            </code>
+            <button
+              type="button"
+              onClick={() => void handleCopySecret()}
+              className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-accent px-3.5 text-xs font-medium text-accent-fg transition hover:bg-accent-hover"
+            >
+              {copiedSecret ? (
+                <Check className="size-3.5" />
+              ) : (
+                <Copy className="size-3.5" />
+              )}
+              {copiedSecret ? "已复制" : "复制密钥"}
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Issued tokens table */}
+      {loading ? (
+        <div className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-surface">
+          {Array.from({ length: 4 }).map((_, idx) => (
+            <div key={idx} className="flex items-center justify-between gap-4 p-4">
+              <div className="space-y-2">
+                <div className="h-3.5 w-36 animate-pulse rounded bg-matte" />
+                <div className="h-2.5 w-56 animate-pulse rounded bg-surface-subtle" />
+              </div>
+              <div className="h-7 w-16 animate-pulse rounded-md bg-matte" />
+            </div>
+          ))}
+        </div>
+      ) : loadError ? (
+        <div className="rounded-xl border border-danger/30 bg-danger-soft p-6 text-center text-xs text-danger">
+          <p>{loadError}</p>
+          <button
+            type="button"
+            onClick={() => void reload()}
+            className="mt-3 rounded-lg border border-danger/40 px-3 py-1.5 font-medium hover:bg-danger hover:text-white"
+          >
+            重试加载
+          </button>
+        </div>
+      ) : filteredTokens.length === 0 ? (
+        <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-border-strong bg-surface/60 px-6 py-14 text-center">
+          <div className="flex size-11 items-center justify-center rounded-xl bg-surface-subtle text-subtle">
+            <KeyRound className="size-5" />
+          </div>
+          <p className="mt-3 text-sm font-medium text-fg">
+            {tokens.length === 0 ? "尚未签发 API Token" : "当前筛选下无匹配记录"}
+          </p>
+          <p className="mt-1 text-xs text-muted">
+            可为 PicGo、Typora CLI、AI Agent (MCP) 或博客服务端签发最小权限凭证。
+          </p>
+        </div>
+      ) : (
+        <div className="overflow-hidden rounded-xl border border-border bg-surface">
+          <div className="hidden grid-cols-[minmax(0,1.2fr)_minmax(0,1.3fr)_8rem_8.5rem_5.5rem] items-center gap-3 border-b border-border bg-surface-subtle px-4 py-2 text-[11px] font-medium text-muted lg:grid">
+            <span>名称与前缀</span>
+            <span>授权范围</span>
+            <span>最近使用</span>
+            <span>有效期</span>
+            <span className="text-right">操作</span>
           </div>
 
-          <div className="mt-3 flex flex-wrap gap-2">
-            {availableScopes.map((scope) => {
-              const checked = scopes.includes(scope)
+          <div className="divide-y divide-border">
+            {filteredTokens.map((tok) => {
+              const status = getTokenStatus(tok)
               return (
-                <button
-                  key={scope}
-                  type="button"
-                  disabled={submitting}
-                  onClick={() => toggleScope(scope)}
-                  className={`rounded border px-2.5 py-1 font-mono text-xs transition disabled:opacity-50 ${
-                    checked
-                      ? "border-emerald-400/70 bg-emerald-500/15 text-emerald-200"
-                      : "border-white/10 bg-black/20 text-[#8a998b]"
-                  }`}
+                <div
+                  key={tok.id}
+                  className="grid grid-cols-1 gap-3 px-4 py-3.5 text-xs lg:grid-cols-[minmax(0,1.2fr)_minmax(0,1.3fr)_8rem_8.5rem_5.5rem] lg:items-center"
                 >
-                  {scope}
-                </button>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="truncate text-[13px] font-semibold text-fg">
+                        {tok.name}
+                      </span>
+                      <code className="rounded bg-surface-subtle px-1.5 py-0.5 font-mono text-[11px] text-muted ring-1 ring-border">
+                        {tok.prefix}…
+                      </code>
+                      {status === "active" ? (
+                        <span className="inline-flex items-center rounded-full bg-success-soft px-2 py-0.5 text-[10px] font-medium text-success">
+                          有效
+                        </span>
+                      ) : status === "expired" ? (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-warning-soft px-2 py-0.5 text-[10px] font-medium text-warning">
+                          <Clock className="size-2.5" />
+                          已过期
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center rounded-full bg-danger-soft px-2 py-0.5 text-[10px] font-medium text-danger">
+                          已吊销
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-1 text-[11px] text-subtle tabular-nums">
+                      创建于 {formatFullDateTime(tok.createdAt)}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap gap-1">
+                    {tok.scopes.map((scope) => (
+                      <span
+                        key={scope}
+                        className="rounded-md bg-surface-subtle px-1.5 py-0.5 font-mono text-[11px] text-muted ring-1 ring-border"
+                      >
+                        {scope}
+                      </span>
+                    ))}
+                  </div>
+
+                  <span className="text-muted tabular-nums">
+                    {tok.lastUsedAt ? formatRelativeDate(tok.lastUsedAt) : "尚未使用"}
+                  </span>
+
+                  <span className="text-muted tabular-nums">
+                    {tok.expiresAt
+                      ? new Date(tok.expiresAt).toLocaleDateString("zh-CN")
+                      : "永不过期"}
+                  </span>
+
+                  <div className="flex lg:justify-end">
+                    {status !== "revoked" ? (
+                      <button
+                        type="button"
+                        onClick={() => setRevokeTarget(tok)}
+                        className="inline-flex h-7 items-center gap-1 rounded-md border border-danger/35 bg-danger-soft px-2.5 text-xs font-medium text-danger transition hover:bg-danger hover:text-white"
+                      >
+                        <ShieldOff className="size-3" />
+                        吊销
+                      </button>
+                    ) : (
+                      <span className="text-[11px] text-subtle">—</span>
+                    )}
+                  </div>
+                </div>
               )
             })}
           </div>
-
-          {!allowPurgeScope ? (
-            <p className="mt-2 text-[11px] text-amber-300/90">
-              当前处于受保护模式（protected）：永久删除权限 `assets:purge` 仅限通过服务端配置授予博客专用 Token，无法从通用控制台签发。
-            </p>
-          ) : null}
         </div>
+      )}
 
-        {error ? <p className="mt-3 text-xs text-rose-400">{error}</p> : null}
-
-        <div className="mt-4">
-          <button
-            type="submit"
-            disabled={submitting}
-            className="rounded-md bg-emerald-500 px-4 py-1.5 text-xs font-semibold text-[#0b120d] hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {submitting ? "生成中..." : "生成 Token"}
-          </button>
-        </div>
-
-        {createdSecret ? (
-          <div className="mt-4 rounded-md border border-emerald-400/40 bg-emerald-500/10 p-3">
-            <p className="text-xs font-semibold text-emerald-200">
-              密钥仅展示这一次，请立即保存：
-            </p>
-            <div className="mt-2 flex items-center gap-2">
-              <code className="flex-1 overflow-x-auto rounded bg-black/40 px-2.5 py-1.5 font-mono text-xs text-[#edf3e9]">
-                {createdSecret}
-              </code>
-              <button
-                type="button"
-                onClick={() => void copySecret()}
-                className="inline-flex items-center gap-1 rounded border border-emerald-400/50 px-2.5 py-1.5 text-xs text-emerald-200 hover:bg-emerald-500/20"
-              >
-                <Copy className="size-3.5" />
-                {copied ? "已复制" : "复制"}
-              </button>
-            </div>
-          </div>
-        ) : null}
-      </form>
-
-      <section className="rounded-lg border border-white/10 bg-[#141a16] p-5">
-        <h2 className="text-sm font-semibold text-[#edf3e9]">已签发 Token</h2>
-        {loading ? (
-          <p className="mt-3 text-xs text-[#8a998b]">加载中...</p>
-        ) : tokens.length === 0 ? (
-          <p className="mt-3 text-xs text-[#8a998b]">暂无 API Token</p>
-        ) : (
-          <div className="mt-3 grid gap-2.5">
-            {tokens.map((tok) => (
-              <div
-                key={tok.id}
-                className="flex flex-col gap-2 rounded border border-white/10 bg-black/20 p-3 sm:flex-row sm:items-center sm:justify-between"
-              >
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-sm font-semibold text-[#edf3e9]">
-                      {tok.name}
-                    </span>
-                    <code className="rounded bg-white/5 px-1.5 py-0.5 font-mono text-[11px] text-[#a9baa8]">
-                      {tok.prefix}…
-                    </code>
-                    {tok.revokedAt ? (
-                      <span className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[11px] text-rose-300">
-                        已吊销
-                      </span>
-                    ) : (
-                      <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[11px] text-emerald-300">
-                        有效
-                      </span>
-                    )}
-                  </div>
-                  <p className="mt-1 font-mono text-[11px] text-[#8a998b]">
-                    {tok.scopes.join(", ")}
-                  </p>
-                  <p className="mt-0.5 text-[11px] text-[#6d7c6e]">
-                    创建于 {new Date(tok.createdAt).toLocaleString()}
-                    {tok.expiresAt
-                      ? ` · 过期 ${new Date(tok.expiresAt).toLocaleDateString()}`
-                      : " · 永不过期"}
-                    {tok.lastUsedAt
-                      ? ` · 最近使用 ${new Date(tok.lastUsedAt).toLocaleString()}`
-                      : ""}
-                  </p>
+      {/* Create Token Drawer */}
+      <Drawer.Root
+        open={createOpen}
+        onOpenChange={(next) => {
+          if (!submitting) setCreateOpen(next)
+        }}
+      >
+        <Drawer.Portal>
+          <Drawer.Backdrop className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs transition-opacity duration-150 data-[ending-style]:opacity-0 data-[starting-style]:opacity-0" />
+          <Drawer.Viewport className="fixed inset-0 z-50 flex items-end justify-center sm:items-stretch sm:justify-end">
+            <Drawer.Popup className="studio-dialog flex max-h-[90dvh] w-full flex-col overflow-hidden rounded-t-2xl border-t border-border-strong sm:h-full sm:max-h-none sm:w-[27rem] sm:rounded-none sm:border-t-0 sm:border-l">
+              <div className="flex items-center justify-between border-b border-border px-5 py-4">
+                <div>
+                  <Drawer.Title className="text-[15px] font-semibold text-fg">
+                    签发 API Token
+                  </Drawer.Title>
+                  <Drawer.Description className="mt-0.5 text-xs text-muted">
+                    按最小权限原则选择预设或细粒度权限范围
+                  </Drawer.Description>
                 </div>
-                {!tok.revokedAt ? (
-                  <button
-                    type="button"
-                    onClick={() => void handleRevoke(tok.id)}
-                    className="inline-flex shrink-0 items-center gap-1 rounded border border-rose-400/40 px-2.5 py-1 text-xs text-rose-300 hover:bg-rose-500/15"
-                  >
-                    <ShieldOff className="size-3.5" />
-                    吊销
-                  </button>
-                ) : null}
+                <Drawer.Close
+                  disabled={submitting}
+                  aria-label="关闭签发抽屉"
+                  className="inline-flex size-8 items-center justify-center rounded-lg text-muted transition hover:bg-surface-subtle hover:text-fg"
+                >
+                  <X className="size-4" />
+                </Drawer.Close>
               </div>
-            ))}
-          </div>
-        )}
-      </section>
+
+              <form
+                onSubmit={(e) => void handleCreate(e)}
+                className="flex flex-1 flex-col overflow-hidden"
+              >
+                <div className="flex-1 space-y-5 overflow-y-auto p-5">
+                  <div className="grid gap-3.5">
+                    <label className="grid gap-1.5 text-xs font-medium text-fg">
+                      Token 名称
+                      <input
+                        value={name}
+                        onChange={(e) => setName(e.target.value)}
+                        disabled={submitting}
+                        placeholder="例如：picgo-mac / claude-mcp / blog-server"
+                        className="h-9 rounded-lg border border-border-strong bg-surface-subtle px-3 text-[13px] font-normal text-fg outline-none focus:border-accent focus:ring-2 focus:ring-accent/25 disabled:opacity-50"
+                      />
+                    </label>
+
+                    <label className="grid gap-1.5 text-xs font-medium text-fg">
+                      有效期
+                      <select
+                        value={expiresInDays}
+                        onChange={(e) => setExpiresInDays(e.target.value)}
+                        disabled={submitting}
+                        className="h-9 rounded-lg border border-border-strong bg-surface-subtle px-3 text-[13px] font-normal text-fg outline-none focus:border-accent focus:ring-2 focus:ring-accent/25 disabled:opacity-50"
+                      >
+                        <option value="30">30 天</option>
+                        <option value="90">90 天（推荐）</option>
+                        <option value="365">365 天</option>
+                        <option value="never">永不过期</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  <div>
+                    <p className="text-xs font-medium text-fg">用途预设</p>
+                    <div className="mt-2 grid gap-2">
+                      {(
+                        [
+                          {
+                            id: "picgo",
+                            title: "PicGo / Typora 上传端",
+                            desc: "仅限 assets:upload，最安全",
+                          },
+                          {
+                            id: "agent",
+                            title: "AI Agent / MCP 客户端",
+                            desc: "读取、上传与签发直传会话",
+                          },
+                          {
+                            id: "blog",
+                            title: allowPurgeScope
+                              ? "博客服务端（完整权限）"
+                              : "博客服务端（不含永久删除）",
+                            desc: "资产同步、改名、回收站与恢复",
+                          },
+                        ] as const
+                      ).map((preset) => {
+                        const selected = activePreset === preset.id
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            disabled={submitting}
+                            onClick={() => applyPreset(preset.id)}
+                            className={`rounded-xl border p-3 text-left transition ${
+                              selected
+                                ? "border-accent bg-accent-soft"
+                                : "border-border bg-surface-subtle/60 hover:border-border-strong"
+                            }`}
+                          >
+                            <p className="text-xs font-semibold text-fg">
+                              {preset.title}
+                            </p>
+                            <p className="mt-0.5 text-[11px] text-muted">
+                              {preset.desc}
+                            </p>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+
+                  <div>
+                    <p className="text-xs font-medium text-fg">
+                      细粒度权限（已选 {scopes.length} 项）
+                    </p>
+                    <div className="mt-2 grid gap-1.5">
+                      {availableScopes.map((scope) => {
+                        const checked = scopes.includes(scope)
+                        return (
+                          <button
+                            key={scope}
+                            type="button"
+                            disabled={submitting}
+                            onClick={() => toggleScope(scope)}
+                            className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-xs transition ${
+                              checked
+                                ? "border-accent/60 bg-accent-soft text-fg"
+                                : "border-border bg-surface text-muted hover:border-border-strong"
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <span className="font-mono font-medium">
+                                {scope}
+                              </span>
+                              <span className="ml-2 text-[11px] text-muted">
+                                {SCOPE_LABELS[scope]}
+                              </span>
+                            </div>
+                            <span
+                              className={`flex size-4 shrink-0 items-center justify-center rounded border ${
+                                checked
+                                  ? "border-accent bg-accent text-accent-fg"
+                                  : "border-border-strong"
+                              }`}
+                            >
+                              {checked ? <Check className="size-3" /> : null}
+                            </span>
+                          </button>
+                        )
+                      })}
+                    </div>
+
+                    {!allowPurgeScope ? (
+                      <p className="mt-2.5 flex items-start gap-1.5 rounded-lg bg-warning-soft px-3 py-2 text-[11px] leading-relaxed text-warning">
+                        <ShieldAlert className="mt-0.5 size-3.5 shrink-0" />
+                        受保护模式（protected）下无法从控制台签发 `assets:purge` 权限，仅博客专用 Token 经服务端白名单授权。
+                      </p>
+                    ) : null}
+                  </div>
+
+                  {formError ? (
+                    <p className="rounded-lg bg-danger-soft px-3 py-2 text-xs text-danger">
+                      {formError}
+                    </p>
+                  ) : null}
+                </div>
+
+                <div className="flex items-center justify-end gap-2 border-t border-border bg-surface-subtle/50 px-5 py-3.5">
+                  <Drawer.Close
+                    disabled={submitting}
+                    className="inline-flex h-9 items-center rounded-lg border border-border-strong bg-surface px-3.5 text-xs font-medium text-fg transition hover:bg-surface-subtle"
+                  >
+                    取消
+                  </Drawer.Close>
+                  <button
+                    type="submit"
+                    disabled={submitting}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-primary-bg px-4 text-xs font-medium text-primary-fg transition hover:bg-primary-hover disabled:opacity-50"
+                  >
+                    {submitting ? (
+                      <LoaderCircle className="size-3.5 animate-spin" />
+                    ) : null}
+                    {submitting ? "生成中…" : "生成并查看密钥"}
+                  </button>
+                </div>
+              </form>
+            </Drawer.Popup>
+          </Drawer.Viewport>
+        </Drawer.Portal>
+      </Drawer.Root>
+
+      <ConfirmDialog
+        open={Boolean(revokeTarget)}
+        title="确认吊销该 API Token？"
+        description="吊销立即生效且不可恢复，使用该凭证的 PicGo、Typora、MCP 或服务端请求将被拒绝。"
+        detail={
+          revokeTarget
+            ? `${revokeTarget.name} (${revokeTarget.prefix}…)`
+            : undefined
+        }
+        confirmLabel="确认吊销"
+        tone="danger"
+        busy={revoking}
+        onConfirm={handleConfirmRevoke}
+        onOpenChange={(open) => {
+          if (!open) setRevokeTarget(null)
+        }}
+      />
     </div>
   )
 }

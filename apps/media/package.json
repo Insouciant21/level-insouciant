@@ -24,6 +24,7 @@
     "deploy": "cf deploy"
   },
   "dependencies": {
+    "@base-ui/react": "^1.10.0",
     "@level-insouciant/media-client": "workspace:*",
     "hono": "^5.0.5"
   },

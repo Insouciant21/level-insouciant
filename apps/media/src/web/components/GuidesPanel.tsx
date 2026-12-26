@@ -1,29 +1,51 @@
 import { useState } from "react"
-import { Copy } from "lucide-react"
+import { Tabs } from "@base-ui/react/tabs"
+import {
+  Bot,
+  Check,
+  Copy,
+  FileTerminal,
+  ImageUp,
+  Terminal,
+} from "lucide-react"
 
-function CodeSnippet({ title, code }: { title: string; code: string }) {
+import { copyToClipboard } from "../utils"
+import { pushStudioToast } from "./StudioToast"
+
+type GuideTab = "picgo" | "typora" | "mcp" | "curl"
+
+function CodeBlock({ label, code }: { label: string; code: string }) {
   const [copied, setCopied] = useState(false)
 
-  async function copy() {
-    await navigator.clipboard.writeText(code)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 1600)
+  async function handleCopy() {
+    const ok = await copyToClipboard(code)
+    if (ok) {
+      setCopied(true)
+      pushStudioToast({ title: `已复制 ${label}`, tone: "success" })
+      setTimeout(() => setCopied(false), 1600)
+    }
   }
 
   return (
-    <div className="rounded-lg border border-white/10 bg-[#141a16] p-4">
-      <div className="flex items-center justify-between gap-2">
-        <h3 className="text-sm font-semibold text-[#edf3e9]">{title}</h3>
+    <div className="overflow-hidden rounded-xl border border-border bg-surface-subtle">
+      <div className="flex items-center justify-between border-b border-border px-3.5 py-2">
+        <span className="font-mono text-[11px] font-medium text-muted">
+          {label}
+        </span>
         <button
           type="button"
-          onClick={() => void copy()}
-          className="inline-flex items-center gap-1 rounded border border-white/15 px-2.5 py-1 text-xs text-[#cdd8cb] hover:bg-white/5"
+          onClick={() => void handleCopy()}
+          className="inline-flex h-7 items-center gap-1 rounded-md border border-border-strong bg-surface px-2.5 text-[11px] font-medium text-fg transition hover:border-accent hover:text-accent"
         >
-          <Copy className="size-3.5" />
+          {copied ? (
+            <Check className="size-3 text-success" />
+          ) : (
+            <Copy className="size-3" />
+          )}
           {copied ? "已复制" : "复制"}
         </button>
       </div>
-      <pre className="mt-3 overflow-x-auto rounded bg-black/40 p-3 font-mono text-xs leading-relaxed text-[#c6d6c4]">
+      <pre className="overflow-x-auto p-3.5 font-mono text-xs leading-relaxed text-fg">
         {code}
       </pre>
     </div>
@@ -32,6 +54,7 @@ function CodeSnippet({ title, code }: { title: string; code: string }) {
 
 export function GuidesPanel() {
   const origin = window.location.origin
+  const [tab, setTab] = useState<GuideTab>("picgo")
 
   const picgoConfig = JSON.stringify(
     {
@@ -68,18 +91,139 @@ export function GuidesPanel() {
   -H "Authorization: Bearer <YOUR_TOKEN>" \\
   -F "file=@./example.png"`
 
+  const guides: Array<{
+    id: GuideTab
+    title: string
+    subtitle: string
+    icon: typeof ImageUp
+    limitNote: string
+    steps: string[]
+    codeLabel: string
+    code: string
+  }> = [
+    {
+      id: "picgo",
+      title: "PicGo 插件",
+      subtitle: "自定义图床（Multipart）",
+      icon: ImageUp,
+      limitNote: "单文件上限 5 MB（Multipart 接口）；超出请使用 Typora CLI 流式直传。",
+      steps: [
+        "在「API Tokens」签发一个包含 assets:upload 权限的 Token。",
+        "在 PicGo 中安装 picgo-plugin-custom-uploader，填入下方 JSON 配置并替换 <YOUR_PICGO_TOKEN>。",
+        "上传一张本地截图测试，确认返回公开直链（data.url）。",
+      ],
+      codeLabel: "picgo-custom-uploader.json",
+      code: picgoConfig,
+    },
+    {
+      id: "typora",
+      title: "Typora / CLI",
+      subtitle: "流式直传脚本（支持 50 MB）",
+      icon: FileTerminal,
+      limitNote: "支持最高 50 MB 流式上传与多图按原序输出直链，不经内存缓冲。",
+      steps: [
+        "签发包含 assets:upload（或 uploads:delegate）权限的 Token。",
+        "在 Typora → 偏好设置 → 图像 → 图像上传器中选择「Custom Command」，填入下方命令。",
+        "点击「验证图片上传选项」，确认 stdout 正常输出公网图片 URL。",
+      ],
+      codeLabel: "typora-custom-command.sh",
+      code: typoraCmd,
+    },
+    {
+      id: "mcp",
+      title: "AI Agent / MCP",
+      subtitle: "Streamable HTTP MCP",
+      icon: Bot,
+      limitNote: "端点 /mcp 已在 Cloudflare Access 配置 Bypass，由 Bearer Token 鉴权。",
+      steps: [
+        "在「API Tokens」使用「AI Agent / MCP」预设签发 Token。",
+        "将下方 MCP Server 配置写入客户端配置文件并替换 <YOUR_AGENT_TOKEN>。",
+        "在对话中调用媒体库检索、上传或委托直传工具验证连通性。",
+      ],
+      codeLabel: "mcp-servers.json",
+      code: mcpConfig,
+    },
+    {
+      id: "curl",
+      title: "cURL 测试",
+      subtitle: "命令行快速验证",
+      icon: Terminal,
+      limitNote: "Multipart 快捷接口单文件 <= 5 MB；仅接受 JPG / PNG / WebP / GIF。",
+      steps: [
+        "准备具备 assets:upload 权限的 Bearer Token。",
+        "在终端执行下方命令上传测试图片。",
+        "检查返回 JSON 中的 data.url，并在浏览器访问确认返回 HTTP 200。",
+      ],
+      codeLabel: "upload-test.sh",
+      code: curlExample,
+    },
+  ]
+
   return (
-    <div className="grid gap-4">
-      <CodeSnippet
-        title="PicGo（picgo-plugin-custom-uploader，单文件 <= 5 MB）"
-        code={picgoConfig}
-      />
-      <CodeSnippet
-        title="Typora 自定义命令 / CLI（支持 50 MB 流式上传与多图按序输出）"
-        code={typoraCmd}
-      />
-      <CodeSnippet title="AI Agent / MCP Server 接入配置" code={mcpConfig} />
-      <CodeSnippet title="curl 快速上传测试" code={curlExample} />
-    </div>
+    <Tabs.Root
+      value={tab}
+      onValueChange={(value) => setTab(value as GuideTab)}
+      className="grid gap-5 lg:grid-cols-[15rem_minmax(0,1fr)]"
+    >
+      <Tabs.List className="flex gap-1.5 overflow-x-auto pb-1 lg:flex-col lg:overflow-visible lg:pb-0">
+        {guides.map((guide) => {
+          const Icon = guide.icon
+          return (
+            <Tabs.Tab
+              key={guide.id}
+              value={guide.id}
+              className="flex shrink-0 items-center gap-2.5 rounded-xl border border-transparent px-3 py-2.5 text-left transition outline-none hover:bg-surface data-[active]:border-border-strong data-[active]:bg-surface data-[active]:shadow-xs lg:w-full"
+            >
+              <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-surface-subtle text-muted [[data-active]_&]:bg-accent-soft [[data-active]_&]:text-accent">
+                <Icon className="size-4" />
+              </span>
+              <span className="min-w-0">
+                <span className="block text-[13px] font-semibold text-fg">
+                  {guide.title}
+                </span>
+                <span className="hidden truncate text-[11px] text-muted lg:block">
+                  {guide.subtitle}
+                </span>
+              </span>
+            </Tabs.Tab>
+          )
+        })}
+      </Tabs.List>
+
+      <div className="min-w-0">
+        {guides.map((guide) => (
+          <Tabs.Panel
+            key={guide.id}
+            value={guide.id}
+            className="space-y-4 rounded-2xl border border-border bg-surface p-5 outline-none"
+          >
+            <div>
+              <h2 className="text-base font-semibold tracking-tight text-fg">
+                {guide.title}
+              </h2>
+              <p className="mt-1 text-xs leading-relaxed text-muted">
+                {guide.limitNote}
+              </p>
+            </div>
+
+            <ol className="grid gap-2.5">
+              {guide.steps.map((step, idx) => (
+                <li
+                  key={idx}
+                  className="flex items-start gap-2.5 text-[13px] leading-relaxed text-fg"
+                >
+                  <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-surface-subtle font-mono text-[11px] font-semibold text-accent ring-1 ring-border">
+                    {idx + 1}
+                  </span>
+                  <span>{step}</span>
+                </li>
+              ))}
+            </ol>
+
+            <CodeBlock label={guide.codeLabel} code={guide.code} />
+          </Tabs.Panel>
+        ))}
+      </div>
+    </Tabs.Root>
   )
 }

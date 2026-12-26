@@ -1,5 +1,202 @@
 @import "tailwindcss" source("./");
 
 :root {
+  color-scheme: light;
+  --studio-canvas: #efeff1;
+  --studio-rail: #e6e6ea;
+  --studio-surface: #ffffff;
+  --studio-surface-subtle: #f5f5f7;
+  --studio-matte: #e2e2e7;
+  --studio-glass: rgb(255 255 255 / 78%);
+  --studio-glass-strong: rgb(255 255 255 / 90%);
+  --studio-border: rgb(24 24 27 / 9%);
+  --studio-border-strong: rgb(24 24 27 / 16%);
+  --studio-fg: #161618;
+  --studio-muted: #5b5b63;
+  --studio-subtle: #83838d;
+  --studio-accent: #2b5ce6;
+  --studio-accent-hover: #214ac2;
+  --studio-accent-soft: rgb(43 92 230 / 10%);
+  --studio-accent-fg: #ffffff;
+  --studio-primary-bg: #18181b;
+  --studio-primary-hover: #2c2c31;
+  --studio-primary-fg: #fafafa;
+  --studio-success: #0e7490;
+  --studio-success-soft: rgb(14 116 144 / 10%);
+  --studio-warning: #9a5b00;
+  --studio-warning-soft: rgb(180 105 0 / 11%);
+  --studio-danger: #be123c;
+  --studio-danger-soft: rgb(190 18 60 / 10%);
+  --studio-shadow-sm: 0 1px 2px rgb(0 0 0 / 6%), 0 4px 12px -4px rgb(0 0 0 / 8%);
+  --studio-shadow-md: 0 8px 28px -8px rgb(0 0 0 / 14%), 0 1px 3px rgb(0 0 0 / 6%);
+  --studio-shadow-lg: 0 24px 60px -16px rgb(0 0 0 / 24%), 0 4px 14px -4px rgb(0 0 0 / 8%);
+  --studio-checker-a: #e7e7eb;
+  --studio-checker-b: #f7f7f9;
+  --studio-scrollbar: rgb(24 24 27 / 18%);
+  --studio-scrollbar-hover: rgb(24 24 27 / 34%);
+}
+
+:root[data-theme="dark"] {
   color-scheme: dark;
+  --studio-canvas: #1a1a1d;
+  --studio-rail: #141417;
+  --studio-surface: #222226;
+  --studio-surface-subtle: #29292e;
+  --studio-matte: #28282d;
+  --studio-glass: rgb(32 32 37 / 78%);
+  --studio-glass-strong: rgb(34 34 39 / 90%);
+  --studio-border: rgb(255 255 255 / 9%);
+  --studio-border-strong: rgb(255 255 255 / 16%);
+  --studio-fg: #f3f3f6;
+  --studio-muted: #a4a4ae;
+  --studio-subtle: #73737e;
+  --studio-accent: #7aa2ff;
+  --studio-accent-hover: #96b6ff;
+  --studio-accent-soft: rgb(122 162 255 / 15%);
+  --studio-accent-fg: #0f172a;
+  --studio-primary-bg: #f3f3f6;
+  --studio-primary-hover: #dfdfe4;
+  --studio-primary-fg: #141417;
+  --studio-success: #67d4ea;
+  --studio-success-soft: rgb(103 212 234 / 13%);
+  --studio-warning: #fbbf4d;
+  --studio-warning-soft: rgb(251 191 77 / 14%);
+  --studio-danger: #fb7185;
+  --studio-danger-soft: rgb(251 113 133 / 14%);
+  --studio-shadow-sm: 0 1px 2px rgb(0 0 0 / 28%), 0 6px 16px -6px rgb(0 0 0 / 42%);
+  --studio-shadow-md: 0 12px 32px -10px rgb(0 0 0 / 56%), 0 1px 4px rgb(0 0 0 / 32%);
+  --studio-shadow-lg: 0 28px 68px -18px rgb(0 0 0 / 74%), 0 6px 18px -6px rgb(0 0 0 / 45%);
+  --studio-checker-a: #2d2d33;
+  --studio-checker-b: #232328;
+  --studio-scrollbar: rgb(255 255 255 / 18%);
+  --studio-scrollbar-hover: rgb(255 255 255 / 32%);
+}
+
+@theme inline {
+  --color-canvas: var(--studio-canvas);
+  --color-rail: var(--studio-rail);
+  --color-surface: var(--studio-surface);
+  --color-surface-subtle: var(--studio-surface-subtle);
+  --color-matte: var(--studio-matte);
+  --color-border: var(--studio-border);
+  --color-border-strong: var(--studio-border-strong);
+  --color-fg: var(--studio-fg);
+  --color-muted: var(--studio-muted);
+  --color-subtle: var(--studio-subtle);
+  --color-accent: var(--studio-accent);
+  --color-accent-hover: var(--studio-accent-hover);
+  --color-accent-soft: var(--studio-accent-soft);
+  --color-accent-fg: var(--studio-accent-fg);
+  --color-primary-bg: var(--studio-primary-bg);
+  --color-primary-hover: var(--studio-primary-hover);
+  --color-primary-fg: var(--studio-primary-fg);
+  --color-success: var(--studio-success);
+  --color-success-soft: var(--studio-success-soft);
+  --color-warning: var(--studio-warning);
+  --color-warning-soft: var(--studio-warning-soft);
+  --color-danger: var(--studio-danger);
+  --color-danger-soft: var(--studio-danger-soft);
+}
+
+@layer base {
+  * {
+    border-color: var(--studio-border);
+  }
+
+  html {
+    font-family:
+      -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI",
+      "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    scrollbar-width: thin;
+    scrollbar-color: var(--studio-scrollbar) transparent;
+  }
+
+  body {
+    background-color: var(--studio-canvas);
+    color: var(--studio-fg);
+    min-height: 100dvh;
+    overflow-x: clip;
+  }
+
+  code,
+  pre,
+  kbd {
+    font-family:
+      "SF Mono", "JetBrains Mono", "IBM Plex Mono", ui-monospace, SFMono-Regular,
+      Menlo, Consolas, monospace;
+  }
+}
+
+/* Optical glass utility — strictly reserved for floating chrome/HUDs, never image pixels */
+.studio-glass {
+  background: var(--studio-glass);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  box-shadow: var(--studio-shadow-sm);
+}
+
+.studio-glass-strong {
+  background: var(--studio-glass-strong);
+  backdrop-filter: blur(22px) saturate(170%);
+  -webkit-backdrop-filter: blur(22px) saturate(170%);
+  box-shadow: var(--studio-shadow-md);
+}
+
+.studio-popover {
+  background: var(--studio-surface);
+  box-shadow: var(--studio-shadow-md);
+}
+
+.studio-dialog {
+  background: var(--studio-surface);
+  box-shadow: var(--studio-shadow-lg);
+}
+
+/* Independent image inspection backdrops */
+.preview-backdrop-white {
+  background-color: #ffffff;
+}
+
+.preview-backdrop-neutral {
+  background-color: #808080;
+}
+
+.preview-backdrop-dark {
+  background-color: #111114;
+}
+
+.preview-backdrop-checker {
+  background-color: var(--studio-checker-b);
+  background-image:
+    linear-gradient(45deg, var(--studio-checker-a) 25%, transparent 25%),
+    linear-gradient(-45deg, var(--studio-checker-a) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, var(--studio-checker-a) 75%),
+    linear-gradient(-45deg, transparent 75%, var(--studio-checker-a) 75%);
+  background-size: 20px 20px;
+  background-position:
+    0 0,
+    0 10px,
+    10px -10px,
+    -10px 0;
+}
+
+/* Tabular numbers for dimensions, sizes, indices, timestamps */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Base UI transition helpers */
+[data-starting-style],
+[data-ending-style] {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

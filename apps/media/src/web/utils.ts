@@ -1,0 +1,185 @@
+import { useEffect, useState } from "react"
+
+export type ThemePreference = "light" | "system" | "dark"
+export type ResolvedTheme = "light" | "dark"
+export type PreviewBackdrop = "checker" | "white" | "neutral" | "dark"
+
+const THEME_STORAGE_KEY = "moeblue-media-theme"
+
+export function useStudioTheme() {
+  const [preference, setPreference] = useState<ThemePreference>(() => {
+    try {
+      const saved = localStorage.getItem(THEME_STORAGE_KEY)
+      if (saved === "light" || saved === "dark" || saved === "system") {
+        return saved
+      }
+    } catch {
+      // Ignore storage failures
+    }
+    return "system"
+  })
+
+  const [resolved, setResolved] = useState<ResolvedTheme>(() => {
+    if (typeof document !== "undefined" && document.documentElement.dataset.theme === "dark") {
+      return "dark"
+    }
+    if (typeof window !== "undefined") {
+      return window.matchMedia("(prefers-color-scheme: dark)").matches
+        ? "dark"
+        : "light"
+    }
+    return "light"
+  })
+
+  useEffect(() => {
+    const media = window.matchMedia("(prefers-color-scheme: dark)")
+    const apply = () => {
+      const next: ResolvedTheme =
+        preference === "system" ? (media.matches ? "dark" : "light") : preference
+      setResolved(next)
+      document.documentElement.dataset.theme = next
+      document.documentElement.dataset.themePref = preference
+    }
+
+    apply()
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, preference)
+    } catch {
+      // Ignore storage failures
+    }
+
+    media.addEventListener("change", apply)
+    return () => media.removeEventListener("change", apply)
+  }, [preference])
+
+  return { preference, setPreference, resolved }
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 B"
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) {
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
+export function formatShortMime(mime: string): string {
+  const map: Record<string, string> = {
+    "image/jpeg": "JPG",
+    "image/png": "PNG",
+    "image/webp": "WEBP",
+    "image/gif": "GIF",
+  }
+  return map[mime] ?? mime.replace(/^image\//, "").toUpperCase()
+}
+
+export function formatRelativeDate(iso: string | null | undefined): string {
+  if (!iso) return "—"
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return "—"
+
+  const diffMs = Date.now() - date.getTime()
+  const diffMin = Math.floor(diffMs / 60_000)
+  if (diffMin >= 0 && diffMin < 1) return "刚刚"
+  if (diffMin >= 1 && diffMin < 60) return `${diffMin} 分钟前`
+  const diffHour = Math.floor(diffMin / 60)
+  if (diffHour >= 1 && diffHour < 24) return `${diffHour} 小时前`
+  const diffDay = Math.floor(diffHour / 24)
+  if (diffDay >= 1 && diffDay < 7) return `${diffDay} 天前`
+
+  return date.toLocaleDateString("zh-CN", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  })
+}
+
+export function formatFullDateTime(iso: string | null | undefined): string {
+  if (!iso) return "—"
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return "—"
+  return date.toLocaleString("zh-CN", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  })
+}
+
+export function formatMediaError(err: unknown, fallback = "操作失败"): string {
+  const code = err instanceof Error ? err.message : String(err ?? "")
+  const table: Record<string, string> = {
+    AUTH_REQUIRED: "登录状态已失效，请重新通过 Cloudflare Access 验证",
+    FORBIDDEN: "无权限执行该操作或请求来源校验失败",
+    INVALID_MEDIA_FILE: "文件格式不受支持（仅支持 JPG / PNG / WebP / GIF）",
+    MEDIA_FILE_TOO_LARGE: "文件超出单张 50 MB 大小上限",
+    INVALID_MEDIA_TYPE: "图片类型不受支持",
+    INVALID_MEDIA_SIGNATURE: "文件二进制头与声明的图片类型不匹配",
+    INVALID_MEDIA_DISPLAY_NAME: "图片显示名称无效或为空",
+    MEDIA_ASSET_NOT_FOUND: "未找到该图片资产（可能已被删除）",
+    MEDIA_ASSET_NOT_AVAILABLE: "当前状态下不可执行该操作",
+    MEDIA_ASSET_VERSION_CONFLICT: "资产版本已变化，已自动同步最新状态后可重试",
+    MEDIA_UPLOAD_EXPIRED: "上传会话已过期，请点击重试",
+    MEDIA_UPLOAD_CONFLICT: "上传会话冲突，请重试",
+    MEDIA_UPLOAD_SIZE_MISMATCH: "上传体积与声明不一致",
+    MEDIA_PURGE_FORBIDDEN: "当前处于受保护模式，请前往博客后台联动清理",
+    MEDIA_STORAGE_NOT_CONFIGURED: "对象存储未配置",
+    MEDIA_SERVICE_UNAVAILABLE: "媒体服务暂不可用，请稍后再试",
+    MEDIA_REQUEST_FAILED: "请求失败，请稍后重试",
+  }
+  return table[code] ?? (code || fallback)
+}
+
+export function escapeHtmlAttr(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+}
+
+export function escapeMarkdownAlt(value: string): string {
+  return value.replaceAll("[", "\\[").replaceAll("]", "\\]")
+}
+
+export function buildMarkdownSnippet(displayName: string, url: string): string {
+  return `![${escapeMarkdownAlt(displayName)}](${url})`
+}
+
+export function buildHtmlSnippet(displayName: string, url: string): string {
+  return `<img src="${escapeHtmlAttr(url)}" alt="${escapeHtmlAttr(displayName)}" loading="lazy" />`
+}
+
+export async function copyToClipboard(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  const tag = target.tagName
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true
+  if (target.isContentEditable) return true
+  return Boolean(target.closest("[contenteditable='true'], [role='dialog'], [role='alertdialog']"))
+}
+
+export function backdropClassName(backdrop: PreviewBackdrop): string {
+  switch (backdrop) {
+    case "white":
+      return "preview-backdrop-white"
+    case "neutral":
+      return "preview-backdrop-neutral"
+    case "dark":
+      return "preview-backdrop-dark"
+    case "checker":
+    default:
+      return "preview-backdrop-checker"
+  }
+}
