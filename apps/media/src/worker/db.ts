@@ -63,6 +63,9 @@ export type UploadSessionRow = {
   error_code: string | null
   expires_at: string
   lease_expires_at?: string | null
+  deduplicated?: number | null
+  allow_cross_owner_dedup?: number | null
+  cleanup_object_key?: string | null
   created_at: string
   updated_at: string
 }
@@ -129,10 +132,18 @@ export function toUploadSessionDto(
   }
 ): UploadSessionDto {
   const base = originUrl.replace(/\/+$/, "")
+  const isDeduplicated =
+    options?.deduplicated !== undefined
+      ? options.deduplicated
+      : row.deduplicated === 1
+  const resolvedObjectKey =
+    row.status === "COMPLETED" && options?.asset
+      ? options.asset.objectKey
+      : row.object_key
   return {
     uploadId: row.id,
     assetId: row.asset_id,
-    objectKey: row.object_key,
+    objectKey: resolvedObjectKey,
     uploadUrl: `${base}/api/v1/uploads/${encodeURIComponent(row.id)}`,
     ...(options?.uploadToken ? { uploadToken: options.uploadToken } : {}),
     expiresAt: row.expires_at,
@@ -144,7 +155,7 @@ export function toUploadSessionDto(
     status: row.status as UploadSessionStatus,
     errorCode: row.error_code,
     ...(options?.asset !== undefined ? { asset: options.asset } : {}),
-    ...(options?.deduplicated ? { deduplicated: true } : {}),
+    ...(isDeduplicated ? { deduplicated: true } : {}),
   }
 }
 

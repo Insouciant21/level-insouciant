@@ -319,6 +319,7 @@ function StudioApp() {
   // Storage overview & URL import modal
   const [stats, setStats] = useState<MediaStorageStats | null>(null)
   const [statsLoading, setStatsLoading] = useState(false)
+  const [statsError, setStatsError] = useState<string | null>(null)
   const [storageDialogOpen, setStorageDialogOpen] = useState(false)
   const [importDialogOpen, setImportDialogOpen] = useState(false)
 
@@ -327,7 +328,7 @@ function StudioApp() {
   const selectedIdRef = useRef<string | null>(selectedId)
   selectedIdRef.current = selectedId
   const [checkedIds, setCheckedIds] = useState<Set<string>>(() => new Set())
-  const lastCheckedIndexRef = useRef<number | null>(null)
+  const lastCheckedIdRef = useRef<string | null>(null)
   const [batchBusy, setBatchBusy] = useState(false)
   const [pinnedAsset, setPinnedAsset] = useState<MediaAssetDto | null>(null)
   const [lightboxId, setLightboxId] = useState<string | null>(null)
@@ -403,11 +404,12 @@ function StudioApp() {
 
   const loadStats = useCallback(async () => {
     setStatsLoading(true)
+    setStatsError(null)
     try {
       const next = await fetchStorageStats()
       setStats(next)
-    } catch {
-      // Non-blocking background metric refresh
+    } catch (err) {
+      setStatsError(formatMediaError(err, "获取存储统计失败"))
     } finally {
       setStatsLoading(false)
     }
@@ -425,7 +427,7 @@ function StudioApp() {
   // Clear multi-selection whenever view parameters change
   useEffect(() => {
     setCheckedIds(new Set())
-    lastCheckedIndexRef.current = null
+    lastCheckedIdRef.current = null
   }, [currentViewKey])
 
   const loadAssets = useCallback(
@@ -509,6 +511,43 @@ function StudioApp() {
   )
   const visibleTotal = viewMatchesLoaded ? total : 0
   const visibleTotalPages = viewMatchesLoaded ? totalPages : 1
+
+  const selectableVisibleIds = useMemo(
+    () =>
+      new Set(
+        visibleItems
+          .filter((item) => tab !== "trash" || item.status !== "PURGE_FAILED")
+          .map((item) => item.id)
+      ),
+    [tab, visibleItems]
+  )
+
+  const effectiveCheckedIds = useMemo(() => {
+    if (checkedIds.size === 0) return checkedIds
+    const next = new Set<string>()
+    for (const id of checkedIds) {
+      if (selectableVisibleIds.has(id)) next.add(id)
+    }
+    return next.size === checkedIds.size ? checkedIds : next
+  }, [checkedIds, selectableVisibleIds])
+
+  // Prune stale checked IDs and shift anchor when same-page list updates drop items
+  useEffect(() => {
+    setCheckedIds((curr) => {
+      if (curr.size === 0) return curr
+      const next = new Set<string>()
+      for (const id of curr) {
+        if (selectableVisibleIds.has(id)) next.add(id)
+      }
+      return next.size === curr.size ? curr : next
+    })
+    if (
+      lastCheckedIdRef.current &&
+      !selectableVisibleIds.has(lastCheckedIdRef.current)
+    ) {
+      lastCheckedIdRef.current = null
+    }
+  }, [selectableVisibleIds])
 
   // Keep selectedAsset resolved from current visible list, falling back to pinned uploaded asset
   const selectedFromList = useMemo(
@@ -745,7 +784,7 @@ function StudioApp() {
         !isEditableElement(e.target)
       ) {
         setCheckedIds((curr) => (curr.size > 0 ? new Set() : curr))
-        lastCheckedIndexRef.current = null
+        lastCheckedIdRef.current = null
         return
       }
       if (
@@ -915,21 +954,28 @@ function StudioApp() {
     index: number,
     shiftKey: boolean
   ) {
+    // Capture prior anchor synchronously BEFORE updating ref / queuing state updater
+    const prevAnchorId = lastCheckedIdRef.current
+    const anchorIndex = prevAnchorId
+      ? visibleItems.findIndex((item) => item.id === prevAnchorId)
+      : -1
+    const snapshotItems = visibleItems
+    const currentTab = tab
+
+    lastCheckedIdRef.current = asset.id
+
     setCheckedIds((curr) => {
       const next = new Set(curr)
-      if (
-        shiftKey &&
-        lastCheckedIndexRef.current !== null &&
-        lastCheckedIndexRef.current >= 0 &&
-        lastCheckedIndexRef.current < visibleItems.length
-      ) {
-        const start = Math.min(lastCheckedIndexRef.current, index)
-        const end = Math.max(lastCheckedIndexRef.current, index)
+      if (shiftKey && anchorIndex >= 0 && anchorIndex < snapshotItems.length) {
+        const start = Math.min(anchorIndex, index)
+        const end = Math.max(anchorIndex, index)
         const shouldSelect = !curr.has(asset.id)
         for (let i = start; i <= end; i += 1) {
-          const target = visibleItems[i]
+          const target = snapshotItems[i]
           if (!target) continue
-          if (tab === "trash" && target.status === "PURGE_FAILED") continue
+          if (currentTab === "trash" && target.status === "PURGE_FAILED") {
+            continue
+          }
           if (shouldSelect) next.add(target.id)
           else next.delete(target.id)
         }
@@ -940,11 +986,12 @@ function StudioApp() {
       }
       return next
     })
-    lastCheckedIndexRef.current = index
   }
 
   async function handleBatchCopy() {
-    const selectedAssets = visibleItems.filter((item) => checkedIds.has(item.id))
+    const selectedAssets = visibleItems.filter((item) =>
+      effectiveCheckedIds.has(item.id)
+    )
     if (selectedAssets.length === 0) return
     const text = selectedAssets
       .map((asset) => formatAssetByCopyPreset(asset, copyPreset))
@@ -965,7 +1012,7 @@ function StudioApp() {
 
   async function handleBatchTrash() {
     const ids = visibleItems
-      .filter((item) => checkedIds.has(item.id))
+      .filter((item) => effectiveCheckedIds.has(item.id))
       .map((item) => item.id)
     if (ids.length === 0 || batchBusy) return
     setBatchBusy(true)
@@ -975,7 +1022,7 @@ function StudioApp() {
       setItems((curr) => curr.filter((row) => !trashedMap.has(row.id)))
       setTotal((curr) => Math.max(0, curr - res.succeeded.length))
       setCheckedIds(new Set())
-      lastCheckedIndexRef.current = null
+      lastCheckedIdRef.current = null
       setUploadQueue((curr) => {
         let next = curr
         for (const trashed of res.succeeded) {
@@ -1011,7 +1058,8 @@ function StudioApp() {
   async function handleBatchRestore() {
     const ids = visibleItems
       .filter(
-        (item) => checkedIds.has(item.id) && item.status !== "PURGE_FAILED"
+        (item) =>
+          effectiveCheckedIds.has(item.id) && item.status !== "PURGE_FAILED"
       )
       .map((item) => item.id)
     if (ids.length === 0 || batchBusy) return
@@ -1022,7 +1070,7 @@ function StudioApp() {
       setItems((curr) => curr.filter((row) => !restoredMap.has(row.id)))
       setTotal((curr) => Math.max(0, curr - res.succeeded.length))
       setCheckedIds(new Set())
-      lastCheckedIndexRef.current = null
+      lastCheckedIdRef.current = null
       setUploadQueue((curr) => {
         let next = curr
         for (const restored of res.succeeded) {
@@ -1103,7 +1151,7 @@ function StudioApp() {
     setPage(1)
     setSelectedId(null)
     setCheckedIds(new Set())
-    lastCheckedIndexRef.current = null
+    lastCheckedIdRef.current = null
     setPinnedAsset(null)
     setLightboxId(null)
     setMobileInspectorOpen(false)
@@ -1664,7 +1712,7 @@ function StudioApp() {
                         <AssetCanvas
                           items={visibleItems}
                           selectedId={selectedId}
-                          checkedIds={checkedIds}
+                          checkedIds={effectiveCheckedIds}
                           viewMode={viewMode}
                           density={density}
                           delivery={{
@@ -1698,7 +1746,7 @@ function StudioApp() {
                           onTrash={(asset) => void handleTrash(asset)}
                         />
 
-                        {showFilmstrip && checkedIds.size === 0 ? (
+                        {showFilmstrip && effectiveCheckedIds.size === 0 ? (
                           <FilmstripBar
                             items={visibleItems}
                             selectedId={selectedId}
@@ -1725,7 +1773,7 @@ function StudioApp() {
                     <TrashView
                       items={visibleItems}
                       selectedId={selectedId}
-                      checkedIds={checkedIds}
+                      checkedIds={effectiveCheckedIds}
                       purgePolicy={me.purgePolicy}
                       delivery={{
                         publicBaseUrl: me.publicBaseUrl,
@@ -1950,27 +1998,17 @@ function StudioApp() {
       {showAssetWorkbench ? (
         <BatchActionBar
           mode={tab === "trash" ? "trash" : "library"}
-          selectedCount={checkedIds.size}
-          selectablePageCount={
-            tab === "trash"
-              ? visibleItems.filter((item) => item.status !== "PURGE_FAILED")
-                  .length
-              : visibleItems.length
-          }
+          selectedCount={effectiveCheckedIds.size}
+          selectablePageCount={selectableVisibleIds.size}
           copyPresetLabel={getCopyPresetShortLabel(copyPreset.active)}
           busy={batchBusy}
           inspectorOffset={showAssetWorkbench && showInspector}
           onSelectAllPage={() => {
-            const ids = visibleItems
-              .filter(
-                (item) => tab !== "trash" || item.status !== "PURGE_FAILED"
-              )
-              .map((item) => item.id)
-            setCheckedIds(new Set(ids))
+            setCheckedIds(new Set(selectableVisibleIds))
           }}
           onClearSelection={() => {
             setCheckedIds(new Set())
-            lastCheckedIndexRef.current = null
+            lastCheckedIdRef.current = null
           }}
           onBatchCopy={() => void handleBatchCopy()}
           onBatchTrash={() => void handleBatchTrash()}
@@ -2011,6 +2049,7 @@ function StudioApp() {
             onOpenChange={setStorageDialogOpen}
             stats={stats}
             loading={statsLoading}
+            error={statsError}
             delivery={{
               publicBaseUrl: me.publicBaseUrl,
               imageTransformsEnabled: Boolean(me.imageTransformsEnabled),

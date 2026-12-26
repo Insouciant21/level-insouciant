@@ -541,6 +541,32 @@ export async function reconcileStaleUploadSessions(
     }
   }
 
+  // Clean up redundant temporary R2 objects left behind by atomic deduplication
+  try {
+    const { results: dedupCleanups } = await env.DB.prepare(
+      `SELECT u.id, u.cleanup_object_key
+       FROM upload_sessions u
+       WHERE u.cleanup_object_key IS NOT NULL
+         AND NOT EXISTS (SELECT 1 FROM assets a WHERE a.object_key = u.cleanup_object_key)
+       LIMIT 25`
+    ).all<{ id: string; cleanup_object_key: string }>()
+
+    for (const row of dedupCleanups ?? []) {
+      try {
+        await env.BUCKET.delete(row.cleanup_object_key)
+        await env.DB.prepare(
+          `UPDATE upload_sessions SET cleanup_object_key = NULL WHERE id = ?`
+        )
+          .bind(row.id)
+          .run()
+      } catch {
+        // Retry on next reconciliation run
+      }
+    }
+  } catch {
+    // Non-fatal cleanup pass
+  }
+
   // Retry previously failed CDN cache purges for already-finalized tombstones
   // without touching R2, D1 asset status, or PURGED events.
   await retryQueuedCdnPurges(env, now)

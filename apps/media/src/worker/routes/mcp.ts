@@ -384,6 +384,7 @@ async function runTool(
           typeof args.sizeBytes === "number" ? args.sizeBytes : Number.NaN,
         sha256: typeof args.sha256 === "string" ? args.sha256 : null,
         createdBy: principal.tokenId,
+        canReadAllAssets: principal.scopes.has("assets:read"),
         originUrl,
         idempotencyKey:
           typeof args.idempotencyKey === "string" ? args.idempotencyKey : null,
@@ -444,6 +445,7 @@ async function runTool(
         bytes,
         maxBytes: MAX_MCP_INLINE_BYTES,
         createdBy: principal.tokenId,
+        canReadAllAssets: principal.scopes.has("assets:read"),
       })
 
       return {
@@ -462,6 +464,7 @@ async function runTool(
         displayName:
           typeof args.displayName === "string" ? args.displayName : undefined,
         createdBy: principal.tokenId,
+        canReadAllAssets: principal.scopes.has("assets:read"),
       })
       return {
         ...asset,

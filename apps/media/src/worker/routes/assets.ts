@@ -87,6 +87,7 @@ export function createAssetRoutes() {
               ? rawBody.displayName
               : undefined,
           createdBy: principal.tokenId,
+          canReadAllAssets: principal.scopes.has("assets:read"),
         })
         return c.json(
           {
@@ -158,6 +159,7 @@ export function createAssetRoutes() {
           bytes: fileBytes,
           maxBytes: maxMultipartBytes,
           createdBy: principal.tokenId,
+          canReadAllAssets: principal.scopes.has("assets:read"),
         }
       )
       return c.json(

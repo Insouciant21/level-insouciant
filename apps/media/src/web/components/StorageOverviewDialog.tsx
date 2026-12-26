@@ -24,6 +24,7 @@ export function StorageOverviewDialog({
   onOpenChange,
   stats,
   loading,
+  error,
   delivery,
   onRefresh,
   onOpenTrash,
@@ -33,6 +34,7 @@ export function StorageOverviewDialog({
   onOpenChange: (open: boolean) => void
   stats: MediaStorageStats | null
   loading: boolean
+  error?: string | null
   delivery?: DeliveryConfig
   onRefresh: () => void
   onOpenTrash: () => void
@@ -86,9 +88,25 @@ export function StorageOverviewDialog({
 
             <div className="flex-1 space-y-5 overflow-y-auto p-5">
               {!stats ? (
-                <p className="py-12 text-center text-xs text-muted">
-                  正在统计存储空间…
-                </p>
+                loading ? (
+                  <p className="py-12 text-center text-xs text-muted">
+                    正在统计存储空间…
+                  </p>
+                ) : (
+                  <div className="flex flex-col items-center justify-center py-12 text-center">
+                    <p className="text-xs text-danger">
+                      {error || "获取存储统计失败，请稍后重试"}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={onRefresh}
+                      className="mt-3 inline-flex h-8 items-center gap-1.5 rounded-lg border border-border-strong bg-surface px-3 text-xs font-medium text-fg hover:border-accent hover:text-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
+                    >
+                      <RefreshCw className="size-3.5" />
+                      重试加载
+                    </button>
+                  </div>
+                )
               ) : (
                 <>
                   {/* Summary cards */}

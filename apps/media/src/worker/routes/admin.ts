@@ -143,6 +143,7 @@ export function createAdminRoutes(
             : Number.NaN,
         sha256: typeof rawBody.sha256 === "string" ? rawBody.sha256 : null,
         createdBy: `admin:${identity.email}`,
+        canReadAllAssets: true,
         originUrl: new URL(c.req.url).origin,
         idempotencyKey: c.req.header("Idempotency-Key"),
         rotateToken,
@@ -173,6 +174,7 @@ export function createAdminRoutes(
             ? rawBody.displayName
             : undefined,
         createdBy: `admin:${identity.email}`,
+        canReadAllAssets: true,
       })
       return c.json(
         { data: asset, deduplicated },

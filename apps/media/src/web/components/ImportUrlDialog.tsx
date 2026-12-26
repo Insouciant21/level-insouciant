@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react"
+import { useEffect, useRef, useState, type FormEvent } from "react"
 import { Dialog } from "@base-ui/react/dialog"
 import type { MediaAssetDto } from "@level-insouciant/media-client"
 import { Link2, LoaderCircle, X } from "lucide-react"
@@ -19,9 +19,20 @@ export function ImportUrlDialog({
   const [displayName, setDisplayName] = useState("")
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const reqIdRef = useRef(0)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      reqIdRef.current += 1
+    }
+  }, [])
 
   useEffect(() => {
     if (!open) {
+      reqIdRef.current += 1
       setUrl("")
       setDisplayName("")
       setError(null)
@@ -33,6 +44,7 @@ export function ImportUrlDialog({
     e.preventDefault()
     const trimmedUrl = url.trim()
     if (!trimmedUrl || submitting) return
+    const reqId = ++reqIdRef.current
     setSubmitting(true)
     setError(null)
     try {
@@ -40,12 +52,16 @@ export function ImportUrlDialog({
         url: trimmedUrl,
         displayName: displayName.trim() || undefined,
       })
+      if (!mountedRef.current || reqId !== reqIdRef.current) return
       onOpenChange(false)
       onImported(result)
     } catch (err) {
+      if (!mountedRef.current || reqId !== reqIdRef.current) return
       setError(formatMediaError(err, "转存失败"))
     } finally {
-      setSubmitting(false)
+      if (mountedRef.current && reqId === reqIdRef.current) {
+        setSubmitting(false)
+      }
     }
   }
 

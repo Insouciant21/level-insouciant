@@ -143,7 +143,14 @@ async function readBoundedImageResponse(
 
   try {
     while (true) {
-      const { done, value } = await reader.read()
+      let step: ReadableStreamReadResult<Uint8Array>
+      try {
+        step = await reader.read()
+      } catch (err) {
+        if (err instanceof MediaAppError) throw err
+        throw new MediaAppError("IMPORT_FETCH_FAILED", 502)
+      }
+      const { done, value } = step
       if (done) break
       if (!value || value.byteLength === 0) continue
 
@@ -198,6 +205,7 @@ export async function importImageFromUrl(
     url: string
     displayName?: string
     createdBy: string
+    canReadAllAssets?: boolean
     fetch?: typeof globalThis.fetch
     maxBytes?: number
   }
@@ -299,6 +307,7 @@ export async function importImageFromUrl(
       bytes,
       maxBytes,
       createdBy: input.createdBy,
+      canReadAllAssets: input.canReadAllAssets,
     })
   } finally {
     clearTimeout(timer)

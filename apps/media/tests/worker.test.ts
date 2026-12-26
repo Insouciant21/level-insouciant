@@ -20,6 +20,7 @@ import {
   sha256Hex,
   sha256HexBytes,
 } from "../src/worker/crypto"
+import { saveBufferedImageWithSession } from "../src/worker/asset-service"
 import { reconcileStaleUploadSessions } from "../src/worker/reconcile"
 import {
   streamValidatedImageToR2,
@@ -1317,12 +1318,13 @@ describe("media worker core", () => {
     }
     expect(firstAsset.sha256).toBe(expectedHash)
 
-    // 2. Pre-flight dedup with sha256 -> 200 COMPLETED immediately without PUT
+    // 2. Pre-flight dedup with sha256 + Idempotency-Key -> 200 COMPLETED, persisted & readable
     const create2 = await SELF.fetch("https://media.test/api/v1/uploads", {
       method: "POST",
       headers: {
         Authorization: `Bearer ${token.secret}`,
         "Content-Type": "application/json",
+        "Idempotency-Key": "dedup-idem-1",
       },
       body: JSON.stringify({
         filename: "duplicate-copy.png",
@@ -1336,8 +1338,45 @@ describe("media worker core", () => {
     expect(s2.status).toBe("COMPLETED")
     expect(s2.deduplicated).toBe(true)
     expect(s2.asset?.id).toBe(firstAsset.id)
+    expect(s2.objectKey).toBe(firstAsset.objectKey)
 
-    // 3. Post-upload streaming dedup without pre-flight sha256 -> reuses asset & cleans redundant R2 object
+    // Persisted pre-flight dedup session is queryable via GET and Idempotency-Key replay
+    const getS2 = await SELF.fetch(s2.uploadUrl, {
+      headers: { Authorization: `Bearer ${token.secret}` },
+    })
+    expect(getS2.status).toBe(200)
+    const { data: s2Fetched } = (await getS2.json()) as {
+      data: UploadSessionDto
+    }
+    expect(s2Fetched.status).toBe("COMPLETED")
+    expect(s2Fetched.deduplicated).toBe(true)
+    expect(s2Fetched.objectKey).toBe(firstAsset.objectKey)
+    expect(s2Fetched.asset?.id).toBe(firstAsset.id)
+
+    const replayS2 = await SELF.fetch("https://media.test/api/v1/uploads", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token.secret}`,
+        "Content-Type": "application/json",
+        "Idempotency-Key": "dedup-idem-1",
+      },
+      body: JSON.stringify({
+        filename: "duplicate-copy.png",
+        mimeType: "image/png",
+        sizeBytes: pngBytes.byteLength,
+        sha256: expectedHash,
+      }),
+    })
+    expect(replayS2.status).toBe(200)
+    const { data: s2Replay } = (await replayS2.json()) as {
+      data: UploadSessionDto
+    }
+    expect(s2Replay.uploadId).toBe(s2.uploadId)
+    expect(s2Replay.deduplicated).toBe(true)
+    expect(s2Replay.objectKey).toBe(firstAsset.objectKey)
+
+    // 3. Post-upload streaming dedup without pre-flight sha256 -> reuses asset, cleans temp R2 object,
+    //    and GET /uploads/:id exposes live winner objectKey + deduplicated=true
     const create3 = await SELF.fetch("https://media.test/api/v1/uploads", {
       method: "POST",
       headers: {
@@ -1370,15 +1409,85 @@ describe("media worker core", () => {
     expect(put3Json.data.id).toBe(firstAsset.id)
     expect(await env.BUCKET.head(s3.objectKey)).toBeNull()
 
-    // 4. Trash firstAsset -> uploading identical bytes must NOT reuse TRASHED asset
-    const trashRes = await SELF.fetch(
-      `https://media.test/api/v1/assets/${firstAsset.id}/trash`,
-      {
-        method: "POST",
-        headers: { Authorization: `Bearer ${token.secret}` },
-      }
-    )
-    expect(trashRes.status).toBe(200)
+    const getS3 = await SELF.fetch(s3.uploadUrl, {
+      headers: { Authorization: `Bearer ${token.secret}` },
+    })
+    expect(getS3.status).toBe(200)
+    const { data: s3Fetched } = (await getS3.json()) as {
+      data: UploadSessionDto
+    }
+    expect(s3Fetched.deduplicated).toBe(true)
+    expect(s3Fetched.objectKey).toBe(firstAsset.objectKey)
+    expect(await env.BUCKET.head(s3Fetched.objectKey)).not.toBeNull()
+
+    // 4. Permission boundary: upload-only token (without assets:read) MUST NOT reuse another principal's asset
+    const uploadOnly = await seedToken("upload-only", ["assets:upload"])
+    const otherPre = await SELF.fetch("https://media.test/api/v1/uploads", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${uploadOnly.secret}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        filename: "own-copy.png",
+        mimeType: "image/png",
+        sizeBytes: pngBytes.byteLength,
+        sha256: expectedHash,
+      }),
+    })
+    expect(otherPre.status).toBe(201)
+    const { data: otherSess } = (await otherPre.json()) as {
+      data: UploadSessionDto
+    }
+    expect(otherSess.status).toBe("PENDING")
+
+    const otherPut = await SELF.fetch(otherSess.uploadUrl, {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${otherSess.uploadToken}`,
+        "Content-Type": "image/png",
+        "Content-Length": String(pngBytes.byteLength),
+      },
+      body: pngBytes,
+    })
+    expect(otherPut.status).toBe(201)
+    const { data: ownAsset } = (await otherPut.json()) as {
+      data: MediaAssetDto
+    }
+    expect(ownAsset.id).not.toBe(firstAsset.id)
+
+    // Same upload-only token uploading identical bytes again DOES deduplicate against its own asset
+    const ownAgain = await SELF.fetch("https://media.test/api/v1/uploads", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${uploadOnly.secret}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        filename: "own-copy-2.png",
+        mimeType: "image/png",
+        sizeBytes: pngBytes.byteLength,
+        sha256: expectedHash,
+      }),
+    })
+    expect(ownAgain.status).toBe(200)
+    const { data: ownAgainSess } = (await ownAgain.json()) as {
+      data: UploadSessionDto
+    }
+    expect(ownAgainSess.deduplicated).toBe(true)
+    expect(ownAgainSess.asset?.id).toBe(ownAsset.id)
+
+    // 5. Trash both active copies -> uploading identical bytes must NOT reuse TRASHED assets
+    for (const id of [firstAsset.id, ownAsset.id]) {
+      const trashRes = await SELF.fetch(
+        `https://media.test/api/v1/assets/${id}/trash`,
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token.secret}` },
+        }
+      )
+      expect(trashRes.status).toBe(200)
+    }
 
     const create4 = await SELF.fetch("https://media.test/api/v1/uploads", {
       method: "POST",
@@ -1397,6 +1506,130 @@ describe("media worker core", () => {
     const { data: s4 } = (await create4.json()) as { data: UploadSessionDto }
     expect(s4.status).toBe("PENDING")
     expect(s4.deduplicated).toBeUndefined()
+  })
+
+  it("atomically deduplicates concurrent identical buffered and streaming uploads and cleans up temp keys", async () => {
+    const token = await seedToken("race-test", [
+      "assets:read",
+      "assets:upload",
+    ])
+
+    // 1. Concurrent buffered uploads of identical PNG
+    const bufPng = new Uint8Array(256)
+    bufPng.set(VALID_PNG_HEADER, 0)
+    bufPng.fill(0x55, VALID_PNG_HEADER.length)
+
+    const [b1, b2] = await Promise.all([
+      saveBufferedImageWithSession(env, {
+        filename: "race-a.png",
+        mimeType: "image/png",
+        bytes: bufPng,
+        maxBytes: 1024 * 1024,
+        createdBy: "admin:race@example.com",
+        canReadAllAssets: true,
+      }),
+      saveBufferedImageWithSession(env, {
+        filename: "race-b.png",
+        mimeType: "image/png",
+        bytes: bufPng,
+        maxBytes: 1024 * 1024,
+        createdBy: "admin:race@example.com",
+        canReadAllAssets: true,
+      }),
+    ])
+    expect(b1.asset.id).toBe(b2.asset.id)
+    expect([b1.deduplicated, b2.deduplicated].sort()).toEqual([false, true])
+
+    const bufHash = await sha256HexBytes(bufPng)
+    const activeBufCount = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM assets WHERE status = 'ACTIVE' AND sha256 = ?`
+    )
+      .bind(bufHash)
+      .first<{ n: number }>()
+    expect(activeBufCount?.n).toBe(1)
+
+    const createdBufEvents = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM asset_events WHERE asset_id = ? AND event_type = 'CREATED'`
+    )
+      .bind(b1.asset.id)
+      .first<{ n: number }>()
+    expect(createdBufEvents?.n).toBe(1)
+
+    // 2. Concurrent streaming PUT uploads of identical PNG
+    const streamPng = new Uint8Array(300)
+    streamPng.set(VALID_PNG_HEADER, 0)
+    streamPng.fill(0x77, VALID_PNG_HEADER.length)
+
+    const mkSession = async (name: string) => {
+      const res = await SELF.fetch("https://media.test/api/v1/uploads", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token.secret}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          filename: name,
+          mimeType: "image/png",
+          sizeBytes: streamPng.byteLength,
+        }),
+      })
+      expect(res.status).toBe(201)
+      return ((await res.json()) as { data: UploadSessionDto }).data
+    }
+
+    const [sessA, sessB] = await Promise.all([
+      mkSession("stream-a.png"),
+      mkSession("stream-b.png"),
+    ])
+
+    const [putA, putB] = await Promise.all([
+      SELF.fetch(sessA.uploadUrl, {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${sessA.uploadToken}`,
+          "Content-Type": "image/png",
+          "Content-Length": String(streamPng.byteLength),
+        },
+        body: streamPng,
+      }),
+      SELF.fetch(sessB.uploadUrl, {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${sessB.uploadToken}`,
+          "Content-Type": "image/png",
+          "Content-Length": String(streamPng.byteLength),
+        },
+        body: streamPng,
+      }),
+    ])
+    expect([putA.status, putB.status].sort()).toEqual([200, 201])
+    const [jsonA, jsonB] = (await Promise.all([putA.json(), putB.json()])) as [
+      { data: MediaAssetDto; deduplicated?: boolean },
+      { data: MediaAssetDto; deduplicated?: boolean },
+    ]
+    expect(jsonA.data.id).toBe(jsonB.data.id)
+    expect([Boolean(jsonA.deduplicated), Boolean(jsonB.deduplicated)].sort()).toEqual(
+      [false, true]
+    )
+
+    // Winner R2 key exists, loser temp R2 key was removed
+    const winnerKey = jsonA.data.objectKey
+    const loserKey =
+      sessA.objectKey === winnerKey ? sessB.objectKey : sessA.objectKey
+    expect(await env.BUCKET.head(winnerKey)).not.toBeNull()
+    expect(await env.BUCKET.head(loserKey)).toBeNull()
+
+    // 3. Deferred cleanup_object_key recovery in cron deletes stale temp key safely
+    const orphanTempKey = "images/2026/12/deferred-dedup-temp.png"
+    await env.BUCKET.put(orphanTempKey, streamPng)
+    await env.DB.prepare(
+      `UPDATE upload_sessions SET cleanup_object_key = ? WHERE id = ?`
+    )
+      .bind(orphanTempKey, sessA.uploadId)
+      .run()
+    await reconcileStaleUploadSessions(env)
+    expect(await env.BUCKET.head(orphanTempKey)).toBeNull()
+    expect(await env.BUCKET.head(winnerKey)).not.toBeNull()
   })
 
   it("enforces SSRF guards on URL import, handles hotlink 403, and deduplicates imports", async () => {
@@ -1455,6 +1688,26 @@ describe("media worker core", () => {
       })
     ).rejects.toThrow("INVALID_MEDIA_SIGNATURE")
 
+    // Maps mid-stream transport error after 200 headers to IMPORT_FETCH_FAILED (502)
+    const brokenStreamFetch = (async () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(VALID_PNG_HEADER.subarray(0, 16))
+            controller.error(new Error("connection reset by peer"))
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "image/png" } }
+      )) as typeof globalThis.fetch
+    await expect(
+      importImageFromUrl(env, {
+        url: "https://cdn.example.com/broken-stream.png",
+        createdBy: "admin:test@example.com",
+        canReadAllAssets: true,
+        fetch: brokenStreamFetch,
+      })
+    ).rejects.toMatchObject({ code: "IMPORT_FETCH_FAILED", status: 502 })
+
     // Imports extensionless URL by magic bytes & deduplicates second import
     const pngFetch = (async () =>
       new Response(VALID_PNG_HEADER, {
@@ -1465,6 +1718,7 @@ describe("media worker core", () => {
     const first = await importImageFromUrl(env, {
       url: "https://cdn.example.com/media/asset-12345",
       createdBy: "admin:test@example.com",
+      canReadAllAssets: true,
       fetch: pngFetch,
     })
     expect(first.deduplicated).toBe(false)
