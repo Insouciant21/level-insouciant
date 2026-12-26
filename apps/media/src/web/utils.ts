@@ -6,6 +6,23 @@ export type PreviewBackdrop = "checker" | "white" | "neutral" | "dark"
 
 const THEME_STORAGE_KEY = "moeblue-media-theme"
 
+export function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false
+    return window.matchMedia(query).matches
+  })
+
+  useEffect(() => {
+    const media = window.matchMedia(query)
+    const sync = () => setMatches(media.matches)
+    sync()
+    media.addEventListener("change", sync)
+    return () => media.removeEventListener("change", sync)
+  }, [query])
+
+  return matches
+}
+
 export function useStudioTheme() {
   const [preference, setPreference] = useState<ThemePreference>(() => {
     try {
@@ -20,7 +37,10 @@ export function useStudioTheme() {
   })
 
   const [resolved, setResolved] = useState<ResolvedTheme>(() => {
-    if (typeof document !== "undefined" && document.documentElement.dataset.theme === "dark") {
+    if (
+      typeof document !== "undefined" &&
+      document.documentElement.dataset.theme === "dark"
+    ) {
       return "dark"
     }
     if (typeof window !== "undefined") {
@@ -142,11 +162,18 @@ export function escapeHtmlAttr(value: string): string {
 }
 
 export function escapeMarkdownAlt(value: string): string {
-  return value.replaceAll("[", "\\[").replaceAll("]", "\\]")
+  return value
+    .replaceAll("\\", "\\\\")
+    .replaceAll("[", "\\[")
+    .replaceAll("]", "\\]")
+    .replace(/[\r\n]+/g, " ")
 }
 
 export function buildMarkdownSnippet(displayName: string, url: string): string {
-  return `![${escapeMarkdownAlt(displayName)}](${url})`
+  const safeUrl = /[\s()<>]/.test(url)
+    ? `<${url.replaceAll("<", "%3C").replaceAll(">", "%3E")}>`
+    : url
+  return `![${escapeMarkdownAlt(displayName)}](${safeUrl})`
 }
 
 export function buildHtmlSnippet(displayName: string, url: string): string {
@@ -167,7 +194,20 @@ export function isEditableElement(target: EventTarget | null): boolean {
   const tag = target.tagName
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true
   if (target.isContentEditable) return true
-  return Boolean(target.closest("[contenteditable='true'], [role='dialog'], [role='alertdialog']"))
+  return Boolean(
+    target.closest(
+      "[contenteditable='true'], [role='dialog']:not([aria-modal='false']), [role='alertdialog'], [role='menu'], [role='listbox']"
+    )
+  )
+}
+
+export function hasActiveModalOrMenu(): boolean {
+  if (typeof document === "undefined") return false
+  return Boolean(
+    document.querySelector(
+      "[role='dialog']:not([aria-modal='false']), [role='alertdialog'], [role='menu'], [data-base-ui-inert]"
+    )
+  )
 }
 
 export function backdropClassName(backdrop: PreviewBackdrop): string {

@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react"
+import { useEffect, useRef, useState, type FormEvent } from "react"
 import { Drawer } from "@base-ui/react/drawer"
 import type { MediaAssetDto, PurgePolicy } from "@level-insouciant/media-client"
 import {
@@ -22,6 +22,7 @@ import {
   formatBytes,
   formatFullDateTime,
   formatShortMime,
+  useMediaQuery,
   type PreviewBackdrop,
 } from "../utils"
 
@@ -52,7 +53,7 @@ export type AssetInspectorBodyProps = {
   onClose?: () => void
 }
 
-export function AssetInspectorBody({
+function AssetInspectorDetail({
   asset,
   mode,
   purgePolicy,
@@ -66,9 +67,9 @@ export function AssetInspectorBody({
   onCopySuccess,
   onCopyError,
   onClose,
-}: AssetInspectorBodyProps) {
+}: Omit<AssetInspectorBodyProps, "asset"> & { asset: MediaAssetDto }) {
   const [editing, setEditing] = useState(false)
-  const [draftName, setDraftName] = useState("")
+  const [draftName, setDraftName] = useState(asset.displayName)
   const [savingName, setSavingName] = useState(false)
   const [actionBusy, setActionBusy] = useState(false)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
@@ -77,25 +78,35 @@ export function AssetInspectorBody({
     h: number
   } | null>(null)
 
-  useEffect(() => {
-    setEditing(false)
-    setDraftName(asset?.displayName ?? "")
-    setNaturalDims(null)
-  }, [asset?.id, asset?.displayName])
+  const imgRef = useRef<HTMLImageElement | null>(null)
+  const renameBtnRef = useRef<HTMLButtonElement | null>(null)
+  const backdropRefs = useRef<Array<HTMLButtonElement | null>>([])
+  const renameReqIdRef = useRef(0)
+  const mountedRef = useRef(true)
 
-  if (!asset) {
-    return (
-      <div className="flex h-full flex-col items-center justify-center px-6 py-12 text-center">
-        <div className="flex size-11 items-center justify-center rounded-xl border border-dashed border-border-strong bg-surface-subtle text-subtle">
-          <Maximize2 className="size-4.5" />
-        </div>
-        <p className="mt-3.5 text-[13px] font-medium text-fg">未选择图片</p>
-        <p className="mt-1 text-xs leading-relaxed text-muted">
-          单击光台中的任意图片即可在此检视技术参数、行内重命名或复制多格式链接。
-        </p>
-      </div>
-    )
-  }
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  // Sync draftName when server displayName changes while not editing
+  useEffect(() => {
+    if (!editing) {
+      setDraftName(asset.displayName)
+    }
+  }, [asset.displayName, editing])
+
+  // Decouple image dimensions from displayName so renaming does NOT erase resolution
+  useEffect(() => {
+    const img = imgRef.current
+    if (img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
+      setNaturalDims({ w: img.naturalWidth, h: img.naturalHeight })
+    } else {
+      setNaturalDims(null)
+    }
+  }, [asset.id, asset.publicUrl])
 
   const isPurgeFailed = asset.status === "PURGE_FAILED"
 
@@ -104,27 +115,42 @@ export function AssetInspectorBody({
     if (ok) {
       setCopiedKey(key)
       onCopySuccess(label)
-      setTimeout(() => setCopiedKey((curr) => (curr === key ? null : curr)), 1500)
+      setTimeout(() => {
+        if (mountedRef.current) {
+          setCopiedKey((curr) => (curr === key ? null : curr))
+        }
+      }, 1500)
     } else {
       onCopyError()
     }
   }
 
+  function exitRenameAndFocus() {
+    setEditing(false)
+    setDraftName(asset.displayName)
+    window.requestAnimationFrame(() => renameBtnRef.current?.focus())
+  }
+
   async function handleSaveRename(event: FormEvent) {
     event.preventDefault()
-    if (!asset) return
     const trimmed = draftName.trim()
     if (!trimmed || trimmed === asset.displayName) {
-      setEditing(false)
-      setDraftName(asset.displayName)
+      exitRenameAndFocus()
       return
     }
+    const reqId = ++renameReqIdRef.current
     setSavingName(true)
     try {
       const ok = await onRename(asset, trimmed)
-      if (ok) setEditing(false)
+      if (!mountedRef.current || reqId !== renameReqIdRef.current) return
+      if (ok) {
+        setEditing(false)
+        window.requestAnimationFrame(() => renameBtnRef.current?.focus())
+      }
     } finally {
-      setSavingName(false)
+      if (mountedRef.current && reqId === renameReqIdRef.current) {
+        setSavingName(false)
+      }
     }
   }
 
@@ -133,7 +159,24 @@ export function AssetInspectorBody({
     try {
       await fn()
     } finally {
-      setActionBusy(false)
+      if (mountedRef.current) setActionBusy(false)
+    }
+  }
+
+  function handleBackdropKeyDown(
+    e: React.KeyboardEvent<HTMLButtonElement>,
+    idx: number
+  ) {
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+      e.preventDefault()
+      const next = (idx + 1) % BACKDROP_OPTIONS.length
+      onBackdropChange(BACKDROP_OPTIONS[next]!.key)
+      backdropRefs.current[next]?.focus()
+    } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+      e.preventDefault()
+      const prev = (idx - 1 + BACKDROP_OPTIONS.length) % BACKDROP_OPTIONS.length
+      onBackdropChange(BACKDROP_OPTIONS[prev]!.key)
+      backdropRefs.current[prev]?.focus()
     }
   }
 
@@ -149,7 +192,7 @@ export function AssetInspectorBody({
               type="button"
               onClick={() => onOpenLightbox(asset)}
               title="灯箱检视"
-              className="inline-flex h-7 items-center gap-1 rounded-md border border-border-strong bg-surface px-2 text-[11px] font-medium text-fg transition hover:border-accent hover:text-accent"
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-border-strong bg-surface px-2 text-[11px] font-medium text-fg transition hover:border-accent hover:text-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
             >
               <Maximize2 className="size-3" />
               放大
@@ -160,7 +203,7 @@ export function AssetInspectorBody({
               type="button"
               onClick={onClose}
               aria-label="关闭检视面板"
-              className="inline-flex size-7 items-center justify-center rounded-md text-muted transition hover:bg-surface-subtle hover:text-fg"
+              className="inline-flex size-7 items-center justify-center rounded-md text-muted transition hover:bg-surface-subtle hover:text-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
             >
               <X className="size-4" />
             </button>
@@ -175,6 +218,7 @@ export function AssetInspectorBody({
             className={`relative aspect-[4/3] w-full overflow-hidden rounded-xl border border-border-strong p-2.5 ${backdropClassName(backdrop)}`}
           >
             <img
+              ref={imgRef}
               src={asset.publicUrl}
               alt={asset.displayName}
               onLoad={(e) => {
@@ -189,18 +233,28 @@ export function AssetInspectorBody({
 
           <div className="mt-2 flex items-center justify-between gap-2">
             <span className="text-[11px] text-subtle">预览底板</span>
-            <div className="flex items-center gap-1.5" role="radiogroup" aria-label="预览底板">
-              {BACKDROP_OPTIONS.map((opt) => {
+            <div
+              className="flex items-center gap-1.5"
+              role="radiogroup"
+              aria-label="预览底板"
+            >
+              {BACKDROP_OPTIONS.map((opt, idx) => {
                 const active = backdrop === opt.key
                 return (
                   <button
                     key={opt.key}
+                    ref={(el) => {
+                      backdropRefs.current[idx] = el
+                    }}
                     type="button"
                     role="radio"
                     aria-checked={active}
+                    aria-label={`底板：${opt.label}`}
+                    tabIndex={active ? 0 : -1}
                     title={opt.label}
                     onClick={() => onBackdropChange(opt.key)}
-                    className={`size-5 rounded-full border transition ${opt.swatchClass} ${
+                    onKeyDown={(e) => handleBackdropKeyDown(e, idx)}
+                    className={`size-5 rounded-full border transition focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-1 focus-visible:ring-offset-surface focus-visible:outline-none ${opt.swatchClass} ${
                       active
                         ? "border-accent ring-2 ring-accent ring-offset-1 ring-offset-surface"
                         : "border-border-strong opacity-80 hover:opacity-100"
@@ -218,12 +272,13 @@ export function AssetInspectorBody({
             <span className="text-[11px] font-medium text-subtle">显示名称</span>
             {!isPurgeFailed && !editing ? (
               <button
+                ref={renameBtnRef}
                 type="button"
                 onClick={() => {
                   setDraftName(asset.displayName)
                   setEditing(true)
                 }}
-                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-accent transition hover:bg-accent-soft"
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-accent transition hover:bg-accent-soft focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
               >
                 <Pencil className="size-3" />
                 重命名
@@ -232,14 +287,18 @@ export function AssetInspectorBody({
           </div>
 
           {editing ? (
-            <form onSubmit={(e) => void handleSaveRename(e)} className="mt-1.5 space-y-2">
+            <form
+              onSubmit={(e) => void handleSaveRename(e)}
+              className="mt-1.5 space-y-2"
+            >
               <input
                 value={draftName}
                 onChange={(e) => setDraftName(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === "Escape") {
-                    setEditing(false)
-                    setDraftName(asset.displayName)
+                    e.preventDefault()
+                    e.stopPropagation()
+                    exitRenameAndFocus()
                   }
                 }}
                 autoFocus
@@ -251,18 +310,15 @@ export function AssetInspectorBody({
                 <button
                   type="button"
                   disabled={savingName}
-                  onClick={() => {
-                    setEditing(false)
-                    setDraftName(asset.displayName)
-                  }}
-                  className="rounded-md border border-border-strong px-2.5 py-1 text-xs text-muted hover:text-fg"
+                  onClick={exitRenameAndFocus}
+                  className="rounded-md border border-border-strong px-2.5 py-1 text-xs text-muted hover:text-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
                 >
                   取消
                 </button>
                 <button
                   type="submit"
                   disabled={savingName || !draftName.trim()}
-                  className="inline-flex items-center gap-1 rounded-md bg-primary-bg px-2.5 py-1 text-xs font-medium text-primary-fg hover:bg-primary-hover disabled:opacity-50"
+                  className="inline-flex items-center gap-1 rounded-md bg-primary-bg px-2.5 py-1 text-xs font-medium text-primary-fg hover:bg-primary-hover focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:opacity-50"
                 >
                   {savingName ? (
                     <LoaderCircle className="size-3 animate-spin" />
@@ -278,7 +334,6 @@ export function AssetInspectorBody({
           )}
         </div>
 
-        {/* Status warning for PURGE_FAILED */}
         {isPurgeFailed ? (
           <div className="rounded-xl border border-danger/30 bg-danger-soft p-3 text-xs leading-relaxed text-danger">
             该资产处于「永久删除待重试」状态：R2 原图可能已移除，不支持恢复或重命名。
@@ -295,7 +350,7 @@ export function AssetInspectorBody({
                 onClick={() =>
                   void handleCopy("url", asset.publicUrl, "图片 URL")
                 }
-                className="inline-flex h-8 items-center justify-center gap-1 rounded-lg border border-border-strong bg-surface-subtle text-xs font-medium text-fg transition hover:border-accent hover:text-accent"
+                className="inline-flex h-8 items-center justify-center gap-1 rounded-lg border border-border-strong bg-surface-subtle text-xs font-medium text-fg transition hover:border-accent hover:text-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
               >
                 {copiedKey === "url" ? (
                   <Check className="size-3.5 text-success" />
@@ -313,7 +368,7 @@ export function AssetInspectorBody({
                     "Markdown"
                   )
                 }
-                className="inline-flex h-8 items-center justify-center gap-1 rounded-lg border border-border-strong bg-surface-subtle text-xs font-medium text-fg transition hover:border-accent hover:text-accent"
+                className="inline-flex h-8 items-center justify-center gap-1 rounded-lg border border-border-strong bg-surface-subtle text-xs font-medium text-fg transition hover:border-accent hover:text-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
               >
                 {copiedKey === "md" ? (
                   <Check className="size-3.5 text-success" />
@@ -331,7 +386,7 @@ export function AssetInspectorBody({
                     "HTML <img>"
                   )
                 }
-                className="inline-flex h-8 items-center justify-center gap-1 rounded-lg border border-border-strong bg-surface-subtle text-xs font-medium text-fg transition hover:border-accent hover:text-accent"
+                className="inline-flex h-8 items-center justify-center gap-1 rounded-lg border border-border-strong bg-surface-subtle text-xs font-medium text-fg transition hover:border-accent hover:text-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
               >
                 {copiedKey === "html" ? (
                   <Check className="size-3.5 text-success" />
@@ -356,7 +411,7 @@ export function AssetInspectorBody({
                 rel="noreferrer"
                 title="新标签页打开原图"
                 aria-label="新标签页打开原图"
-                className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-surface-subtle text-muted transition hover:border-border-strong hover:text-fg"
+                className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-surface-subtle text-muted transition hover:border-border-strong hover:text-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
               >
                 <ExternalLink className="size-3.5" />
               </a>
@@ -436,7 +491,7 @@ export function AssetInspectorBody({
             type="button"
             disabled={actionBusy}
             onClick={() => void runAction(() => onTrash(asset))}
-            className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-lg border border-danger/35 bg-danger-soft text-xs font-medium text-danger transition hover:bg-danger hover:text-white disabled:opacity-50"
+            className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-lg border border-danger/35 bg-danger-soft text-xs font-medium text-danger transition hover:bg-danger hover:text-danger-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:opacity-50"
           >
             {actionBusy ? (
               <LoaderCircle className="size-3.5 animate-spin" />
@@ -452,7 +507,7 @@ export function AssetInspectorBody({
                 type="button"
                 disabled={actionBusy}
                 onClick={() => void runAction(() => onRestore(asset))}
-                className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-lg bg-primary-bg text-xs font-medium text-primary-fg transition hover:bg-primary-hover disabled:opacity-50"
+                className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-lg bg-primary-bg text-xs font-medium text-primary-fg transition hover:bg-primary-hover focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:opacity-50"
               >
                 {actionBusy ? (
                   <LoaderCircle className="size-3.5 animate-spin" />
@@ -467,7 +522,7 @@ export function AssetInspectorBody({
                 type="button"
                 disabled={actionBusy}
                 onClick={() => onRequestPurge(asset)}
-                className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-lg border border-danger/40 bg-danger-soft text-xs font-medium text-danger transition hover:bg-danger hover:text-white disabled:opacity-50"
+                className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-lg border border-danger/40 bg-danger-soft text-xs font-medium text-danger transition hover:bg-danger hover:text-danger-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:opacity-50"
               >
                 <Trash2 className="size-3.5" />
                 {isPurgeFailed ? "重试彻底删除" : "彻底删除 R2 原图"}
@@ -480,6 +535,43 @@ export function AssetInspectorBody({
   )
 }
 
+export function AssetInspectorBody(props: AssetInspectorBodyProps) {
+  const { asset, onClose } = props
+  if (!asset) {
+    return (
+      <div className="flex h-full flex-col overflow-hidden">
+        <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-3">
+          <span className="text-xs font-semibold tracking-wide text-muted uppercase">
+            Inspector
+          </span>
+          {onClose ? (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="关闭检视面板"
+              className="inline-flex size-7 items-center justify-center rounded-md text-muted transition hover:bg-surface-subtle hover:text-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
+            >
+              <X className="size-4" />
+            </button>
+          ) : null}
+        </div>
+        <div className="flex flex-1 flex-col items-center justify-center px-6 py-12 text-center">
+          <div className="flex size-11 items-center justify-center rounded-xl border border-dashed border-border-strong bg-surface-subtle text-subtle">
+            <Maximize2 className="size-4.5" />
+          </div>
+          <p className="mt-3.5 text-[13px] font-medium text-fg">未选择图片</p>
+          <p className="mt-1 text-xs leading-relaxed text-muted">
+            单击光台中的任意图片即可在此检视技术参数、行内重命名或复制多格式链接。
+          </p>
+        </div>
+      </div>
+    )
+  }
+
+  // Key by asset.id so async rename state of asset A can never bleed into asset B
+  return <AssetInspectorDetail key={asset.id} {...props} asset={asset} />
+}
+
 export function MobileInspectorDrawer(
   props: AssetInspectorBodyProps & {
     open: boolean
@@ -487,12 +579,17 @@ export function MobileInspectorDrawer(
   }
 ) {
   const { open, onOpenChange, ...bodyProps } = props
+  const isSmUp = useMediaQuery("(min-width: 40rem)")
 
   return (
-    <Drawer.Root open={open} onOpenChange={onOpenChange}>
+    <Drawer.Root
+      open={open}
+      onOpenChange={onOpenChange}
+      swipeDirection={isSmUp ? "right" : "down"}
+    >
       <Drawer.Portal>
-        <Drawer.Backdrop className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs transition-opacity duration-150 data-[ending-style]:opacity-0 data-[starting-style]:opacity-0 xl:hidden" />
-        <Drawer.Viewport className="fixed inset-0 z-50 flex items-end justify-center sm:items-stretch sm:justify-end xl:hidden">
+        <Drawer.Backdrop className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs transition-opacity duration-150 data-[ending-style]:opacity-0 data-[starting-style]:opacity-0" />
+        <Drawer.Viewport className="fixed inset-0 z-50 flex items-end justify-center sm:items-stretch sm:justify-end">
           <Drawer.Popup className="studio-dialog flex max-h-[88dvh] w-full flex-col overflow-hidden rounded-t-2xl border-t border-border-strong sm:h-full sm:max-h-none sm:w-96 sm:rounded-none sm:border-t-0 sm:border-l">
             <Drawer.Title className="sr-only">图片检视面板</Drawer.Title>
             <Drawer.Description className="sr-only">

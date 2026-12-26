@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useRef, useState } from "react"
 import { Tabs } from "@base-ui/react/tabs"
 import {
   Bot,
@@ -9,13 +9,14 @@ import {
   Terminal,
 } from "lucide-react"
 
-import { copyToClipboard } from "../utils"
+import { copyToClipboard, useMediaQuery } from "../utils"
 import { pushStudioToast } from "./StudioToast"
 
 type GuideTab = "picgo" | "typora" | "mcp" | "curl"
 
 function CodeBlock({ label, code }: { label: string; code: string }) {
   const [copied, setCopied] = useState(false)
+  const preRef = useRef<HTMLPreElement | null>(null)
 
   async function handleCopy() {
     const ok = await copyToClipboard(code)
@@ -23,6 +24,19 @@ function CodeBlock({ label, code }: { label: string; code: string }) {
       setCopied(true)
       pushStudioToast({ title: `已复制 ${label}`, tone: "success" })
       setTimeout(() => setCopied(false), 1600)
+    } else {
+      if (preRef.current) {
+        const range = document.createRange()
+        range.selectNodeContents(preRef.current)
+        const selection = window.getSelection()
+        selection?.removeAllRanges()
+        selection?.addRange(range)
+      }
+      pushStudioToast({
+        title: "剪贴板写入失败",
+        description: "已选中代码段，请按 Ctrl/⌘+C 手动复制。",
+        tone: "error",
+      })
     }
   }
 
@@ -35,7 +49,7 @@ function CodeBlock({ label, code }: { label: string; code: string }) {
         <button
           type="button"
           onClick={() => void handleCopy()}
-          className="inline-flex h-7 items-center gap-1 rounded-md border border-border-strong bg-surface px-2.5 text-[11px] font-medium text-fg transition hover:border-accent hover:text-accent"
+          className="inline-flex h-7 items-center gap-1 rounded-md border border-border-strong bg-surface px-2.5 text-[11px] font-medium text-fg transition hover:border-accent hover:text-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
         >
           {copied ? (
             <Check className="size-3 text-success" />
@@ -45,7 +59,10 @@ function CodeBlock({ label, code }: { label: string; code: string }) {
           {copied ? "已复制" : "复制"}
         </button>
       </div>
-      <pre className="overflow-x-auto p-3.5 font-mono text-xs leading-relaxed text-fg">
+      <pre
+        ref={preRef}
+        className="overflow-x-auto p-3.5 font-mono text-xs leading-relaxed text-fg"
+      >
         {code}
       </pre>
     </div>
@@ -54,6 +71,7 @@ function CodeBlock({ label, code }: { label: string; code: string }) {
 
 export function GuidesPanel() {
   const origin = window.location.origin
+  const isLgUp = useMediaQuery("(min-width: 64rem)")
   const [tab, setTab] = useState<GuideTab>("picgo")
 
   const picgoConfig = JSON.stringify(
@@ -106,7 +124,8 @@ export function GuidesPanel() {
       title: "PicGo 插件",
       subtitle: "自定义图床（Multipart）",
       icon: ImageUp,
-      limitNote: "单文件上限 5 MB（Multipart 接口）；超出请使用 Typora CLI 流式直传。",
+      limitNote:
+        "单文件上限 5 MB（Multipart 接口）；超出请使用 Typora CLI 流式直传。",
       steps: [
         "在「API Tokens」签发一个包含 assets:upload 权限的 Token。",
         "在 PicGo 中安装 picgo-plugin-custom-uploader，填入下方 JSON 配置并替换 <YOUR_PICGO_TOKEN>。",
@@ -148,7 +167,8 @@ export function GuidesPanel() {
       title: "cURL 测试",
       subtitle: "命令行快速验证",
       icon: Terminal,
-      limitNote: "Multipart 快捷接口单文件 <= 5 MB；仅接受 JPG / PNG / WebP / GIF。",
+      limitNote:
+        "Multipart 快捷接口单文件 <= 5 MB；仅接受 JPG / PNG / WebP / GIF。",
       steps: [
         "准备具备 assets:upload 权限的 Bearer Token。",
         "在终端执行下方命令上传测试图片。",
@@ -162,6 +182,7 @@ export function GuidesPanel() {
   return (
     <Tabs.Root
       value={tab}
+      orientation={isLgUp ? "vertical" : "horizontal"}
       onValueChange={(value) => setTab(value as GuideTab)}
       className="grid gap-5 lg:grid-cols-[15rem_minmax(0,1fr)]"
     >
@@ -172,7 +193,7 @@ export function GuidesPanel() {
             <Tabs.Tab
               key={guide.id}
               value={guide.id}
-              className="flex shrink-0 items-center gap-2.5 rounded-xl border border-transparent px-3 py-2.5 text-left transition outline-none hover:bg-surface data-[active]:border-border-strong data-[active]:bg-surface data-[active]:shadow-xs lg:w-full"
+              className="flex shrink-0 items-center gap-2.5 rounded-xl border border-transparent px-3 py-2.5 text-left transition outline-none hover:bg-surface focus-visible:ring-2 focus-visible:ring-accent data-[active]:border-border-strong data-[active]:bg-surface data-[active]:shadow-xs lg:w-full"
             >
               <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-surface-subtle text-muted [[data-active]_&]:bg-accent-soft [[data-active]_&]:text-accent">
                 <Icon className="size-4" />

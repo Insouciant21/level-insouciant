@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { Dialog } from "@base-ui/react/dialog"
 import type { MediaAssetDto } from "@level-insouciant/media-client"
 import {
@@ -67,16 +67,58 @@ export function AssetLightbox({
   } | null>(null)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
 
+  const scrollStageRef = useRef<HTMLDivElement | null>(null)
+  const imgRef = useRef<HTMLImageElement | null>(null)
+  const backdropRefs = useRef<Array<HTMLButtonElement | null>>([])
+
   useEffect(() => {
     setZoomMode("fit")
     setScale(1)
-    setNaturalDims(null)
-  }, [assetId])
+    const img = imgRef.current
+    if (img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
+      setNaturalDims({ w: img.naturalWidth, h: img.naturalHeight })
+    } else {
+      setNaturalDims(null)
+    }
+  }, [assetId, asset?.publicUrl])
+
+  // Center scrollbars cleanly after entering zoomed/1:1 mode on a large image
+  useEffect(() => {
+    if (zoomMode !== "scale") return
+    const stage = scrollStageRef.current
+    if (!stage) return
+    window.requestAnimationFrame(() => {
+      const maxX = Math.max(0, stage.scrollWidth - stage.clientWidth)
+      const maxY = Math.max(0, stage.scrollHeight - stage.clientHeight)
+      stage.scrollTo({ left: Math.round(maxX / 2), top: Math.round(maxY / 2) })
+    })
+  }, [zoomMode, scale, naturalDims])
 
   useEffect(() => {
     if (!open || !asset) return
 
     function handleKeyDown(e: KeyboardEvent) {
+      if (
+        e.defaultPrevented ||
+        e.isComposing ||
+        e.ctrlKey ||
+        e.metaKey ||
+        e.altKey
+      ) {
+        return
+      }
+      const target = e.target instanceof HTMLElement ? e.target : null
+      if (target) {
+        const tag = target.tagName
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return
+        if (
+          (e.key === "ArrowLeft" || e.key === "ArrowRight") &&
+          target.closest("[role='radiogroup']")
+        ) {
+          return
+        }
+      }
+
       if (e.key === "ArrowLeft" && index > 0) {
         e.preventDefault()
         onSelectAsset(items[index - 1]!)
@@ -117,7 +159,10 @@ export function AssetLightbox({
     if (ok) {
       setCopiedKey(key)
       onCopySuccess(label)
-      setTimeout(() => setCopiedKey((curr) => (curr === key ? null : curr)), 1500)
+      setTimeout(
+        () => setCopiedKey((curr) => (curr === key ? null : curr)),
+        1500
+      )
     } else {
       onCopyError()
     }
@@ -134,6 +179,23 @@ export function AssetLightbox({
       }
       return [...ZOOM_STEPS].reverse().find((step) => step < curr) ?? ZOOM_STEPS[0]!
     })
+  }
+
+  function handleBackdropKeyDown(
+    e: React.KeyboardEvent<HTMLButtonElement>,
+    idx: number
+  ) {
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+      e.preventDefault()
+      const next = (idx + 1) % BACKDROPS.length
+      onBackdropChange(BACKDROPS[next]!.key)
+      backdropRefs.current[next]?.focus()
+    } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+      e.preventDefault()
+      const prev = (idx - 1 + BACKDROPS.length) % BACKDROPS.length
+      onBackdropChange(BACKDROPS[prev]!.key)
+      backdropRefs.current[prev]?.focus()
+    }
   }
 
   return (
@@ -180,10 +242,12 @@ export function AssetLightbox({
                   <div className="studio-glass-strong pointer-events-auto flex items-center gap-1 rounded-xl border border-border-strong p-1.5">
                     <button
                       type="button"
+                      aria-label="复制图片 URL"
+                      title="复制图片 URL"
                       onClick={() =>
                         void handleCopy("url", asset.publicUrl, "图片 URL")
                       }
-                      className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-fg transition hover:bg-surface-subtle"
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-fg transition hover:bg-surface-subtle focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
                     >
                       {copiedKey === "url" ? (
                         <Check className="size-3.5 text-success" />
@@ -194,6 +258,8 @@ export function AssetLightbox({
                     </button>
                     <button
                       type="button"
+                      aria-label="复制 Markdown"
+                      title="复制 Markdown"
                       onClick={() =>
                         void handleCopy(
                           "md",
@@ -201,7 +267,7 @@ export function AssetLightbox({
                           "Markdown"
                         )
                       }
-                      className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-fg transition hover:bg-surface-subtle"
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-fg transition hover:bg-surface-subtle focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
                     >
                       {copiedKey === "md" ? (
                         <Check className="size-3.5 text-success" />
@@ -216,64 +282,73 @@ export function AssetLightbox({
                       rel="noreferrer"
                       title="新标签打开原图"
                       aria-label="新标签打开原图"
-                      className="inline-flex size-8 items-center justify-center rounded-lg text-muted transition hover:bg-surface-subtle hover:text-fg"
+                      className="inline-flex size-8 items-center justify-center rounded-lg text-muted transition hover:bg-surface-subtle hover:text-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
                     >
                       <ExternalLink className="size-3.5" />
                     </a>
                     <span className="mx-0.5 h-4 w-px bg-border-strong" />
                     <Dialog.Close
                       aria-label="关闭灯箱"
-                      className="inline-flex size-8 items-center justify-center rounded-lg text-muted transition hover:bg-surface-subtle hover:text-fg"
+                      className="inline-flex size-8 items-center justify-center rounded-lg text-muted transition hover:bg-surface-subtle hover:text-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
                     >
                       <X className="size-4" />
                     </Dialog.Close>
                   </div>
                 </header>
 
-                {/* Pure uncluttered image stage */}
+                {/* Pure scrollable image stage — w-max min-w-full keeps symmetric padding for wide images and bottom clearance for mobile HUD */}
                 <div
-                  className={`relative flex flex-1 items-center justify-center overflow-auto px-6 py-20 ${backdropClassName(backdrop)}`}
+                  ref={scrollStageRef}
+                  className={`relative flex-1 overflow-auto ${backdropClassName(backdrop)}`}
                   onClick={(e) => {
                     if (e.target === e.currentTarget) onClose()
                   }}
                 >
-                  <img
-                    src={asset.publicUrl}
-                    alt={asset.displayName}
-                    onLoad={(e) => {
-                      const img = e.currentTarget
-                      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-                        setNaturalDims({
-                          w: img.naturalWidth,
-                          h: img.naturalHeight,
-                        })
-                      }
+                  <div
+                    className="box-border flex min-h-full w-max min-w-full px-6 pt-20 pb-28 sm:px-20 sm:pb-24"
+                    onClick={(e) => {
+                      if (e.target === e.currentTarget) onClose()
                     }}
-                    onDoubleClick={() => {
-                      if (zoomMode === "fit") {
-                        setZoomMode("scale")
-                        setScale(1)
-                      } else {
-                        setZoomMode("fit")
-                        setScale(1)
+                  >
+                    <img
+                      ref={imgRef}
+                      src={asset.publicUrl}
+                      alt={asset.displayName}
+                      onLoad={(e) => {
+                        const img = e.currentTarget
+                        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                          setNaturalDims({
+                            w: img.naturalWidth,
+                            h: img.naturalHeight,
+                          })
+                        }
+                      }}
+                      onDoubleClick={() => {
+                        if (zoomMode === "fit") {
+                          setZoomMode("scale")
+                          setScale(1)
+                        } else {
+                          setZoomMode("fit")
+                          setScale(1)
+                        }
+                      }}
+                      style={
+                        zoomMode === "scale" && naturalDims
+                          ? {
+                              width: `${Math.round(naturalDims.w * scale)}px`,
+                              height: `${Math.round(naturalDims.h * scale)}px`,
+                              maxWidth: "none",
+                              maxHeight: "none",
+                            }
+                          : undefined
                       }
-                    }}
-                    style={
-                      zoomMode === "scale" && naturalDims
-                        ? {
-                            width: `${Math.round(naturalDims.w * scale)}px`,
-                            height: `${Math.round(naturalDims.h * scale)}px`,
-                            maxWidth: "none",
-                            maxHeight: "none",
-                          }
-                        : undefined
-                    }
-                    className={
-                      zoomMode === "fit"
-                        ? "max-h-full max-w-full cursor-zoom-in object-contain select-none"
-                        : "cursor-zoom-out select-none"
-                    }
-                  />
+                      className={
+                        zoomMode === "fit"
+                          ? "m-auto max-h-[calc(100dvh-12rem)] max-w-[calc(100vw-3rem)] cursor-zoom-in object-contain select-none sm:max-h-[calc(100dvh-11rem)] sm:max-w-[calc(100vw-10rem)]"
+                          : "m-auto shrink-0 cursor-zoom-out select-none"
+                      }
+                    />
+                  </div>
 
                   {/* Floating prev/next navigation pills */}
                   {index > 0 ? (
@@ -281,7 +356,7 @@ export function AssetLightbox({
                       type="button"
                       onClick={() => onSelectAsset(items[index - 1]!)}
                       aria-label="上一张图片"
-                      className="studio-glass-strong fixed top-1/2 left-4 z-20 inline-flex size-10 -translate-y-1/2 items-center justify-center rounded-full border border-border-strong text-fg transition hover:border-accent hover:text-accent"
+                      className="studio-glass-strong fixed top-1/2 left-4 z-20 inline-flex size-10 -translate-y-1/2 items-center justify-center rounded-full border border-border-strong text-fg transition hover:border-accent hover:text-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
                     >
                       <ChevronLeft className="size-5" />
                     </button>
@@ -292,7 +367,7 @@ export function AssetLightbox({
                       type="button"
                       onClick={() => onSelectAsset(items[index + 1]!)}
                       aria-label="下一张图片"
-                      className="studio-glass-strong fixed top-1/2 right-4 z-20 inline-flex size-10 -translate-y-1/2 items-center justify-center rounded-full border border-border-strong text-fg transition hover:border-accent hover:text-accent"
+                      className="studio-glass-strong fixed top-1/2 right-4 z-20 inline-flex size-10 -translate-y-1/2 items-center justify-center rounded-full border border-border-strong text-fg transition hover:border-accent hover:text-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
                     >
                       <ChevronRight className="size-5" />
                     </button>
@@ -308,7 +383,7 @@ export function AssetLightbox({
                         type="button"
                         onClick={() => stepZoom(-1)}
                         aria-label="缩小"
-                        className="inline-flex size-7 items-center justify-center rounded-lg text-muted transition hover:bg-surface-subtle hover:text-fg"
+                        className="inline-flex size-7 items-center justify-center rounded-lg text-muted transition hover:bg-surface-subtle hover:text-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
                       >
                         <Minus className="size-3.5" />
                       </button>
@@ -321,7 +396,7 @@ export function AssetLightbox({
                         type="button"
                         onClick={() => stepZoom(1)}
                         aria-label="放大"
-                        className="inline-flex size-7 items-center justify-center rounded-lg text-muted transition hover:bg-surface-subtle hover:text-fg"
+                        className="inline-flex size-7 items-center justify-center rounded-lg text-muted transition hover:bg-surface-subtle hover:text-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
                       >
                         <Plus className="size-3.5" />
                       </button>
@@ -336,7 +411,7 @@ export function AssetLightbox({
                           setZoomMode("fit")
                           setScale(1)
                         }}
-                        className={`inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-medium transition ${
+                        className={`inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-medium transition focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none ${
                           zoomMode === "fit"
                             ? "bg-accent-soft text-accent"
                             : "text-muted hover:bg-surface-subtle hover:text-fg"
@@ -351,7 +426,7 @@ export function AssetLightbox({
                           setZoomMode("scale")
                           setScale(1)
                         }}
-                        className={`inline-flex h-7 items-center rounded-lg px-2 font-mono text-[11px] font-medium transition ${
+                        className={`inline-flex h-7 items-center rounded-lg px-2 font-mono text-[11px] font-medium transition focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none ${
                           zoomMode === "scale" && scale === 1
                             ? "bg-accent-soft text-accent"
                             : "text-muted hover:bg-surface-subtle hover:text-fg"
@@ -369,17 +444,23 @@ export function AssetLightbox({
                       role="radiogroup"
                       aria-label="灯箱透明底板"
                     >
-                      {BACKDROPS.map((opt) => {
+                      {BACKDROPS.map((opt, idx) => {
                         const active = backdrop === opt.key
                         return (
                           <button
                             key={opt.key}
+                            ref={(el) => {
+                              backdropRefs.current[idx] = el
+                            }}
                             type="button"
                             role="radio"
                             aria-checked={active}
+                            aria-label={`灯箱底板：${opt.label}`}
+                            tabIndex={active ? 0 : -1}
                             title={`底板：${opt.label}`}
                             onClick={() => onBackdropChange(opt.key)}
-                            className={`size-5 rounded-full border transition ${opt.swatch} ${
+                            onKeyDown={(e) => handleBackdropKeyDown(e, idx)}
+                            className={`size-5 rounded-full border transition focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-1 focus-visible:ring-offset-surface focus-visible:outline-none ${opt.swatch} ${
                               active
                                 ? "border-accent ring-2 ring-accent ring-offset-1 ring-offset-surface"
                                 : "border-border-strong opacity-80 hover:opacity-100"

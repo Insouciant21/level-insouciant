@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
 import { Drawer } from "@base-ui/react/drawer"
 import {
   MEDIA_SCOPES,
@@ -25,6 +25,7 @@ import {
   formatFullDateTime,
   formatMediaError,
   formatRelativeDate,
+  useMediaQuery,
 } from "../utils"
 import { ConfirmDialog } from "./ConfirmDialog"
 import { pushStudioToast } from "./StudioToast"
@@ -33,9 +34,12 @@ type TokenStatusFilter = "all" | "active" | "inactive"
 
 type PresetId = "picgo" | "agent" | "blog"
 
-function getTokenStatus(tok: MediaTokenDto): "revoked" | "expired" | "active" {
+function getTokenStatus(
+  tok: MediaTokenDto,
+  nowMs: number
+): "revoked" | "expired" | "active" {
   if (tok.revokedAt) return "revoked"
-  if (tok.expiresAt && new Date(tok.expiresAt).getTime() <= Date.now()) {
+  if (tok.expiresAt && new Date(tok.expiresAt).getTime() <= nowMs) {
     return "expired"
   }
   return "active"
@@ -53,14 +57,22 @@ const SCOPE_LABELS: Record<MediaScope, string> = {
 }
 
 export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
+  const isSmUp = useMediaQuery("(min-width: 40rem)")
+
   const [tokens, setTokens] = useState<MediaTokenDto[]>([])
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
+  const [syncError, setSyncError] = useState<string | null>(null)
   const [filter, setFilter] = useState<TokenStatusFilter>("all")
+  const [nowMs, setNowMs] = useState(() => Date.now())
 
   const [createOpen, setCreateOpen] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const submittingRef = useRef(false)
+  const hasFullListRef = useRef(false)
+  const reloadReqIdRef = useRef(0)
+  const secretCodeRef = useRef<HTMLElement | null>(null)
+
   const [name, setName] = useState("")
   const [activePreset, setActivePreset] = useState<PresetId | "custom">("picgo")
   const [scopes, setScopes] = useState<MediaScope[]>([
@@ -87,43 +99,106 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
     [allowPurgeScope]
   )
 
-  async function reload() {
-    setLoading(true)
-    setLoadError(null)
-    try {
-      setTokens(await fetchTokens())
-    } catch (err) {
-      setLoadError(formatMediaError(err, "加载 Token 列表失败"))
-    } finally {
-      setLoading(false)
+  const resetCreateForm = useCallback(() => {
+    setName("")
+    setActivePreset("picgo")
+    setScopes(
+      MEDIA_TOKEN_PRESETS.picgo.filter(
+        (scope) => allowPurgeScope || scope !== "assets:purge"
+      )
+    )
+    setExpiresInDays("90")
+    setFormError(null)
+  }, [allowPurgeScope])
+
+  const reload = useCallback(async (options?: { silent?: boolean }) => {
+    const reqId = ++reloadReqIdRef.current
+    if (!options?.silent) {
+      setLoading(true)
     }
-  }
+    setLoadError(null)
+    setSyncError(null)
+    try {
+      const next = await fetchTokens()
+      if (reqId !== reloadReqIdRef.current) return
+      hasFullListRef.current = true
+      setTokens(next)
+      setNowMs(Date.now())
+    } catch (err) {
+      if (reqId !== reloadReqIdRef.current) return
+      const msg = formatMediaError(err, "加载 Token 列表失败")
+      if (options?.silent) {
+        setSyncError(
+          hasFullListRef.current
+            ? `刷新 Token 列表失败：${msg}`
+            : `未能加载已有 Token 列表（当前仅显示刚签发的新凭证）：${msg}`
+        )
+      } else {
+        setLoadError(msg)
+      }
+    } finally {
+      if (reqId === reloadReqIdRef.current) {
+        setLoading(false)
+      }
+    }
+  }, [])
 
   useEffect(() => {
     void reload()
-  }, [])
+  }, [reload])
+
+  // Keep expiration status synchronized across counts, filters, and rows
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        setNowMs(Date.now())
+      }
+    }
+    document.addEventListener("visibilitychange", onVisibility)
+
+    let soonestDelay: number | null = null
+    for (const tok of tokens) {
+      if (tok.revokedAt || !tok.expiresAt) continue
+      const diff = new Date(tok.expiresAt).getTime() - nowMs
+      if (diff > 0 && (soonestDelay === null || diff < soonestDelay)) {
+        soonestDelay = diff
+      }
+    }
+
+    let timer: number | undefined
+    if (soonestDelay !== null) {
+      // Cap timer delay to avoid 32-bit setTimeout overflow
+      const capped = Math.min(soonestDelay + 500, 2_147_483_000)
+      timer = window.setTimeout(() => setNowMs(Date.now()), capped)
+    }
+
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility)
+      if (timer !== undefined) window.clearTimeout(timer)
+    }
+  }, [nowMs, tokens])
 
   const counts = useMemo(() => {
     let active = 0
     let expired = 0
     let revoked = 0
     for (const tok of tokens) {
-      const st = getTokenStatus(tok)
+      const st = getTokenStatus(tok, nowMs)
       if (st === "active") active += 1
       else if (st === "expired") expired += 1
       else revoked += 1
     }
     return { total: tokens.length, active, expired, revoked }
-  }, [tokens])
+  }, [nowMs, tokens])
 
   const filteredTokens = useMemo(() => {
     return tokens.filter((tok) => {
-      const st = getTokenStatus(tok)
+      const st = getTokenStatus(tok, nowMs)
       if (filter === "active") return st === "active"
       if (filter === "inactive") return st !== "active"
       return true
     })
-  }, [filter, tokens])
+  }, [filter, nowMs, tokens])
 
   function applyPreset(preset: PresetId) {
     const presetScopes = MEDIA_TOKEN_PRESETS[preset].filter(
@@ -167,16 +242,26 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
         scopes: filteredScopes,
         expiresInDays: days,
       })
+      // Invalidate any slower in-flight initial GET so it cannot overwrite the newly created token
+      reloadReqIdRef.current += 1
+      setLoading(false)
+      setLoadError(null)
       setCreatedSecret({ name: res.token.name, secret: res.secret })
       setCopiedSecret(false)
-      setName("")
-      setTokens((curr) => [res.token, ...curr])
+      setNowMs(Date.now())
+      setTokens((curr) => [
+        res.token,
+        ...curr.filter((item) => item.id !== res.token.id),
+      ])
+      resetCreateForm()
       setCreateOpen(false)
       pushStudioToast({
         title: `已签发 Token「${res.token.name}」`,
         description: "密钥仅展示一次，请尽快复制保存。",
         tone: "success",
       })
+      // Authoritatively refresh full token list so existing tokens aren't missing if initial GET was superseded
+      void reload({ silent: true })
     } catch (err) {
       setFormError(formatMediaError(err, "创建 Token 失败"))
     } finally {
@@ -215,6 +300,20 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
       setCopiedSecret(true)
       pushStudioToast({ title: "已复制 API Token 密钥", tone: "success" })
       setTimeout(() => setCopiedSecret(false), 1800)
+    } else {
+      if (secretCodeRef.current) {
+        const range = document.createRange()
+        range.selectNodeContents(secretCodeRef.current)
+        const selection = window.getSelection()
+        selection?.removeAllRanges()
+        selection?.addRange(range)
+      }
+      pushStudioToast({
+        title: "剪贴板写入失败",
+        description: "已自动选中明文密钥，请按 Ctrl/⌘+C 手动复制后再关闭卡片。",
+        tone: "error",
+        timeout: 5000,
+      })
     }
   }
 
@@ -234,7 +333,7 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
               key={key}
               type="button"
               onClick={() => setFilter(key)}
-              className={`rounded-lg px-3 py-1.5 font-medium transition tabular-nums ${
+              className={`rounded-lg px-3 py-1.5 font-medium transition tabular-nums focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none ${
                 filter === key
                   ? "bg-primary-bg text-primary-fg"
                   : "border border-border bg-surface text-muted hover:text-fg"
@@ -248,10 +347,10 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
         <button
           type="button"
           onClick={() => {
-            setFormError(null)
+            resetCreateForm()
             setCreateOpen(true)
           }}
-          className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-primary-bg px-3.5 text-xs font-medium text-primary-fg transition hover:bg-primary-hover"
+          className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-primary-bg px-3.5 text-xs font-medium text-primary-fg transition hover:bg-primary-hover focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
         >
           <Plus className="size-3.5" />
           签发新 Token
@@ -277,19 +376,22 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
               type="button"
               onClick={() => setCreatedSecret(null)}
               aria-label="关闭密钥提示"
-              className="rounded-md p-1 text-muted transition hover:bg-surface hover:text-fg"
+              className="rounded-md p-1 text-muted transition hover:bg-surface hover:text-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
             >
               <X className="size-4" />
             </button>
           </div>
           <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center">
-            <code className="min-w-0 flex-1 overflow-x-auto rounded-lg border border-border-strong bg-surface px-3 py-2 font-mono text-xs text-fg select-all">
+            <code
+              ref={secretCodeRef}
+              className="min-w-0 flex-1 overflow-x-auto rounded-lg border border-border-strong bg-surface px-3 py-2 font-mono text-xs text-fg select-all"
+            >
               {createdSecret.secret}
             </code>
             <button
               type="button"
               onClick={() => void handleCopySecret()}
-              className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-accent px-3.5 text-xs font-medium text-accent-fg transition hover:bg-accent-hover"
+              className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-accent px-3.5 text-xs font-medium text-accent-fg transition hover:bg-accent-hover focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
             >
               {copiedSecret ? (
                 <Check className="size-3.5" />
@@ -299,6 +401,20 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
               {copiedSecret ? "已复制" : "复制密钥"}
             </button>
           </div>
+        </div>
+      ) : null}
+
+      {/* Non-blocking sync warning if post-create full list refresh fails */}
+      {syncError ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warning/40 bg-warning-soft px-4 py-3 text-xs text-warning">
+          <span>{syncError}</span>
+          <button
+            type="button"
+            onClick={() => void reload({ silent: true })}
+            className="shrink-0 rounded-md border border-warning/50 bg-surface px-2.5 py-1 font-medium text-fg transition hover:border-accent hover:text-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
+          >
+            重新同步列表
+          </button>
         </div>
       ) : null}
 
@@ -321,7 +437,7 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
           <button
             type="button"
             onClick={() => void reload()}
-            className="mt-3 rounded-lg border border-danger/40 px-3 py-1.5 font-medium hover:bg-danger hover:text-white"
+            className="mt-3 rounded-lg border border-danger/40 px-3 py-1.5 font-medium hover:bg-danger hover:text-danger-fg"
           >
             重试加载
           </button>
@@ -350,7 +466,7 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
 
           <div className="divide-y divide-border">
             {filteredTokens.map((tok) => {
-              const status = getTokenStatus(tok)
+              const status = getTokenStatus(tok, nowMs)
               return (
                 <div
                   key={tok.id}
@@ -410,7 +526,7 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
                       <button
                         type="button"
                         onClick={() => setRevokeTarget(tok)}
-                        className="inline-flex h-7 items-center gap-1 rounded-md border border-danger/35 bg-danger-soft px-2.5 text-xs font-medium text-danger transition hover:bg-danger hover:text-white"
+                        className="inline-flex h-7 items-center gap-1 rounded-md border border-danger/35 bg-danger-soft px-2.5 text-xs font-medium text-danger transition hover:bg-danger hover:text-danger-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
                       >
                         <ShieldOff className="size-3" />
                         吊销
@@ -429,8 +545,12 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
       {/* Create Token Drawer */}
       <Drawer.Root
         open={createOpen}
+        swipeDirection={isSmUp ? "right" : "down"}
         onOpenChange={(next) => {
-          if (!submitting) setCreateOpen(next)
+          if (!submitting) {
+            setCreateOpen(next)
+            if (!next) resetCreateForm()
+          }
         }}
       >
         <Drawer.Portal>
@@ -449,7 +569,7 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
                 <Drawer.Close
                   disabled={submitting}
                   aria-label="关闭签发抽屉"
-                  className="inline-flex size-8 items-center justify-center rounded-lg text-muted transition hover:bg-surface-subtle hover:text-fg"
+                  className="inline-flex size-8 items-center justify-center rounded-lg text-muted transition hover:bg-surface-subtle hover:text-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
                 >
                   <X className="size-4" />
                 </Drawer.Close>
@@ -517,9 +637,10 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
                           <button
                             key={preset.id}
                             type="button"
+                            aria-pressed={selected}
                             disabled={submitting}
                             onClick={() => applyPreset(preset.id)}
-                            className={`rounded-xl border p-3 text-left transition ${
+                            className={`rounded-xl border p-3 text-left transition focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none ${
                               selected
                                 ? "border-accent bg-accent-soft"
                                 : "border-border bg-surface-subtle/60 hover:border-border-strong"
@@ -537,25 +658,29 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
                     </div>
                   </div>
 
-                  <div>
-                    <p className="text-xs font-medium text-fg">
+                  <fieldset>
+                    <legend className="text-xs font-medium text-fg">
                       细粒度权限（已选 {scopes.length} 项）
-                    </p>
+                    </legend>
                     <div className="mt-2 grid gap-1.5">
                       {availableScopes.map((scope) => {
                         const checked = scopes.includes(scope)
                         return (
-                          <button
+                          <label
                             key={scope}
-                            type="button"
-                            disabled={submitting}
-                            onClick={() => toggleScope(scope)}
-                            className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-xs transition ${
+                            className={`flex cursor-pointer items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-xs transition focus-within:ring-2 focus-within:ring-accent ${
                               checked
                                 ? "border-accent/60 bg-accent-soft text-fg"
                                 : "border-border bg-surface text-muted hover:border-border-strong"
-                            }`}
+                            } ${submitting ? "cursor-not-allowed opacity-50" : ""}`}
                           >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              disabled={submitting}
+                              onChange={() => toggleScope(scope)}
+                              className="sr-only"
+                            />
                             <div className="min-w-0">
                               <span className="font-mono font-medium">
                                 {scope}
@@ -565,6 +690,7 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
                               </span>
                             </div>
                             <span
+                              aria-hidden="true"
                               className={`flex size-4 shrink-0 items-center justify-center rounded border ${
                                 checked
                                   ? "border-accent bg-accent text-accent-fg"
@@ -573,7 +699,7 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
                             >
                               {checked ? <Check className="size-3" /> : null}
                             </span>
-                          </button>
+                          </label>
                         )
                       })}
                     </div>
@@ -584,7 +710,7 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
                         受保护模式（protected）下无法从控制台签发 `assets:purge` 权限，仅博客专用 Token 经服务端白名单授权。
                       </p>
                     ) : null}
-                  </div>
+                  </fieldset>
 
                   {formError ? (
                     <p className="rounded-lg bg-danger-soft px-3 py-2 text-xs text-danger">
@@ -596,14 +722,14 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
                 <div className="flex items-center justify-end gap-2 border-t border-border bg-surface-subtle/50 px-5 py-3.5">
                   <Drawer.Close
                     disabled={submitting}
-                    className="inline-flex h-9 items-center rounded-lg border border-border-strong bg-surface px-3.5 text-xs font-medium text-fg transition hover:bg-surface-subtle"
+                    className="inline-flex h-9 items-center rounded-lg border border-border-strong bg-surface px-3.5 text-xs font-medium text-fg transition hover:bg-surface-subtle focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
                   >
                     取消
                   </Drawer.Close>
                   <button
                     type="submit"
                     disabled={submitting}
-                    className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-primary-bg px-4 text-xs font-medium text-primary-fg transition hover:bg-primary-hover disabled:opacity-50"
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-primary-bg px-4 text-xs font-medium text-primary-fg transition hover:bg-primary-hover focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:opacity-50"
                   >
                     {submitting ? (
                       <LoaderCircle className="size-3.5 animate-spin" />

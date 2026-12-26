@@ -8,12 +8,12 @@
   --studio-surface-subtle: #f5f5f7;
   --studio-matte: #e2e2e7;
   --studio-glass: rgb(255 255 255 / 78%);
-  --studio-glass-strong: rgb(255 255 255 / 90%);
+  --studio-glass-strong: rgb(255 255 255 / 92%);
   --studio-border: rgb(24 24 27 / 9%);
-  --studio-border-strong: rgb(24 24 27 / 16%);
+  --studio-border-strong: rgb(24 24 27 / 17%);
   --studio-fg: #161618;
-  --studio-muted: #5b5b63;
-  --studio-subtle: #83838d;
+  --studio-muted: #52525b;
+  --studio-subtle: #5e5e67;
   --studio-accent: #2b5ce6;
   --studio-accent-hover: #214ac2;
   --studio-accent-soft: rgb(43 92 230 / 10%);
@@ -23,9 +23,10 @@
   --studio-primary-fg: #fafafa;
   --studio-success: #0e7490;
   --studio-success-soft: rgb(14 116 144 / 10%);
-  --studio-warning: #9a5b00;
+  --studio-warning: #8f5300;
   --studio-warning-soft: rgb(180 105 0 / 11%);
   --studio-danger: #be123c;
+  --studio-danger-fg: #ffffff;
   --studio-danger-soft: rgb(190 18 60 / 10%);
   --studio-shadow-sm: 0 1px 2px rgb(0 0 0 / 6%), 0 4px 12px -4px rgb(0 0 0 / 8%);
   --studio-shadow-md: 0 8px 28px -8px rgb(0 0 0 / 14%), 0 1px 3px rgb(0 0 0 / 6%);
@@ -44,12 +45,12 @@
   --studio-surface-subtle: #29292e;
   --studio-matte: #28282d;
   --studio-glass: rgb(32 32 37 / 78%);
-  --studio-glass-strong: rgb(34 34 39 / 90%);
+  --studio-glass-strong: rgb(34 34 39 / 92%);
   --studio-border: rgb(255 255 255 / 9%);
-  --studio-border-strong: rgb(255 255 255 / 16%);
+  --studio-border-strong: rgb(255 255 255 / 17%);
   --studio-fg: #f3f3f6;
-  --studio-muted: #a4a4ae;
-  --studio-subtle: #73737e;
+  --studio-muted: #b0b0ba;
+  --studio-subtle: #9d9da8;
   --studio-accent: #7aa2ff;
   --studio-accent-hover: #96b6ff;
   --studio-accent-soft: rgb(122 162 255 / 15%);
@@ -62,6 +63,7 @@
   --studio-warning: #fbbf4d;
   --studio-warning-soft: rgb(251 191 77 / 14%);
   --studio-danger: #fb7185;
+  --studio-danger-fg: #1b060b;
   --studio-danger-soft: rgb(251 113 133 / 14%);
   --studio-shadow-sm: 0 1px 2px rgb(0 0 0 / 28%), 0 6px 16px -6px rgb(0 0 0 / 42%);
   --studio-shadow-md: 0 12px 32px -10px rgb(0 0 0 / 56%), 0 1px 4px rgb(0 0 0 / 32%);
@@ -95,6 +97,7 @@
   --color-warning: var(--studio-warning);
   --color-warning-soft: var(--studio-warning-soft);
   --color-danger: var(--studio-danger);
+  --color-danger-fg: var(--studio-danger-fg);
   --color-danger-soft: var(--studio-danger-soft);
 }
 
@@ -127,57 +130,59 @@
   }
 }
 
-/* Optical glass utility — strictly reserved for floating chrome/HUDs, never image pixels */
-.studio-glass {
-  background: var(--studio-glass);
-  backdrop-filter: blur(18px) saturate(160%);
-  -webkit-backdrop-filter: blur(18px) saturate(160%);
-  box-shadow: var(--studio-shadow-sm);
-}
+@layer components {
+  /* Optical glass utility — strictly reserved for floating chrome/HUDs, never image pixels */
+  .studio-glass {
+    background: var(--studio-glass);
+    backdrop-filter: blur(18px) saturate(160%);
+    -webkit-backdrop-filter: blur(18px) saturate(160%);
+    box-shadow: var(--studio-shadow-sm);
+  }
 
-.studio-glass-strong {
-  background: var(--studio-glass-strong);
-  backdrop-filter: blur(22px) saturate(170%);
-  -webkit-backdrop-filter: blur(22px) saturate(170%);
-  box-shadow: var(--studio-shadow-md);
-}
+  .studio-glass-strong {
+    background: var(--studio-glass-strong);
+    backdrop-filter: blur(22px) saturate(170%);
+    -webkit-backdrop-filter: blur(22px) saturate(170%);
+    box-shadow: var(--studio-shadow-md);
+  }
 
-.studio-popover {
-  background: var(--studio-surface);
-  box-shadow: var(--studio-shadow-md);
-}
+  .studio-popover {
+    background: var(--studio-surface);
+    box-shadow: var(--studio-shadow-md);
+  }
 
-.studio-dialog {
-  background: var(--studio-surface);
-  box-shadow: var(--studio-shadow-lg);
-}
+  .studio-dialog {
+    background: var(--studio-surface);
+    box-shadow: var(--studio-shadow-lg);
+  }
 
-/* Independent image inspection backdrops */
-.preview-backdrop-white {
-  background-color: #ffffff;
-}
+  /* Independent image inspection backdrops */
+  .preview-backdrop-white {
+    background-color: #ffffff;
+  }
 
-.preview-backdrop-neutral {
-  background-color: #808080;
-}
+  .preview-backdrop-neutral {
+    background-color: #808080;
+  }
 
-.preview-backdrop-dark {
-  background-color: #111114;
-}
+  .preview-backdrop-dark {
+    background-color: #111114;
+  }
 
-.preview-backdrop-checker {
-  background-color: var(--studio-checker-b);
-  background-image:
-    linear-gradient(45deg, var(--studio-checker-a) 25%, transparent 25%),
-    linear-gradient(-45deg, var(--studio-checker-a) 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, var(--studio-checker-a) 75%),
-    linear-gradient(-45deg, transparent 75%, var(--studio-checker-a) 75%);
-  background-size: 20px 20px;
-  background-position:
-    0 0,
-    0 10px,
-    10px -10px,
-    -10px 0;
+  .preview-backdrop-checker {
+    background-color: var(--studio-checker-b);
+    background-image:
+      linear-gradient(45deg, var(--studio-checker-a) 25%, transparent 25%),
+      linear-gradient(-45deg, var(--studio-checker-a) 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, var(--studio-checker-a) 75%),
+      linear-gradient(-45deg, transparent 75%, var(--studio-checker-a) 75%);
+    background-size: 20px 20px;
+    background-position:
+      0 0,
+      0 10px,
+      10px -10px,
+      -10px 0;
+  }
 }
 
 /* Tabular numbers for dimensions, sizes, indices, timestamps */

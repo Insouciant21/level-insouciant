@@ -36,14 +36,14 @@ function StudioToastList() {
 
   return (
     <Toast.Portal>
-      <Toast.Viewport className="pointer-events-none fixed right-4 bottom-4 z-[80] flex w-[min(calc(100vw-2rem),22rem)] flex-col gap-2 outline-none sm:top-4 sm:bottom-auto">
+      <Toast.Viewport className="pointer-events-none fixed top-4 right-4 z-[80] flex max-h-[70dvh] w-[min(calc(100vw-2rem),22rem)] flex-col gap-2 overflow-y-auto outline-none">
         {toasts.map((toast) => {
           const tone = toast.data?.tone ?? "info"
           return (
             <Toast.Root
               key={toast.id}
               toast={toast}
-              className="studio-glass-strong pointer-events-auto flex items-start gap-2.5 rounded-xl border border-border-strong px-3.5 py-3 text-fg transition-all duration-200 data-[ending-style]:translate-y-1 data-[ending-style]:opacity-0 data-[starting-style]:-translate-y-1 data-[starting-style]:opacity-0"
+              className="studio-glass-strong pointer-events-auto flex items-start gap-2.5 rounded-xl border border-border-strong px-3.5 py-3 text-fg transition-all duration-200 data-[ending-style]:-translate-y-1 data-[ending-style]:opacity-0 data-[limited]:hidden data-[starting-style]:-translate-y-1 data-[starting-style]:opacity-0"
             >
               <span className="mt-0.5 shrink-0">
                 {tone === "success" ? (
@@ -57,12 +57,12 @@ function StudioToastList() {
 
               <Toast.Content className="min-w-0 flex-1">
                 {toast.title ? (
-                  <Toast.Title className="text-[13px] leading-snug font-medium text-fg">
+                  <Toast.Title className="text-[13px] leading-snug font-medium break-words text-fg">
                     {toast.title}
                   </Toast.Title>
                 ) : null}
                 {toast.description ? (
-                  <Toast.Description className="mt-0.5 text-xs leading-relaxed text-muted">
+                  <Toast.Description className="mt-0.5 text-xs leading-relaxed break-words text-muted">
                     {toast.description}
                   </Toast.Description>
                 ) : null}
@@ -82,7 +82,7 @@ function StudioToastList() {
 
               <Toast.Close
                 aria-label="关闭通知"
-                className="shrink-0 rounded-md p-1 text-subtle transition hover:bg-surface-subtle hover:text-fg"
+                className="shrink-0 rounded-md p-1 text-subtle transition hover:bg-surface-subtle hover:text-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
               >
                 <X className="size-3.5" />
               </Toast.Close>

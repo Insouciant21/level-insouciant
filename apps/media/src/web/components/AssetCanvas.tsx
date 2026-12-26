@@ -102,6 +102,7 @@ function AssetActionMenu({
               href={asset.publicUrl}
               target="_blank"
               rel="noreferrer"
+              closeOnClick
               className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-fg outline-none data-[highlighted]:bg-surface-subtle"
             >
               <ExternalLink className="size-3.5 text-muted" />
@@ -204,8 +205,8 @@ export function AssetCanvas({
 
   if (viewMode === "list") {
     return (
-      <div className="overflow-hidden rounded-xl border border-border bg-surface">
-        <div className="hidden grid-cols-[minmax(0,1fr)_5.5rem_6rem_7rem_7.5rem] items-center gap-3 border-b border-border bg-surface-subtle px-4 py-2 text-[11px] font-medium text-muted sm:grid">
+      <div className="rounded-xl border border-border bg-surface">
+        <div className="hidden grid-cols-[minmax(0,1fr)_4.5rem_5.5rem_6.5rem_7.5rem] items-center gap-3 border-b border-border bg-surface-subtle px-4 py-2 text-[11px] font-medium text-muted lg:grid">
           <span>资产名称</span>
           <span>格式</span>
           <span>体积</span>
@@ -222,7 +223,7 @@ export function AssetCanvas({
                 key={asset.id}
                 onClick={() => onSelect(asset, { openInspector: true })}
                 onDoubleClick={() => onOpenLightbox(asset)}
-                className={`group grid cursor-pointer grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-3.5 py-2.5 transition sm:grid-cols-[minmax(0,1fr)_5.5rem_6rem_7rem_7.5rem] sm:px-4 ${
+                className={`group grid cursor-pointer grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-3.5 py-2.5 transition lg:grid-cols-[minmax(0,1fr)_4.5rem_5.5rem_6.5rem_7.5rem] lg:px-4 ${
                   selected ? "bg-accent-soft" : "hover:bg-surface-subtle/80"
                 }`}
               >
@@ -234,7 +235,7 @@ export function AssetCanvas({
                       onOpenLightbox(asset)
                     }}
                     aria-label={`灯箱放大 ${asset.displayName}`}
-                    className={`relative size-11 shrink-0 overflow-hidden rounded-md border bg-matte ${
+                    className={`relative size-11 shrink-0 overflow-hidden rounded-md border bg-matte focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none ${
                       selected ? "border-accent ring-1 ring-accent" : "border-border"
                     }`}
                   >
@@ -246,7 +247,14 @@ export function AssetCanvas({
                       className="size-full object-contain p-0.5"
                     />
                   </button>
-                  <div className="min-w-0">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      onSelect(asset, { openInspector: true })
+                    }}
+                    className="min-w-0 flex-1 text-left focus-visible:underline focus-visible:outline-none"
+                  >
                     <p
                       className="truncate text-[13px] font-medium text-fg"
                       title={asset.displayName}
@@ -254,18 +262,22 @@ export function AssetCanvas({
                       {asset.displayName}
                     </p>
                     <p className="mt-0.5 truncate font-mono text-[11px] text-subtle">
+                      <span className="lg:hidden">
+                        {formatShortMime(asset.mimeType)} ·{" "}
+                        {formatBytes(asset.sizeBytes)} ·{" "}
+                      </span>
                       {asset.objectKey}
                     </p>
-                  </div>
+                  </button>
                 </div>
 
-                <span className="hidden font-mono text-xs text-muted sm:inline">
+                <span className="hidden font-mono text-xs text-muted lg:inline">
                   {formatShortMime(asset.mimeType)}
                 </span>
-                <span className="hidden font-mono text-xs text-muted tabular-nums sm:inline">
+                <span className="hidden font-mono text-xs text-muted tabular-nums lg:inline">
                   {formatBytes(asset.sizeBytes)}
                 </span>
-                <span className="hidden text-xs text-muted tabular-nums sm:inline">
+                <span className="hidden text-xs text-muted tabular-nums lg:inline">
                   {formatRelativeDate(asset.createdAt)}
                 </span>
 
@@ -279,7 +291,8 @@ export function AssetCanvas({
                       void handleCopy(asset.id, asset.publicUrl, "图片 URL")
                     }
                     title="复制图片 URL"
-                    className="inline-flex h-7 items-center gap-1 rounded-md border border-border-strong bg-surface px-2 text-[11px] font-medium text-fg transition hover:border-accent hover:text-accent"
+                    aria-label={`复制 ${asset.displayName} 图片 URL`}
+                    className="inline-flex h-7 items-center gap-1 rounded-md border border-border-strong bg-surface px-2 text-[11px] font-medium text-fg transition hover:border-accent hover:text-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
                   >
                     {copiedUrl ? (
                       <Check className="size-3 text-success" />
@@ -293,7 +306,7 @@ export function AssetCanvas({
                     onClick={() => onOpenLightbox(asset)}
                     title="灯箱检视"
                     aria-label={`灯箱检视 ${asset.displayName}`}
-                    className="hidden size-7 items-center justify-center rounded-md text-muted transition hover:bg-surface-subtle hover:text-fg sm:inline-flex"
+                    className="hidden size-7 items-center justify-center rounded-md text-muted transition hover:bg-surface-subtle hover:text-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none sm:inline-flex"
                   >
                     <Maximize2 className="size-3.5" />
                   </button>
@@ -330,53 +343,52 @@ export function AssetCanvas({
 
         return (
           <article key={asset.id} className="group flex flex-col">
-            <div
-              role="button"
-              tabIndex={0}
-              aria-pressed={selected}
-              onClick={() => onSelect(asset, { openInspector: true })}
-              onDoubleClick={() => onOpenLightbox(asset)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault()
-                  onSelect(asset, { openInspector: true })
-                } else if (e.key === " ") {
-                  e.preventDefault()
-                  onSelect(asset)
-                  onOpenLightbox(asset)
-                }
-              }}
-              className={`relative aspect-[4/3] w-full cursor-pointer overflow-hidden rounded-lg bg-matte p-2 transition outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas ${
-                selected
-                  ? "ring-2 ring-accent ring-offset-2 ring-offset-canvas"
-                  : "ring-1 ring-border hover:ring-border-strong"
-              }`}
-            >
-              <img
-                src={asset.publicUrl}
-                alt={asset.displayName}
-                loading={index < 8 ? "eager" : "lazy"}
-                decoding="async"
-                className="size-full object-contain select-none"
-              />
-
-              {/* Subtle floating expand pill — visible on focus/hover and always reachable */}
+            {/* Non-interactive frame wrapper containing sibling preview & lightbox buttons */}
+            <div className="relative aspect-[4/3] w-full">
               <button
                 type="button"
-                onClick={(e) => {
-                  e.stopPropagation()
+                aria-pressed={selected}
+                aria-label={`选择并检视 ${asset.displayName}`}
+                onClick={() => onSelect(asset, { openInspector: true })}
+                onDoubleClick={() => onOpenLightbox(asset)}
+                onKeyDown={(e) => {
+                  if (e.target === e.currentTarget && e.key === " ") {
+                    e.preventDefault()
+                    onSelect(asset)
+                    onOpenLightbox(asset)
+                  }
+                }}
+                className={`block size-full cursor-pointer overflow-hidden rounded-lg bg-matte p-2 transition outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas ${
+                  selected
+                    ? "ring-2 ring-accent ring-offset-2 ring-offset-canvas"
+                    : "ring-1 ring-border hover:ring-border-strong"
+                }`}
+              >
+                <img
+                  src={asset.publicUrl}
+                  alt={asset.displayName}
+                  loading={index < 8 ? "eager" : "lazy"}
+                  decoding="async"
+                  className="size-full object-contain select-none"
+                />
+              </button>
+
+              {/* Sibling floating lightbox button — no nested interactive elements */}
+              <button
+                type="button"
+                onClick={() => {
                   onSelect(asset)
                   onOpenLightbox(asset)
                 }}
                 aria-label={`灯箱放大 ${asset.displayName}`}
                 title="灯箱放大检视 (空格)"
-                className="studio-glass absolute top-2 right-2 inline-flex size-7 items-center justify-center rounded-md border border-border-strong text-fg opacity-0 transition group-focus-within:opacity-100 group-hover:opacity-100 hover:border-accent hover:text-accent focus-visible:opacity-100"
+                className="studio-glass absolute top-2 right-2 z-10 inline-flex size-7 items-center justify-center rounded-md border border-border-strong text-fg opacity-0 transition group-focus-within:opacity-100 group-hover:opacity-100 hover:border-accent hover:text-accent focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
               >
                 <Maximize2 className="size-3.5" />
               </button>
 
               {/* Format plate tag */}
-              <span className="pointer-events-none absolute bottom-2 left-2 rounded bg-black/55 px-1.5 py-0.5 font-mono text-[10px] font-medium tracking-wider text-white/95 backdrop-blur-xs">
+              <span className="pointer-events-none absolute bottom-2 left-2 rounded bg-black/60 px-1.5 py-0.5 font-mono text-[10px] font-medium tracking-wider text-white backdrop-blur-xs">
                 {formatShortMime(asset.mimeType)}
               </span>
             </div>
@@ -386,7 +398,7 @@ export function AssetCanvas({
                 <button
                   type="button"
                   onClick={() => onSelect(asset, { openInspector: true })}
-                  className={`block max-w-full truncate text-left text-[13px] leading-snug font-medium transition ${
+                  className={`block max-w-full truncate text-left text-[13px] leading-snug font-medium transition focus-visible:underline focus-visible:outline-none ${
                     selected ? "text-accent" : "text-fg hover:text-accent"
                   }`}
                   title={asset.displayName}
@@ -394,7 +406,8 @@ export function AssetCanvas({
                   {asset.displayName}
                 </button>
                 <p className="mt-0.5 truncate font-mono text-[11px] text-subtle tabular-nums">
-                  {formatBytes(asset.sizeBytes)} · {formatRelativeDate(asset.createdAt)}
+                  {formatBytes(asset.sizeBytes)} ·{" "}
+                  {formatRelativeDate(asset.createdAt)}
                 </p>
               </div>
 

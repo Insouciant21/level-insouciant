@@ -36,7 +36,7 @@ export function ConfirmDialog({
       <AlertDialog.Portal>
         <AlertDialog.Backdrop className="fixed inset-0 z-[70] bg-black/45 backdrop-blur-xs transition-opacity duration-150 data-[ending-style]:opacity-0 data-[starting-style]:opacity-0" />
         <AlertDialog.Viewport className="fixed inset-0 z-[71] flex items-center justify-center p-4">
-          <AlertDialog.Popup className="studio-dialog w-full max-w-md rounded-2xl border border-border-strong p-5 text-fg transition-all duration-150 outline-none data-[ending-style]:scale-95 data-[ending-style]:opacity-0 data-[starting-style]:scale-95 data-[starting-style]:opacity-0">
+          <AlertDialog.Popup className="studio-dialog max-h-[90dvh] w-full max-w-md overflow-y-auto rounded-2xl border border-border-strong p-5 text-fg transition-all duration-150 outline-none data-[ending-style]:scale-95 data-[ending-style]:opacity-0 data-[starting-style]:scale-95 data-[starting-style]:opacity-0">
             <div className="flex items-start gap-3">
               <div
                 className={`mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-xl ${
@@ -65,7 +65,7 @@ export function ConfirmDialog({
             <div className="mt-5 flex items-center justify-end gap-2">
               <AlertDialog.Close
                 disabled={busy}
-                className="inline-flex h-9 items-center justify-center rounded-lg border border-border-strong bg-surface px-3.5 text-[13px] font-medium text-fg transition hover:bg-surface-subtle disabled:cursor-not-allowed disabled:opacity-50"
+                className="inline-flex h-9 items-center justify-center rounded-lg border border-border-strong bg-surface px-3.5 text-[13px] font-medium text-fg transition hover:bg-surface-subtle focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {cancelLabel}
               </AlertDialog.Close>
@@ -73,9 +73,9 @@ export function ConfirmDialog({
                 type="button"
                 disabled={busy}
                 onClick={() => void onConfirm()}
-                className={`inline-flex h-9 items-center justify-center gap-1.5 rounded-lg px-4 text-[13px] font-medium transition disabled:cursor-not-allowed disabled:opacity-60 ${
+                className={`inline-flex h-9 items-center justify-center gap-1.5 rounded-lg px-4 text-[13px] font-medium transition focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-60 ${
                   tone === "danger"
-                    ? "bg-danger text-white hover:opacity-90"
+                    ? "bg-danger text-danger-fg hover:opacity-90"
                     : "bg-primary-bg text-primary-fg hover:bg-primary-hover"
                 }`}
               >

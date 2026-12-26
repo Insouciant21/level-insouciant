@@ -22,6 +22,7 @@ export type UploadQueueItem = {
   status: "pending" | "uploading" | "success" | "error"
   error?: string
   asset?: MediaAssetDto
+  assetRemoved?: "trashed" | "purged"
 }
 
 export function GlobalDropOverlay({ visible }: { visible: boolean }) {
@@ -55,7 +56,6 @@ export function EmptyLightTableDropzone({
   return (
     <div className="flex min-h-[56vh] items-center justify-center p-6">
       <div className="relative flex w-full max-w-lg flex-col items-center rounded-2xl border border-dashed border-border-strong bg-surface/65 px-8 py-14 text-center">
-        {/* Optical viewfinder corner marks */}
         <span
           aria-hidden="true"
           className="pointer-events-none absolute top-3 left-3 size-4 border-t-2 border-l-2 border-accent/60"
@@ -91,7 +91,7 @@ export function EmptyLightTableDropzone({
         <button
           type="button"
           onClick={onPickFiles}
-          className="mt-6 inline-flex h-10 items-center gap-2 rounded-lg bg-primary-bg px-5 text-[13px] font-medium text-primary-fg transition hover:bg-primary-hover"
+          className="mt-6 inline-flex h-10 items-center gap-2 rounded-lg bg-primary-bg px-5 text-[13px] font-medium text-primary-fg transition hover:bg-primary-hover focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
         >
           <Upload className="size-4" />
           选择图片上传
@@ -107,18 +107,22 @@ export function EmptyLightTableDropzone({
 
 export function UploadQueueHud({
   items,
+  inspectorOffset = false,
   onRetry,
   onDismissItem,
   onClearFinished,
   onSelectAsset,
   onCopied,
+  onCopyError,
 }: {
   items: UploadQueueItem[]
+  inspectorOffset?: boolean
   onRetry: (item: UploadQueueItem) => void
   onDismissItem: (id: string) => void
   onClearFinished: () => void
   onSelectAsset?: (asset: MediaAssetDto) => void
   onCopied: (label: string) => void
+  onCopyError: () => void
 }) {
   const [collapsed, setCollapsed] = useState(false)
   const [copiedId, setCopiedId] = useState<string | null>(null)
@@ -144,20 +148,27 @@ export function UploadQueueHud({
     if (ok) {
       setCopiedId(item.id)
       onCopied("图片 URL")
-      setTimeout(() => setCopiedId((curr) => (curr === item.id ? null : curr)), 1600)
+      setTimeout(
+        () => setCopiedId((curr) => (curr === item.id ? null : curr)),
+        1600
+      )
+    } else {
+      onCopyError()
     }
   }
 
   return (
     <aside
       aria-label="上传队列"
-      className="studio-glass-strong fixed right-4 bottom-4 z-50 w-[min(calc(100vw-2rem),23rem)] overflow-hidden rounded-2xl border border-border-strong text-fg"
+      className={`studio-glass-strong fixed right-4 bottom-4 z-40 w-[min(calc(100vw-2rem),23rem)] overflow-hidden rounded-2xl border border-border-strong text-fg transition-[right] duration-200 ${
+        inspectorOffset ? "xl:right-[21rem]" : ""
+      }`}
     >
       <div className="flex items-center justify-between gap-2 px-3.5 py-2.5">
         <button
           type="button"
           onClick={() => setCollapsed((v) => !v)}
-          className="flex min-w-0 flex-1 items-center gap-2 text-left"
+          className="flex min-w-0 flex-1 items-center gap-2 text-left focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
         >
           {active > 0 ? (
             <LoaderCircle className="size-4 shrink-0 animate-spin text-accent" />
@@ -176,7 +187,7 @@ export function UploadQueueHud({
             <button
               type="button"
               onClick={onClearFinished}
-              className="rounded-md px-2 py-1 text-[11px] font-medium text-muted transition hover:bg-surface-subtle hover:text-fg"
+              className="rounded-md px-2 py-1 text-[11px] font-medium text-muted transition hover:bg-surface-subtle hover:text-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
             >
               清空已完成
             </button>
@@ -185,7 +196,7 @@ export function UploadQueueHud({
             type="button"
             onClick={() => setCollapsed((v) => !v)}
             aria-label={collapsed ? "展开上传队列" : "收起上传队列"}
-            className="rounded-md p-1 text-muted transition hover:bg-surface-subtle hover:text-fg"
+            className="rounded-md p-1 text-muted transition hover:bg-surface-subtle hover:text-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
           >
             {collapsed ? (
               <ChevronUp className="size-3.5" />
@@ -199,7 +210,8 @@ export function UploadQueueHud({
       {!collapsed ? (
         <div className="max-h-72 divide-y divide-border overflow-y-auto border-t border-border">
           {items.map((item) => {
-            const canDismiss = item.status === "success" || item.status === "error"
+            const canDismiss =
+              item.status === "success" || item.status === "error"
             return (
               <div
                 key={item.id}
@@ -214,21 +226,24 @@ export function UploadQueueHud({
                 </div>
 
                 <div className="min-w-0 flex-1">
-                  {item.asset && onSelectAsset ? (
+                  {item.asset &&
+                  !item.assetRemoved &&
+                  item.asset.status === "ACTIVE" &&
+                  onSelectAsset ? (
                     <button
                       type="button"
                       onClick={() => onSelectAsset(item.asset!)}
-                      className="block max-w-full truncate text-left font-medium text-fg hover:text-accent"
-                      title={item.file.name}
+                      className="block max-w-full truncate text-left font-medium text-fg hover:text-accent focus-visible:underline focus-visible:outline-none"
+                      title={item.asset.displayName}
                     >
                       {item.asset.displayName}
                     </button>
                   ) : (
                     <p
                       className="truncate font-medium text-fg"
-                      title={item.file.name}
+                      title={item.asset?.displayName ?? item.file.name}
                     >
-                      {item.file.name}
+                      {item.asset?.displayName ?? item.file.name}
                     </p>
                   )}
                   <p className="mt-0.5 truncate text-[11px] text-muted tabular-nums">
@@ -238,22 +253,29 @@ export function UploadQueueHud({
                       : item.status === "uploading"
                         ? "直传 R2 中…"
                         : item.status === "success"
-                          ? "已完成"
+                          ? item.assetRemoved === "purged"
+                            ? "已彻底删除"
+                            : item.assetRemoved === "trashed"
+                              ? "已移入回收站"
+                              : "已完成"
                           : item.error || "上传失败"}
                   </p>
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1">
-                  {item.status === "uploading" ? (
+                  {item.status === "uploading" || item.status === "pending" ? (
                     <LoaderCircle className="size-3.5 animate-spin text-accent" />
                   ) : null}
 
-                  {item.status === "success" && item.asset ? (
+                  {item.status === "success" &&
+                  item.asset &&
+                  item.assetRemoved !== "purged" ? (
                     <button
                       type="button"
                       onClick={() => void handleCopy(item)}
                       title="复制图片 URL"
-                      className="inline-flex items-center gap-1 rounded-md border border-border-strong bg-surface px-2 py-1 text-[11px] font-medium text-fg transition hover:border-accent hover:text-accent"
+                      aria-label={`复制 ${item.asset.displayName} 图片 URL`}
+                      className="inline-flex items-center gap-1 rounded-md border border-border-strong bg-surface px-2 py-1 text-[11px] font-medium text-fg transition hover:border-accent hover:text-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
                     >
                       {copiedId === item.id ? (
                         <Check className="size-3 text-success" />
@@ -269,7 +291,7 @@ export function UploadQueueHud({
                       type="button"
                       onClick={() => onRetry(item)}
                       title="重试上传"
-                      className="inline-flex items-center gap-1 rounded-md border border-warning/40 bg-warning-soft px-2 py-1 text-[11px] font-medium text-warning transition hover:opacity-85"
+                      className="inline-flex items-center gap-1 rounded-md border border-warning/40 bg-warning-soft px-2 py-1 text-[11px] font-medium text-warning transition hover:opacity-85 focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
                     >
                       <RotateCcw className="size-3" />
                       重试
@@ -282,7 +304,7 @@ export function UploadQueueHud({
                       onClick={() => onDismissItem(item.id)}
                       title="移除此记录"
                       aria-label="移除上传记录"
-                      className="rounded-md p-1 text-subtle transition hover:bg-surface-subtle hover:text-fg"
+                      className="rounded-md p-1 text-subtle transition hover:bg-surface-subtle hover:text-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
                     >
                       <X className="size-3.5" />
                     </button>

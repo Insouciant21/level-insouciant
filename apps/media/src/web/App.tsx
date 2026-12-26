@@ -68,6 +68,21 @@ import {
   StudioToastProvider,
 } from "./components/StudioToast"
 import { TrashView } from "./components/TrashView"
+import {
+  EmptyLightTableDropzone,
+  GlobalDropOverlay,
+  UploadQueueHud,
+  type UploadQueueItem,
+} from "./components/UploadHud"
+import {
+  formatMediaError,
+  hasActiveModalOrMenu,
+  isEditableElement,
+  useMediaQuery,
+  useStudioTheme,
+  type PreviewBackdrop,
+  type ThemePreference,
+} from "./utils"
 
 const AssetLightbox = lazy(() =>
   import("./components/AssetLightbox").then((m) => ({
@@ -80,19 +95,6 @@ const GuidesPanel = lazy(() =>
 const TokenPanel = lazy(() =>
   import("./components/TokenPanel").then((m) => ({ default: m.TokenPanel }))
 )
-import {
-  EmptyLightTableDropzone,
-  GlobalDropOverlay,
-  UploadQueueHud,
-  type UploadQueueItem,
-} from "./components/UploadHud"
-import {
-  formatMediaError,
-  isEditableElement,
-  useStudioTheme,
-  type PreviewBackdrop,
-  type ThemePreference,
-} from "./utils"
 
 type TabKey = "library" | "trash" | "tokens" | "guides"
 
@@ -109,6 +111,22 @@ const NAV_ITEMS: Array<{
   { key: "tokens", label: "API Tokens", icon: KeyRound },
   { key: "guides", label: "接入指南", icon: BookOpen },
 ]
+
+function applyAssetUpdateToQueue(
+  queue: UploadQueueItem[],
+  incoming: MediaAssetDto,
+  nextRemoved: "trashed" | "purged" | undefined
+): UploadQueueItem[] {
+  return queue.map((row) => {
+    if (row.asset?.id !== incoming.id) return row
+    if (row.assetRemoved === "purged") return row
+    if (incoming.version < row.asset.version) return row
+    if (nextRemoved === "purged") {
+      return { ...row, asset: undefined, assetRemoved: "purged" }
+    }
+    return { ...row, asset: incoming, assetRemoved: nextRemoved }
+  })
+}
 
 function StudioBrandMark({ compact = false }: { compact?: boolean }) {
   return (
@@ -150,6 +168,7 @@ function ThemeTriToggle({
     { key: "system", label: "跟随系统", icon: Monitor },
     { key: "dark", label: "深色", icon: Moon },
   ]
+  const buttonRefs = useRef<Array<HTMLButtonElement | null>>([])
 
   if (compact) {
     const idx = options.findIndex((opt) => opt.key === preference)
@@ -161,7 +180,7 @@ function ThemeTriToggle({
         onClick={() => onChange(next.key)}
         title={`当前主题：${options[idx >= 0 ? idx : 1]!.label}（点击切换）`}
         aria-label="切换主题"
-        className="inline-flex size-9 items-center justify-center rounded-lg border border-border bg-surface text-muted transition hover:border-border-strong hover:text-fg"
+        className="inline-flex size-9 items-center justify-center rounded-lg border border-border bg-surface text-muted transition hover:border-border-strong hover:text-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
       >
         <CurrentIcon className="size-4" />
       </button>
@@ -174,18 +193,36 @@ function ThemeTriToggle({
       aria-label="界面主题"
       className="grid grid-cols-3 gap-0.5 rounded-lg border border-border bg-surface p-0.5"
     >
-      {options.map((opt) => {
+      {options.map((opt, idx) => {
         const Icon = opt.icon
         const active = preference === opt.key
         return (
           <button
             key={opt.key}
+            ref={(el) => {
+              buttonRefs.current[idx] = el
+            }}
             type="button"
             role="radio"
             aria-checked={active}
+            aria-label={`主题：${opt.label}`}
+            tabIndex={active ? 0 : -1}
             onClick={() => onChange(opt.key)}
+            onKeyDown={(e) => {
+              if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+                e.preventDefault()
+                const nextIdx = (idx + 1) % options.length
+                onChange(options[nextIdx]!.key)
+                buttonRefs.current[nextIdx]?.focus()
+              } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+                e.preventDefault()
+                const prevIdx = (idx - 1 + options.length) % options.length
+                onChange(options[prevIdx]!.key)
+                buttonRefs.current[prevIdx]?.focus()
+              }
+            }}
             title={opt.label}
-            className={`inline-flex h-7 items-center justify-center gap-1 rounded-md text-[11px] font-medium transition ${
+            className={`inline-flex h-7 items-center justify-center gap-1 rounded-md text-[11px] font-medium transition focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none ${
               active
                 ? "bg-surface-subtle text-fg ring-1 ring-border-strong"
                 : "text-muted hover:text-fg"
@@ -201,6 +238,8 @@ function ThemeTriToggle({
 
 function StudioApp() {
   const { preference: themePref, setPreference: setThemePref } = useStudioTheme()
+  const isMdUp = useMediaQuery("(min-width: 48rem)")
+  const isXlUp = useMediaQuery("(min-width: 80rem)")
 
   const [me, setMe] = useState<AdminMeResponse | null>(null)
   const [authError, setAuthError] = useState<string | null>(null)
@@ -227,23 +266,27 @@ function StudioApp() {
   const [totalPages, setTotalPages] = useState(1)
   const [loading, setLoading] = useState(false)
 
-  // Selection, lightbox & purge confirm
+  // Selection, pinned uploaded asset fallback, lightbox & purge confirm
   const [selectedId, setSelectedId] = useState<string | null>(null)
+  const selectedIdRef = useRef<string | null>(selectedId)
+  selectedIdRef.current = selectedId
+  const [pinnedAsset, setPinnedAsset] = useState<MediaAssetDto | null>(null)
   const [lightboxId, setLightboxId] = useState<string | null>(null)
   const [purgeTarget, setPurgeTarget] = useState<MediaAssetDto | null>(null)
   const [purging, setPurging] = useState(false)
 
   // Persistent upload queue + global drag-and-drop
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const searchInputRef = useRef<HTMLInputElement>(null)
+  const desktopSearchRef = useRef<HTMLInputElement>(null)
+  const mobileSearchRef = useRef<HTMLInputElement>(null)
   const schedulerRef = useRef(createUploadScheduler())
   const [uploadQueue, setUploadQueue] = useState<UploadQueueItem[]>([])
   const uploadQueueRef = useRef<UploadQueueItem[]>([])
   uploadQueueRef.current = uploadQueue
+  const activeUploadIdsRef = useRef(new Set<string>())
+  const batchOutcomeRef = useRef(new Map<string, "success" | "error">())
   const [draggingFiles, setDraggingFiles] = useState(false)
   const dragDepthRef = useRef(0)
-  const inFlightUploadsRef = useRef(0)
-  const refreshAfterBatchRef = useRef(false)
 
   const effectiveQuery =
     tab === "library" || tab === "trash" ? debouncedQuery : ""
@@ -252,6 +295,15 @@ function StudioApp() {
   const abortControllerRef = useRef<AbortController | null>(null)
   const activeTabRef = useRef<TabKey>(tab)
   activeTabRef.current = tab
+
+  // Automatically release mobile modal drawers when crossing desktop breakpoints
+  useEffect(() => {
+    if (isMdUp) setMobileNavOpen(false)
+  }, [isMdUp])
+
+  useEffect(() => {
+    if (isXlUp) setMobileInspectorOpen(false)
+  }, [isXlUp])
 
   useEffect(() => {
     void fetchMe()
@@ -316,9 +368,20 @@ function StudioApp() {
           { signal: controller.signal }
         )
         if (reqId !== requestIdRef.current) return
+
+        // If current page became out-of-range after deletions, step back to last valid page
+        const clampedTotalPages = Math.max(1, res.totalPages)
+        if (page > clampedTotalPages) {
+          setTotal(res.total)
+          setTotalPages(clampedTotalPages)
+          setLoadedViewKey(null)
+          setPage(clampedTotalPages)
+          return
+        }
+
         setItems(res.items)
         setTotal(res.total)
-        setTotalPages(res.totalPages)
+        setTotalPages(clampedTotalPages)
         setLoadedViewKey(viewKey)
       } catch (err) {
         if (controller.signal.aborted || reqId !== requestIdRef.current) return
@@ -357,14 +420,25 @@ function StudioApp() {
   const visibleTotal = viewMatchesLoaded ? total : 0
   const visibleTotalPages = viewMatchesLoaded ? totalPages : 1
 
-  // Keep selectedId in sync with visible items
-  const selectedAsset = useMemo(
+  // Keep selectedAsset resolved from current visible list, falling back to pinned uploaded asset
+  const selectedFromList = useMemo(
     () =>
       selectedId
         ? (visibleItems.find((item) => item.id === selectedId) ?? null)
         : null,
     [selectedId, visibleItems]
   )
+  const selectedAsset =
+    selectedFromList ??
+    (pinnedAsset && pinnedAsset.id === selectedId && tab === "library"
+      ? pinnedAsset
+      : null)
+
+  useEffect(() => {
+    if (selectedFromList && pinnedAsset && selectedFromList.id === pinnedAsset.id) {
+      setPinnedAsset(null)
+    }
+  }, [pinnedAsset, selectedFromList])
 
   useEffect(() => {
     if (selectedId && viewMatchesLoaded && !selectedAsset) {
@@ -373,9 +447,20 @@ function StudioApp() {
     }
   }, [selectedAsset, selectedId, viewMatchesLoaded])
 
-  // Upload queue execution with batched library refresh
+  // Upload queue execution with synchronous deduplication & batched refresh
   const startUploadItem = useCallback((item: UploadQueueItem) => {
-    inFlightUploadsRef.current += 1
+    if (activeUploadIdsRef.current.has(item.id)) return
+    activeUploadIdsRef.current.add(item.id)
+
+    // Immediately transition out of error state before waiting on concurrency slot
+    setUploadQueue((curr) =>
+      curr.map((row) =>
+        row.id === item.id
+          ? { ...row, status: "pending", error: undefined }
+          : row
+      )
+    )
+
     void schedulerRef.current.schedule(item.file.size, async () => {
       setUploadQueue((curr) =>
         curr.map((row) =>
@@ -386,13 +471,16 @@ function StudioApp() {
       )
       try {
         const asset = await uploadAdminFile(item.file)
-        refreshAfterBatchRef.current = true
+        batchOutcomeRef.current.set(item.id, "success")
         setUploadQueue((curr) =>
           curr.map((row) =>
-            row.id === item.id ? { ...row, status: "success", asset } : row
+            row.id === item.id
+              ? { ...row, status: "success", asset, assetRemoved: undefined }
+              : row
           )
         )
       } catch (err) {
+        batchOutcomeRef.current.set(item.id, "error")
         const msg = formatMediaError(err, "上传失败")
         setUploadQueue((curr) =>
           curr.map((row) =>
@@ -400,11 +488,36 @@ function StudioApp() {
           )
         )
       } finally {
-        inFlightUploadsRef.current = Math.max(0, inFlightUploadsRef.current - 1)
-        if (inFlightUploadsRef.current === 0 && refreshAfterBatchRef.current) {
-          refreshAfterBatchRef.current = false
-          pushStudioToast({ title: "上传队列已完成", tone: "success" })
-          if (activeTabRef.current === "library") {
+        activeUploadIdsRef.current.delete(item.id)
+        if (activeUploadIdsRef.current.size === 0) {
+          let success = 0
+          let error = 0
+          for (const outcome of batchOutcomeRef.current.values()) {
+            if (outcome === "success") success += 1
+            else error += 1
+          }
+          batchOutcomeRef.current.clear()
+
+          if (success > 0 && error === 0) {
+            pushStudioToast({
+              title: `已上传 ${success} 张图片`,
+              tone: "success",
+            })
+          } else if (success > 0 && error > 0) {
+            pushStudioToast({
+              title: `上传队列结束：${success} 成功 / ${error} 失败`,
+              description: "可在右下角队列中对失败项点击重试。",
+              tone: "info",
+            })
+          } else if (error > 0) {
+            pushStudioToast({
+              title: `${error} 张图片上传失败`,
+              description: "请检查右下角上传队列错误原因或重试。",
+              tone: "error",
+            })
+          }
+
+          if (success > 0 && activeTabRef.current === "library") {
             void loadAssetsRef.current()
           }
         }
@@ -442,25 +555,20 @@ function StudioApp() {
   )
 
   function handleDismissUploadItem(id: string) {
-    setUploadQueue((curr) => {
-      const target = curr.find((item) => item.id === id)
-      if (target) URL.revokeObjectURL(target.previewUrl)
-      return curr.filter((item) => item.id !== id)
-    })
+    if (activeUploadIdsRef.current.has(id)) return
+    const target = uploadQueueRef.current.find((item) => item.id === id)
+    if (target) URL.revokeObjectURL(target.previewUrl)
+    setUploadQueue((curr) => curr.filter((item) => item.id !== id))
   }
 
   function handleClearFinishedUploads() {
-    setUploadQueue((curr) => {
-      const kept: UploadQueueItem[] = []
-      for (const item of curr) {
-        if (item.status === "success") {
-          URL.revokeObjectURL(item.previewUrl)
-        } else {
-          kept.push(item)
-        }
-      }
-      return kept
-    })
+    const urlsToRevoke = uploadQueueRef.current
+      .filter((item) => item.status === "success")
+      .map((item) => item.previewUrl)
+    setUploadQueue((curr) => curr.filter((item) => item.status !== "success"))
+    for (const url of urlsToRevoke) {
+      URL.revokeObjectURL(url)
+    }
   }
 
   // Global drag-and-drop + global Ctrl/Cmd+V paste + `/` search focus
@@ -475,6 +583,7 @@ function StudioApp() {
     function onDragEnter(e: DragEvent) {
       if (!hasFiles(e.dataTransfer)) return
       e.preventDefault()
+      if (hasActiveModalOrMenu()) return
       dragDepthRef.current += 1
       setDraggingFiles(true)
     }
@@ -497,12 +606,18 @@ function StudioApp() {
       e.preventDefault()
       dragDepthRef.current = 0
       setDraggingFiles(false)
+      if (hasActiveModalOrMenu()) return
       const files = e.dataTransfer ? Array.from(e.dataTransfer.files) : []
       enqueueFiles(files)
     }
 
     function onPaste(e: ClipboardEvent) {
-      if (isEditableElement(e.target) || isEditableElement(document.activeElement)) {
+      if (
+        e.defaultPrevented ||
+        hasActiveModalOrMenu() ||
+        isEditableElement(e.target) ||
+        isEditableElement(document.activeElement)
+      ) {
         return
       }
       const files = e.clipboardData ? Array.from(e.clipboardData.files) : []
@@ -514,14 +629,21 @@ function StudioApp() {
     function onKeyDown(e: KeyboardEvent) {
       if (
         e.key === "/" &&
+        !e.defaultPrevented &&
+        !e.isComposing &&
         !e.ctrlKey &&
         !e.metaKey &&
         !e.altKey &&
+        !hasActiveModalOrMenu() &&
         !isEditableElement(e.target)
       ) {
         if (activeTabRef.current === "library" || activeTabRef.current === "trash") {
           e.preventDefault()
-          searchInputRef.current?.focus()
+          const targetInput =
+            desktopSearchRef.current && desktopSearchRef.current.offsetParent !== null
+              ? desktopSearchRef.current
+              : mobileSearchRef.current
+          targetInput?.focus()
         }
       }
     }
@@ -552,9 +674,10 @@ function StudioApp() {
     asset: MediaAssetDto,
     options?: { openInspector?: boolean }
   ) {
+    setPinnedAsset(null)
     setSelectedId(asset.id)
     if (options?.openInspector) {
-      if (window.innerWidth < 1280) {
+      if (!isXlUp) {
         setMobileInspectorOpen(true)
       } else if (!showInspector) {
         setShowInspector(true)
@@ -567,10 +690,29 @@ function StudioApp() {
     nextName: string
   ): Promise<boolean> {
     try {
-      await renameAdminAsset(asset.id, nextName)
+      const updated = await renameAdminAsset(asset.id, nextName)
+      setItems((curr) =>
+        curr.map((row) =>
+          row.id === updated.id && updated.version >= row.version
+            ? updated
+            : row
+        )
+      )
+      setPinnedAsset((curr) =>
+        curr && curr.id === updated.id && updated.version >= curr.version
+          ? updated
+          : curr
+      )
+      setUploadQueue((curr) =>
+        applyAssetUpdateToQueue(
+          curr,
+          updated,
+          updated.status === "TRASHED" ? "trashed" : undefined
+        )
+      )
       pushStudioToast({ title: "已更新显示名称", tone: "success" })
       if (activeTabRef.current === "library" || activeTabRef.current === "trash") {
-        void loadAssetsRef.current()
+        void loadAssetsRef.current({ invalidateOnError: true })
       }
       return true
     } catch (err) {
@@ -583,46 +725,65 @@ function StudioApp() {
     }
   }
 
-  async function handleRestore(asset: MediaAssetDto) {
+  async function handleRestore(asset: MediaAssetDto): Promise<boolean> {
     try {
-      await restoreAdminAsset(asset.id)
+      const restored = await restoreAdminAsset(asset.id)
+      if (activeTabRef.current === "trash") {
+        setItems((curr) => curr.filter((row) => row.id !== asset.id))
+        setTotal((curr) => Math.max(0, curr - 1))
+      }
+      setUploadQueue((curr) =>
+        applyAssetUpdateToQueue(curr, restored, undefined)
+      )
       pushStudioToast({
         title: `已恢复「${asset.displayName}」`,
         tone: "success",
       })
       if (activeTabRef.current === "library" || activeTabRef.current === "trash") {
-        void loadAssetsRef.current()
+        void loadAssetsRef.current({ invalidateOnError: true })
       }
+      return true
     } catch (err) {
       pushStudioToast({
         title: "恢复失败",
         description: formatMediaError(err),
         tone: "error",
       })
+      return false
     }
   }
 
-  async function handleTrash(asset: MediaAssetDto) {
+  async function handleTrash(asset: MediaAssetDto): Promise<boolean> {
     try {
-      await trashAdminAsset(asset.id)
+      const trashed = await trashAdminAsset(asset.id)
+      if (activeTabRef.current === "library") {
+        setItems((curr) => curr.filter((row) => row.id !== asset.id))
+        setTotal((curr) => Math.max(0, curr - 1))
+        setPinnedAsset((curr) => (curr && curr.id === asset.id ? null : curr))
+      }
+      setUploadQueue((curr) =>
+        applyAssetUpdateToQueue(curr, trashed, "trashed")
+      )
       pushStudioToast({
         title: `已移入回收站「${asset.displayName}」`,
         description: "原图直链仍可访问，可随时撤销或恢复。",
         tone: "info",
         actionLabel: "撤销",
         onAction: () => {
-          void handleRestore(asset)
+          void handleRestore(trashed)
         },
       })
       if (activeTabRef.current === "library" || activeTabRef.current === "trash") {
-        void loadAssetsRef.current()
+        void loadAssetsRef.current({ invalidateOnError: true })
       }
+      return true
     } catch (err) {
       pushStudioToast({
         title: "移入回收站失败",
         description: formatMediaError(err),
         tone: "error",
       })
+      return false
     }
   }
 
@@ -631,10 +792,21 @@ function StudioApp() {
     setPurging(true)
     try {
       await purgeAdminAsset(purgeTarget.id, purgeTarget.version)
+      const purgedId = purgeTarget.id
       const purgedName = purgeTarget.displayName
       setPurgeTarget(null)
-      if (selectedId === purgeTarget.id) {
+      setItems((curr) => curr.filter((row) => row.id !== purgedId))
+      setTotal((curr) => Math.max(0, curr - 1))
+      setUploadQueue((curr) =>
+        curr.map((row) =>
+          row.asset?.id === purgedId
+            ? { ...row, asset: undefined, assetRemoved: "purged" }
+            : row
+        )
+      )
+      if (selectedIdRef.current === purgedId) {
         setSelectedId(null)
+        setPinnedAsset(null)
         setMobileInspectorOpen(false)
       }
       pushStudioToast({
@@ -642,7 +814,7 @@ function StudioApp() {
         tone: "success",
       })
       if (activeTabRef.current === "library" || activeTabRef.current === "trash") {
-        void loadAssetsRef.current()
+        void loadAssetsRef.current({ invalidateOnError: true })
       }
     } catch (err) {
       pushStudioToast({
@@ -661,8 +833,11 @@ function StudioApp() {
 
   function switchTab(next: TabKey) {
     setTab(next)
+    setSearchInput("")
+    setDebouncedQuery("")
     setPage(1)
     setSelectedId(null)
+    setPinnedAsset(null)
     setLightboxId(null)
     setMobileInspectorOpen(false)
     setMobileNavOpen(false)
@@ -699,6 +874,7 @@ function StudioApp() {
   const cdnHost = me.publicBaseUrl.replace(/^https?:\/\//, "")
   const showAssetWorkbench = tab === "library" || tab === "trash"
   const activeNav = NAV_ITEMS.find((item) => item.key === tab) ?? NAV_ITEMS[0]!
+  const inspectorActive = isXlUp ? showInspector : mobileInspectorOpen
 
   const sidebarNavContent = (compact: boolean) => (
     <div className="flex h-full flex-col">
@@ -721,7 +897,7 @@ function StudioApp() {
               onClick={() => switchTab(item.key)}
               title={compact ? item.label : undefined}
               aria-current={active ? "page" : undefined}
-              className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px] font-medium transition ${
+              className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px] font-medium transition focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none ${
                 compact ? "justify-center" : ""
               } ${
                 active
@@ -748,7 +924,10 @@ function StudioApp() {
         {!compact ? (
           <div className="rounded-xl border border-border bg-surface/75 px-3 py-2.5 text-[11px]">
             <div className="flex items-center justify-between gap-2">
-              <span className="truncate font-mono text-fg" title={me.publicBaseUrl}>
+              <span
+                className="truncate font-mono text-fg"
+                title={me.publicBaseUrl}
+              >
                 {cdnHost}
               </span>
               <span className="size-1.5 shrink-0 rounded-full bg-success" />
@@ -783,21 +962,27 @@ function StudioApp() {
         {sidebarNavContent(sidebarCollapsed)}
       </aside>
 
-      {/* Mobile navigation drawer */}
-      <Drawer.Root open={mobileNavOpen} onOpenChange={setMobileNavOpen}>
-        <Drawer.Portal>
-          <Drawer.Backdrop className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs transition-opacity duration-150 data-[ending-style]:opacity-0 data-[starting-style]:opacity-0 md:hidden" />
-          <Drawer.Viewport className="fixed inset-0 z-50 flex justify-start md:hidden">
-            <Drawer.Popup className="studio-dialog h-full w-64 border-r border-border-strong bg-rail">
-              <Drawer.Title className="sr-only">站点导航</Drawer.Title>
-              <Drawer.Description className="sr-only">
-                切换媒体库、回收站、API Tokens 与接入指南
-              </Drawer.Description>
-              {sidebarNavContent(false)}
-            </Drawer.Popup>
-          </Drawer.Viewport>
-        </Drawer.Portal>
-      </Drawer.Root>
+      {/* Mobile navigation drawer — unmounted on desktop so modal lock never leaks across breakpoints */}
+      {!isMdUp ? (
+        <Drawer.Root
+          open={mobileNavOpen}
+          swipeDirection="left"
+          onOpenChange={setMobileNavOpen}
+        >
+          <Drawer.Portal>
+            <Drawer.Backdrop className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs transition-opacity duration-150 data-[ending-style]:opacity-0 data-[starting-style]:opacity-0" />
+            <Drawer.Viewport className="fixed inset-0 z-50 flex justify-start">
+              <Drawer.Popup className="studio-dialog h-full w-64 border-r border-border-strong bg-rail">
+                <Drawer.Title className="sr-only">站点导航</Drawer.Title>
+                <Drawer.Description className="sr-only">
+                  切换媒体库、回收站、API Tokens 与接入指南
+                </Drawer.Description>
+                {sidebarNavContent(false)}
+              </Drawer.Popup>
+            </Drawer.Viewport>
+          </Drawer.Portal>
+        </Drawer.Root>
+      ) : null}
 
       {/* Main studio area: Top bar + Center canvas (+ optional Right Inspector) */}
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
@@ -808,7 +993,7 @@ function StudioApp() {
               type="button"
               onClick={() => setMobileNavOpen(true)}
               aria-label="打开导航菜单"
-              className="inline-flex size-8 items-center justify-center rounded-lg text-muted transition hover:bg-surface-subtle hover:text-fg md:hidden"
+              className="inline-flex size-8 items-center justify-center rounded-lg text-muted transition hover:bg-surface-subtle hover:text-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none md:hidden"
             >
               <MenuIcon className="size-4.5" />
             </button>
@@ -818,7 +1003,7 @@ function StudioApp() {
               onClick={() => setSidebarCollapsed((v) => !v)}
               aria-label={sidebarCollapsed ? "展开侧栏" : "折叠侧栏"}
               title={sidebarCollapsed ? "展开侧栏" : "折叠侧栏"}
-              className="hidden size-8 items-center justify-center rounded-lg text-muted transition hover:bg-surface-subtle hover:text-fg md:inline-flex"
+              className="hidden size-8 items-center justify-center rounded-lg text-muted transition hover:bg-surface-subtle hover:text-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none md:inline-flex"
             >
               {sidebarCollapsed ? (
                 <PanelLeftOpen className="size-4" />
@@ -845,12 +1030,12 @@ function StudioApp() {
             ) : null}
           </div>
 
-          {/* Center search bar (Library & Trash) */}
+          {/* Center search bar (Desktop) */}
           {showAssetWorkbench ? (
             <div className="relative hidden max-w-sm flex-1 sm:block">
               <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-subtle" />
               <input
-                ref={searchInputRef}
+                ref={desktopSearchRef}
                 value={searchInput}
                 onChange={(e) => setSearchInput(e.target.value)}
                 placeholder={
@@ -886,7 +1071,7 @@ function StudioApp() {
                     onClick={() => setViewMode("grid")}
                     title="光台画廊网格"
                     aria-label="网格视图"
-                    className={`inline-flex size-7 items-center justify-center rounded-md transition ${
+                    className={`inline-flex size-7 items-center justify-center rounded-md transition focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none ${
                       viewMode === "grid"
                         ? "bg-surface-subtle text-fg ring-1 ring-border-strong"
                         : "text-muted hover:text-fg"
@@ -899,7 +1084,7 @@ function StudioApp() {
                     onClick={() => setViewMode("list")}
                     title="紧凑列表"
                     aria-label="列表视图"
-                    className={`inline-flex size-7 items-center justify-center rounded-md transition ${
+                    className={`inline-flex size-7 items-center justify-center rounded-md transition focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none ${
                       viewMode === "list"
                         ? "bg-surface-subtle text-fg ring-1 ring-border-strong"
                         : "text-muted hover:text-fg"
@@ -929,7 +1114,7 @@ function StudioApp() {
                           : "标准"
                     }（点击切换）`}
                     aria-label="切换网格密度"
-                    className="hidden size-8 items-center justify-center rounded-lg border border-border bg-surface text-muted transition hover:border-border-strong hover:text-fg lg:inline-flex"
+                    className="hidden size-8 items-center justify-center rounded-lg border border-border bg-surface text-muted transition hover:border-border-strong hover:text-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none lg:inline-flex"
                   >
                     {density === "compact" ? (
                       <Grid3x3 className="size-3.5" />
@@ -944,7 +1129,7 @@ function StudioApp() {
                   onClick={() => setShowFilmstrip((v) => !v)}
                   title={showFilmstrip ? "隐藏底部胶片条" : "显示底部胶片条"}
                   aria-label="切换底部胶片条"
-                  className={`hidden size-8 items-center justify-center rounded-lg border transition lg:inline-flex ${
+                  className={`hidden size-8 items-center justify-center rounded-lg border transition focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none lg:inline-flex ${
                     showFilmstrip
                       ? "border-accent/40 bg-accent-soft text-accent"
                       : "border-border bg-surface text-muted hover:text-fg"
@@ -962,7 +1147,7 @@ function StudioApp() {
                   onClick={() => void loadAssetsRef.current()}
                   title="刷新当前视图"
                   aria-label="刷新"
-                  className="inline-flex size-8 items-center justify-center rounded-lg border border-border bg-surface text-muted transition hover:border-border-strong hover:text-fg"
+                  className="inline-flex size-8 items-center justify-center rounded-lg border border-border bg-surface text-muted transition hover:border-border-strong hover:text-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
                 >
                   <RefreshCw
                     className={`size-3.5 ${loading ? "animate-spin" : ""}`}
@@ -972,7 +1157,7 @@ function StudioApp() {
                 <button
                   type="button"
                   onClick={() => {
-                    if (window.innerWidth < 1280) {
+                    if (!isXlUp) {
                       setMobileInspectorOpen((v) => !v)
                     } else {
                       setShowInspector((v) => !v)
@@ -980,8 +1165,9 @@ function StudioApp() {
                   }}
                   title="切换右侧检视面板"
                   aria-label="切换检视面板"
-                  className={`inline-flex size-8 items-center justify-center rounded-lg border transition ${
-                    showInspector
+                  aria-pressed={inspectorActive}
+                  className={`inline-flex size-8 items-center justify-center rounded-lg border transition focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none ${
+                    inspectorActive
                       ? "border-accent/40 bg-accent-soft text-accent"
                       : "border-border bg-surface text-muted hover:text-fg"
                   }`}
@@ -994,7 +1180,7 @@ function StudioApp() {
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary-bg px-3 text-xs font-medium text-primary-fg transition hover:bg-primary-hover"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary-bg px-3 text-xs font-medium text-primary-fg transition hover:bg-primary-hover focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
             >
               <Upload className="size-3.5" />
               <span>上传</span>
@@ -1008,6 +1194,7 @@ function StudioApp() {
             <div className="relative">
               <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-subtle" />
               <input
+                ref={mobileSearchRef}
                 value={searchInput}
                 onChange={(e) => setSearchInput(e.target.value)}
                 placeholder={
@@ -1044,7 +1231,7 @@ function StudioApp() {
                       <button
                         type="button"
                         onClick={() => void loadAssetsRef.current()}
-                        className="mt-3 rounded-lg border border-danger/40 px-3.5 py-1.5 font-medium hover:bg-danger hover:text-white"
+                        className="mt-3 rounded-lg border border-danger/40 px-3.5 py-1.5 font-medium hover:bg-danger hover:text-danger-fg"
                       >
                         重试加载
                       </button>
@@ -1060,7 +1247,7 @@ function StudioApp() {
                           <button
                             type="button"
                             onClick={() => setSearchInput("")}
-                            className="mt-3 rounded-lg border border-border-strong bg-surface px-3 py-1.5 text-xs font-medium text-fg hover:border-accent hover:text-accent"
+                            className="mt-3 rounded-lg border border-border-strong bg-surface px-3 py-1.5 text-xs font-medium text-fg hover:border-accent hover:text-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
                           >
                             清除搜索条件
                           </button>
@@ -1079,6 +1266,7 @@ function StudioApp() {
                           density={density}
                           onSelect={handleSelectAsset}
                           onOpenLightbox={(asset) => {
+                            setPinnedAsset(null)
                             setSelectedId(asset.id)
                             setLightboxId(asset.id)
                           }}
@@ -1103,8 +1291,12 @@ function StudioApp() {
                           <FilmstripBar
                             items={visibleItems}
                             selectedId={selectedId}
-                            onSelect={(asset) => setSelectedId(asset.id)}
+                            onSelect={(asset) => {
+                              setPinnedAsset(null)
+                              setSelectedId(asset.id)
+                            }}
                             onOpenLightbox={(asset) => {
+                              setPinnedAsset(null)
                               setSelectedId(asset.id)
                               setLightboxId(asset.id)
                             }}
@@ -1117,6 +1309,8 @@ function StudioApp() {
                       items={visibleItems}
                       selectedId={selectedId}
                       purgePolicy={me.purgePolicy}
+                      activeQuery={debouncedQuery}
+                      onClearQuery={() => setSearchInput("")}
                       onSelect={handleSelectAsset}
                       onRestore={(asset) => void handleRestore(asset)}
                       onRequestPurge={(asset) => setPurgeTarget(asset)}
@@ -1130,7 +1324,7 @@ function StudioApp() {
                         type="button"
                         disabled={page <= 1}
                         onClick={() => setPage((p) => Math.max(1, p - 1))}
-                        className="inline-flex h-8 items-center gap-1 rounded-lg border border-border-strong bg-surface px-3 font-medium text-fg transition hover:border-accent disabled:cursor-not-allowed disabled:opacity-40"
+                        className="inline-flex h-8 items-center gap-1 rounded-lg border border-border-strong bg-surface px-3 font-medium text-fg transition hover:border-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-40"
                       >
                         <ChevronLeft className="size-3.5" />
                         上一页
@@ -1144,7 +1338,7 @@ function StudioApp() {
                         onClick={() =>
                           setPage((p) => Math.min(visibleTotalPages, p + 1))
                         }
-                        className="inline-flex h-8 items-center gap-1 rounded-lg border border-border-strong bg-surface px-3 font-medium text-fg transition hover:border-accent disabled:cursor-not-allowed disabled:opacity-40"
+                        className="inline-flex h-8 items-center gap-1 rounded-lg border border-border-strong bg-surface px-3 font-medium text-fg transition hover:border-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-40"
                       >
                         下一页
                         <ChevronRight className="size-3.5" />
@@ -1196,8 +1390,12 @@ function StudioApp() {
                 onBackdropChange={setBackdrop}
                 onOpenLightbox={(asset) => setLightboxId(asset.id)}
                 onRename={handleRename}
-                onTrash={handleTrash}
-                onRestore={handleRestore}
+                onTrash={async (asset) => {
+                  await handleTrash(asset)
+                }}
+                onRestore={async (asset) => {
+                  await handleRestore(asset)
+                }}
                 onRequestPurge={(asset) => setPurgeTarget(asset)}
                 onCopySuccess={(label) =>
                   pushStudioToast({
@@ -1220,8 +1418,8 @@ function StudioApp() {
         </div>
       </div>
 
-      {/* Mobile/Tablet Inspector Drawer */}
-      {showAssetWorkbench ? (
+      {/* Mobile/Tablet Inspector Drawer — unmounted on xl+ so modal lock never leaks */}
+      {showAssetWorkbench && !isXlUp ? (
         <MobileInspectorDrawer
           open={mobileInspectorOpen}
           onOpenChange={setMobileInspectorOpen}
@@ -1236,12 +1434,16 @@ function StudioApp() {
           }}
           onRename={handleRename}
           onTrash={async (asset) => {
-            await handleTrash(asset)
-            setMobileInspectorOpen(false)
+            const ok = await handleTrash(asset)
+            if (ok && selectedIdRef.current === asset.id) {
+              setMobileInspectorOpen(false)
+            }
           }}
           onRestore={async (asset) => {
-            await handleRestore(asset)
-            setMobileInspectorOpen(false)
+            const ok = await handleRestore(asset)
+            if (ok && selectedIdRef.current === asset.id) {
+              setMobileInspectorOpen(false)
+            }
           }}
           onRequestPurge={(asset) => {
             setMobileInspectorOpen(false)
@@ -1268,7 +1470,13 @@ function StudioApp() {
       {lightboxId ? (
         <Suspense fallback={null}>
           <AssetLightbox
-            items={visibleItems.filter((item) => item.status !== "PURGE_FAILED")}
+            items={
+              pinnedAsset &&
+              pinnedAsset.id === lightboxId &&
+              !visibleItems.some((item) => item.id === pinnedAsset.id)
+                ? [pinnedAsset]
+                : visibleItems.filter((item) => item.status !== "PURGE_FAILED")
+            }
             assetId={lightboxId}
             backdrop={backdrop}
             onBackdropChange={setBackdrop}
@@ -1298,13 +1506,19 @@ function StudioApp() {
       <GlobalDropOverlay visible={draggingFiles} />
       <UploadQueueHud
         items={uploadQueue}
+        inspectorOffset={showAssetWorkbench && showInspector}
         onRetry={startUploadItem}
         onDismissItem={handleDismissUploadItem}
         onClearFinished={handleClearFinishedUploads}
         onSelectAsset={(asset) => {
+          if (asset.status !== "ACTIVE") return
           setTab("library")
+          setSearchInput("")
+          setDebouncedQuery("")
+          setPage(1)
+          setPinnedAsset(asset)
           setSelectedId(asset.id)
-          if (window.innerWidth < 1280) {
+          if (!isXlUp) {
             setMobileInspectorOpen(true)
           } else {
             setShowInspector(true)
@@ -1315,6 +1529,13 @@ function StudioApp() {
             title: `已复制 ${label}`,
             tone: "success",
             timeout: 1800,
+          })
+        }
+        onCopyError={() =>
+          pushStudioToast({
+            title: "剪贴板写入失败",
+            description: "可点击文件名在检视面板中手动复制直链。",
+            tone: "error",
           })
         }
       />
