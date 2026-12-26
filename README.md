@@ -14,18 +14,15 @@ Level Insouciant 是一个基于 Astro 和 PostgreSQL 的自托管小型博客 C
 - 自动生成 Sitemap、RSS、robots.txt 和 Open Graph 图片。
 - 用户注册与登录、个人资料、评论与回复、点赞和阅读统计。
 - 管理后台提供文章、评论、标签、媒体、统计和站点设置管理。
-- 媒体文件可存储在阿里云 OSS、腾讯云 COS 或 Cloudflare R2。
+- 媒体文件支持本地直连对象存储（阿里云 OSS、腾讯云 COS、Cloudflare R2），也支持接入独立图床服务（`apps/media`，基于 Cloudflare Workers + R2 + D1 + Access），具备受保护永久删除、文章引用清理与 CDN 精确缓存清除能力。
+- 配套 Studio Light-table 独立图床管理台、AI Agent MCP 端点、Typora CLI 脚本以及 PicGo 桌面版 / CLI 专属插件（`packages/picgo-plugin-moeblue-media`）。
 - 支持通过 Docker Compose 部署，并在 Web 服务启动前自动执行 Prisma 迁移。
 
 ## 技术栈
 
-- Astro 7 SSR + Node adapter、React 19、TypeScript
-- Tailwind CSS 4、Radix UI、Motion
-- Tiptap、CodeMirror、MDX
-- PostgreSQL、Prisma 7
-- Auth.js Core
-- Vitest、Testing Library、ESLint
-- pnpm 11、Docker Compose
+- **主站博客**：Astro 7 SSR + Node adapter、React 19、TypeScript、Tailwind CSS 4、Radix UI、Motion、Tiptap、CodeMirror、MDX、PostgreSQL、Prisma 7、Auth.js Core
+- **独立图床 (`apps/media`)**：Cloudflare Workers、R2、D1、Cloudflare Access、Hono、React 19、`@base-ui/react`、Tailwind CSS 4、`cf` CLI 1.4、`@cloudflare/vite-plugin` 2.2
+- **工具链与测试**：pnpm 11 Monorepo、Vitest、Testing Library、ESLint、Docker Compose
 
 ## 快速开始
 
@@ -69,7 +66,17 @@ pnpm dev
 
 ### 媒体存储
 
-设置 `MEDIA_STORAGE_PROVIDER` 为 `oss`、`cos` 或 `r2`，并填写对应的一组变量。未配置媒体存储时，博客和文章管理仍可运行，但后台上传图片会失败并显示配置提示。
+博客支持两种媒体后端模式（通过 `MEDIA_BACKEND` 切换）：
+
+1. **远程独立图床模式（推荐，`MEDIA_BACKEND="remote"`）**：对接仓库内 `apps/media`（Cloudflare Workers + R2 + D1 + Access），博客本地通过 `/api/v1/changes` 增量同步资产投影，并支持受保护永久删除（联动文章引用清理 + Cloudflare Zone CDN 精确缓存清除）。
+
+| 变量                  | 必需 | 说明                                                             |
+| --------------------- | ---- | ---------------------------------------------------------------- |
+| `MEDIA_BACKEND`       | 是   | 设为 `remote` 启用独立图床服务模式（默认为 `local`）。           |
+| `MEDIA_SERVICE_URL`   | 是   | 独立图床服务根地址，例如 `https://media.moeblue.top`。           |
+| `MEDIA_SERVICE_TOKEN` | 是   | 独立图床签发的博客服务端 Bearer Token。                          |
+
+2. **直连对象存储模式（默认，`MEDIA_BACKEND="local"`）**：设置 `MEDIA_STORAGE_PROVIDER` 为 `oss`、`cos` 或 `r2`，并填写对应的一组变量。未配置媒体存储时，博客和文章管理仍可运行，但后台上传图片会失败并显示配置提示。
 
 | 提供商        | 变量                                                                                                                   |
 | ------------- | ---------------------------------------------------------------------------------------------------------------------- |
@@ -78,6 +85,12 @@ pnpm dev
 | Cloudflare R2 | `R2_ACCOUNT_ID`、`R2_BUCKET`、`R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY`、`R2_PUBLIC_BASE_URL`；`R2_ENDPOINT` 可选。   |
 
 `*_PUBLIC_BASE_URL` 应指向能够公开读取文件的域名，末尾斜杠可省略。
+
+## 独立图床与生态（`apps/media` & `packages/`）
+
+- **独立图床管理台**：见 [apps/media/README.md](./apps/media/README.md)，提供 Studio Light-table 画廊与灯箱、全局拖拽/粘贴 50 MiB 会话直传、回收站、API Token 签发、MCP 端点与接入指南，使用 Cloudflare `cf` CLI 开发部署。
+- **PicGo 桌面版 / CLI 专属插件**：见 [packages/picgo-plugin-moeblue-media/README.md](./packages/picgo-plugin-moeblue-media/README.md)，零运行时依赖，支持 PicGo 桌面版 ≥ 2.3.1 / PicGo-Core ≥ 1.5.0（Node ≥ 16.9）的 50 MiB 会话直传与可选相册删图同步回收站。
+- **共享客户端包**：`packages/media-client/` 提供博客服务端、Worker 与 CLI 共用的类型定义、URL/文件校验与上传调度器。
 
 ## 初始管理员
 
@@ -125,19 +138,23 @@ slug: example-post
 
 ## 常用命令
 
-| 命令                              | 用途                                   |
-| --------------------------------- | -------------------------------------- |
-| `pnpm dev`                        | 启动开发服务器。                       |
-| `pnpm build`                      | 创建生产构建。                         |
-| `pnpm start`                      | 启动本机生产服务器。                   |
-| `pnpm test`                       | 运行 Vitest 测试。                     |
-| `pnpm lint`                       | 运行 ESLint。                          |
-| `pnpm typecheck`                  | 运行 TypeScript 类型检查。             |
-| `pnpm prisma generate`            | 生成 Prisma Client。                   |
-| `pnpm prisma migrate dev`         | 创建并应用开发迁移。                   |
-| `pnpm prisma studio`              | 打开 Prisma Studio。                   |
-| `pnpm articles:import`            | 从本地 MDX 文件导入文章。              |
-| `docker compose run --rm migrate` | 在 Docker 环境中重新执行已提交的迁移。 |
+| 命令                                             | 用途                                               |
+| ------------------------------------------------ | -------------------------------------------------- |
+| `pnpm dev`                                       | 启动博客开发服务器。                               |
+| `pnpm build`                                     | 创建博客生产构建。                                 |
+| `pnpm start`                                     | 启动本机生产服务器。                               |
+| `pnpm test` / `pnpm test:all`                    | 运行博客测试 / 全仓所有工作区测试。                |
+| `pnpm lint` / `pnpm lint:all`                    | 运行博客 ESLint / 全仓代码与类型检查。             |
+| `pnpm typecheck` / `pnpm typecheck:all`          | 运行博客类型检查 / 全仓所有工作区类型检查。        |
+| `pnpm prisma generate`                           | 生成 Prisma Client。                               |
+| `pnpm prisma migrate dev`                        | 创建并应用开发迁移。                               |
+| `pnpm prisma studio`                             | 打开 Prisma Studio。                               |
+| `pnpm articles:import`                           | 从本地 MDX 文件导入文章。                          |
+| `pnpm media:sync-references`                     | 全量重建存量文章的媒体引用索引。                   |
+| `pnpm --filter @level-insouciant/media dev`      | 使用 `cf dev` 启动独立图床本地开发环境。           |
+| `pnpm --filter @level-insouciant/media run deploy` | 使用 `cf deploy` 部署独立图床生产 Worker。       |
+| `pnpm --filter picgo-plugin-moeblue-media build` | 构建 PicGo 桌面版 / CLI 专属插件产物。             |
+| `docker compose run --rm migrate`                | 在 Docker 环境中重新执行已提交的迁移。             |
 
 ## 项目结构
 
@@ -153,9 +170,14 @@ src/
 ├── hooks/        React Hooks
 ├── lib/          认证、内容、数据库、媒体和 SEO 逻辑
 ├── styles/       样式辅助模块
-└── types/        TypeScript 类型
+└── types/        共享 TypeScript 类型
+apps/
+└── media/        独立图床服务（Cloudflare Workers + R2 + D1 + Studio Light-table）
+packages/
+├── media-client/              共享媒体客户端、校验与上传调度器
+└── picgo-plugin-moeblue-media/ PicGo 桌面版 / CLI 专属上传插件
 prisma/           数据模型和版本化迁移
-scripts/          内容导入与维护脚本
+scripts/          内容导入、媒体引用重建与维护脚本
 docker/           容器入口和数据库地址转换工具
 public/           静态资源
 content/          本地文章导入源文件（默认不纳入 Git）
@@ -163,8 +185,8 @@ content/          本地文章导入源文件（默认不纳入 Git）
 
 ## 数据与升级
 
-- PostgreSQL 是文章、用户、评论、互动、站点配置和媒体元数据的唯一持久数据源。
-- 对象存储保存上传的媒体文件；数据库只保存文件信息和公开 URL。
+- PostgreSQL 是文章、用户、评论、互动和站点配置的唯一持久数据源；媒体元数据在 `MEDIA_BACKEND=local` 下由 PostgreSQL 保存，在 `MEDIA_BACKEND=remote` 下以独立图床 Cloudflare D1 为权威源、PostgreSQL 保存增量同步投影与文章引用关系。
+- 对象存储（或独立图床 R2）保存上传的媒体文件；数据库只保存文件信息和公开 URL。
 - 更新生产环境前请同时备份 PostgreSQL 和对象存储。
 - `docker compose up --build -d` 会先运行 `prisma migrate deploy`，迁移失败时 Web 服务不会启动。
 - 如果更换数据库容器名称、网络或数据库名，请同步调整 `compose.yaml` 中的网络与覆盖变量。

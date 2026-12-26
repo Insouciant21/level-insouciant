@@ -14,18 +14,15 @@ Live demo: [blog.moeblue.top](https://blog.moeblue.top)
 - Generated Sitemap, RSS, robots.txt, and Open Graph images.
 - User registration and sign-in, profiles, threaded comments, likes, and view statistics.
 - Administration for articles, comments, tags, media, statistics, and site settings.
-- Media storage on Alibaba Cloud OSS, Tencent Cloud COS, or Cloudflare R2.
+- Media storage supports direct object storage (Alibaba Cloud OSS, Tencent Cloud COS, or Cloudflare R2) as well as the standalone Media Service (`apps/media` on Cloudflare Workers + R2 + D1 + Access) with protected purge, article reference cleanup, and exact-URL CDN cache purging.
+- Includes the Studio Light-table media console, AI Agent MCP endpoint, Typora CLI uploader, and dedicated PicGo Desktop / CLI plugin (`packages/picgo-plugin-moeblue-media`).
 - Docker Compose deployment with automatic Prisma migrations before the Web service starts.
 
 ## Technology
 
-- Astro 7 SSR + Node adapter, React 19, and TypeScript
-- Tailwind CSS 4, Radix UI, and Motion
-- Tiptap, CodeMirror, and MDX
-- PostgreSQL and Prisma 7
-- Auth.js Core
-- Vitest, Testing Library, and ESLint
-- pnpm 11 and Docker Compose
+- **Blog app**: Astro 7 SSR + Node adapter, React 19, TypeScript, Tailwind CSS 4, Radix UI, Motion, Tiptap, CodeMirror, MDX, PostgreSQL, Prisma 7, Auth.js Core
+- **Standalone media service (`apps/media`)**: Cloudflare Workers, R2, D1, Cloudflare Access, Hono, React 19, `@base-ui/react`, Tailwind CSS 4, Cloudflare `cf` CLI 1.4, `@cloudflare/vite-plugin` 2.2
+- **Tooling & testing**: pnpm 11 monorepo, Vitest, Testing Library, ESLint, Docker Compose
 
 ## Quick start
 
@@ -69,7 +66,17 @@ The development server runs at <http://localhost:4321> by default. Set `SITE_URL
 
 ### Media storage
 
-Set `MEDIA_STORAGE_PROVIDER` to `oss`, `cos`, or `r2`, then configure the corresponding variables. The blog and article editor remain usable without media storage, but image uploads fail with a configuration message.
+Two media backend modes are supported via `MEDIA_BACKEND`:
+
+1. **Standalone remote media service (recommended, `MEDIA_BACKEND="remote"`)**: Connects to `apps/media` (Cloudflare Workers + R2 + D1 + Access), incrementally syncing asset projections via `/api/v1/changes` with protected purge and Cloudflare Zone cache invalidation.
+
+| Variable              | Required | Description                                                               |
+| --------------------- | -------- | ------------------------------------------------------------------------- |
+| `MEDIA_BACKEND`       | Yes      | Set to `remote` to enable the standalone media service (defaults `local`). |
+| `MEDIA_SERVICE_URL`   | Yes      | Base origin of the standalone media service (e.g. `https://media.moeblue.top`). |
+| `MEDIA_SERVICE_TOKEN` | Yes      | Blog server Bearer token issued by the standalone media console.          |
+
+2. **Direct object storage (default, `MEDIA_BACKEND="local"`)**: Set `MEDIA_STORAGE_PROVIDER` to `oss`, `cos`, or `r2`, then configure the corresponding variables. The blog and article editor remain usable without media storage, but image uploads fail with a configuration message.
 
 | Provider          | Variables                                                                                                                        |
 | ----------------- | -------------------------------------------------------------------------------------------------------------------------------- |
@@ -78,6 +85,12 @@ Set `MEDIA_STORAGE_PROVIDER` to `oss`, `cos`, or `r2`, then configure the corres
 | Cloudflare R2     | `R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and `R2_PUBLIC_BASE_URL`; `R2_ENDPOINT` is optional.   |
 
 Each `*_PUBLIC_BASE_URL` must point to a domain from which uploaded objects can be read publicly. A trailing slash is optional.
+
+## Standalone media service & ecosystem (`apps/media` & `packages/`)
+
+- **Media console (`apps/media`)**: See [apps/media/README.md](./apps/media/README.md). Features the Studio Light-table gallery/lightbox UI, global drag-and-drop & paste 50 MiB uploads, trash lifecycle, API token management, MCP endpoint, and Cloudflare `cf` CLI deployment.
+- **PicGo Desktop / CLI plugin (`packages/picgo-plugin-moeblue-media`)**: See [packages/picgo-plugin-moeblue-media/README.md](./packages/picgo-plugin-moeblue-media/README.md). Zero runtime dependencies, supports PicGo Desktop ≥ 2.3.1 / PicGo-Core ≥ 1.5.0 (Node ≥ 16.9) with 50 MiB session uploads and optional gallery-remove trash sync.
+- **Shared client (`packages/media-client`)**: Shared DTO types, validation, and upload scheduler used across the blog, Worker, and CLI.
 
 ## Bootstrap administrator
 
@@ -115,19 +128,23 @@ Article body.
 
 ## Commands
 
-| Command                           | Purpose                                  |
-| --------------------------------- | ---------------------------------------- |
-| `pnpm dev`                        | Start the development server.            |
-| `pnpm build`                      | Create a production build.               |
-| `pnpm start`                      | Start the local production server.       |
-| `pnpm test`                       | Run the Vitest suite.                    |
-| `pnpm lint`                       | Run ESLint.                              |
-| `pnpm typecheck`                  | Run the TypeScript type checker.         |
-| `pnpm prisma generate`            | Generate Prisma Client.                  |
-| `pnpm prisma migrate dev`         | Create and apply development migrations. |
-| `pnpm prisma studio`              | Open Prisma Studio.                      |
-| `pnpm articles:import`            | Import articles from local MDX files.    |
-| `docker compose run --rm migrate` | Reapply committed migrations in Docker.  |
+| Command                                            | Purpose                                                   |
+| -------------------------------------------------- | --------------------------------------------------------- |
+| `pnpm dev`                                         | Start the blog development server.                        |
+| `pnpm build`                                       | Create a production blog build.                           |
+| `pnpm start`                                       | Start the local production server.                        |
+| `pnpm test` / `pnpm test:all`                      | Run blog tests / all workspace test suites.               |
+| `pnpm lint` / `pnpm lint:all`                      | Run blog ESLint / all workspace lint & type checks.       |
+| `pnpm typecheck` / `pnpm typecheck:all`            | Run blog typecheck / all workspace typechecks.            |
+| `pnpm prisma generate`                             | Generate Prisma Client.                                   |
+| `pnpm prisma migrate dev`                          | Create and apply development migrations.                  |
+| `pnpm prisma studio`                               | Open Prisma Studio.                                       |
+| `pnpm articles:import`                             | Import articles from local MDX files.                     |
+| `pnpm media:sync-references`                       | Rebuild media reference indexes for all stored articles.  |
+| `pnpm --filter @level-insouciant/media dev`        | Start local standalone media service with `cf dev`.       |
+| `pnpm --filter @level-insouciant/media run deploy` | Deploy standalone media Worker with `cf deploy`.          |
+| `pnpm --filter picgo-plugin-moeblue-media build`   | Build the dedicated PicGo Desktop / CLI plugin.           |
+| `docker compose run --rm migrate`                  | Reapply committed migrations in Docker.                   |
 
 ## Project structure
 
@@ -144,8 +161,13 @@ src/
 ├── lib/          Authentication, content, database, media, and SEO logic
 ├── styles/       Styling helpers
 └── types/        Shared TypeScript types
+apps/
+└── media/        Standalone media service (Cloudflare Workers + R2 + D1 + Studio Light-table)
+packages/
+├── media-client/               Shared media client, validation, and upload scheduler
+└── picgo-plugin-moeblue-media/ Dedicated PicGo Desktop / CLI uploader plugin
 prisma/           Data model and versioned migrations
-scripts/          Content import and maintenance scripts
+scripts/          Content import, media reference sync, and maintenance scripts
 docker/           Container entrypoint and database URL utilities
 public/           Static assets
 content/          Local article import sources (ignored by Git by default)
@@ -153,8 +175,8 @@ content/          Local article import sources (ignored by Git by default)
 
 ## Data and upgrades
 
-- PostgreSQL is the persistent source of truth for articles, users, comments, engagement, site settings, and media metadata.
-- Object storage contains uploaded media; PostgreSQL stores its metadata and public URLs.
+- PostgreSQL is the persistent source of truth for articles, users, comments, engagement, and site settings. In `MEDIA_BACKEND=local`, PostgreSQL also owns media metadata; in `MEDIA_BACKEND=remote`, Cloudflare D1 is the authoritative media store while PostgreSQL holds synced projections and article reference links.
+- Object storage (or standalone R2) stores uploaded media files; the database stores metadata and public URLs.
 - Back up both PostgreSQL and object storage before production upgrades.
 - `docker compose up --build -d` runs `prisma migrate deploy` before starting the Web service. The Web service stays stopped if migrations fail.
 - If the database container name, network, or database name changes, update the network and override values in `compose.yaml`.

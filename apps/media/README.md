@@ -1,14 +1,47 @@
 # Standalone Media Service (`apps/media`)
 
-独立图床服务基于 **Cloudflare Workers + R2 + D1 + Cloudflare Access** 构建，支持独立管理台、博客直传、PicGo / Typora CLI 以及 AI Agent MCP 接入，并保持公网图片域名 `https://pic.moeblue.top` 不变。
+独立图床服务基于 **Cloudflare Workers + R2 + D1 + Cloudflare Access** 构建，使用 **Cloudflare `cf` CLI 1.4 + `@cloudflare/vite-plugin` 2.2** 管理开发、构建与部署。前端为基于 **`@base-ui/react` + Tailwind CSS v4** 的 **Studio Light-table** 专业影像检视台，支持独立管理、博客直传、专属 PicGo 插件（`packages/picgo-plugin-moeblue-media`）、Typora CLI 以及 AI Agent MCP 接入，并保持公网图片域名 `https://pic.moeblue.top` 不变。
 
 ## 架构概览
 
 - **公开图片 CDN**：`https://pic.moeblue.top` 直接由 R2 Bucket `insouciant21-pic` 提供只读访问（不经过 Worker，不消耗 Worker 请求配额）。
-- **独立图床 Worker**：`https://media.moeblue.top`（`apps/media`，Worker 名 `level-insouciant-media`，D1 库 `level-insouciant-media`）。
-  - `/` 与 `/admin-api/*`：受 Cloudflare Access Zero Trust 保护，Worker 校验 `Cf-Access-Jwt-Assertion` RS256 签名、`aud`、`iss` 与 `ADMIN_EMAILS`。
+- **独立图床 Worker**：`https://media.moeblue.top`（`apps/media`，配置位于 `cloudflare.config.ts`，Worker 名 `level-insouciant-media`，D1 库 `level-insouciant-media`）。
+  - `/` 与 `/admin-api/*`：受 Cloudflare Access Zero Trust 保护，Worker 校验 `Cf-Access-Jwt-Assertion` RS256 签名、`aud`、`iss` 与 `ADMIN_EMAILS`。管理台采用 Studio Light-table 界面（中性灰双主题、可折叠侧栏、网格/列表切换、底部胶片条、4 底板透明检视器、可缩放灯箱、全局拖拽/粘贴上传与跨页上传 HUD）。
   - `/api/v1/*` 与 `/mcp`：Cloudflare Access 配置 Bypass，由 Worker 强制校验 Bearer API Token（SHA-256 摘要 + Scope）或短期 `uploadToken`。
 - **博客本地投影**：博客（`https://blog.moeblue.top`）在 `MEDIA_BACKEND=remote` 下通过 `/api/v1/changes` 增量同步到 PostgreSQL `MediaAsset`，保留关联文章、未解析引用（`UnresolvedMediaReference`）和受保护永久删除能力。
+- **客户端接入**：
+  - **PicGo 桌面版（≥ 2.3.1） / PicGo-Core CLI（≥ 1.5.0）**：推荐使用仓库专属插件 [packages/picgo-plugin-moeblue-media](../../packages/picgo-plugin-moeblue-media/README.md)（支持 50 MiB 会话直传与可选相册删图同步回收站）；免构建备选为 `picgo-plugin-web-uploader`（`POST /api/v1/assets`，单文件上限 5 MB）。
+  - **Typora / 命令行脚本**：[scripts/upload-cli.mjs](./scripts/upload-cli.mjs) 支持 50 MiB 会话直传与多图按序输出直链。
+
+## 开发、构建与部署（Cloudflare `cf` CLI）
+
+项目已完全从 Wrangler 迁移至 Cloudflare `cf` CLI 与类型化配置 [cloudflare.config.ts](./cloudflare.config.ts)（包含 `development`、`staging` / `test`、`production` 三种模式）。
+
+```bash
+# 1. 首次使用先登录 Cloudflare（或设置 CLOUDFLARE_API_TOKEN 环境变量）
+pnpm --filter @level-insouciant/media exec cf auth login
+
+# 2. 本地开发（初始化本地 D1 并启动 Worker + Vite SPA，默认 http://127.0.0.1:8787）
+pnpm --filter @level-insouciant/media d1:migrate:local
+pnpm --filter @level-insouciant/media dev
+
+# 3. 校验与构建
+pnpm --filter @level-insouciant/media lint
+pnpm --filter @level-insouciant/media typecheck
+pnpm --filter @level-insouciant/media test
+pnpm --filter @level-insouciant/media build
+
+# 4. 远端 D1 迁移与部署
+pnpm --filter @level-insouciant/media d1:migrate:staging
+pnpm --filter @level-insouciant/media run deploy:staging
+
+pnpm --filter @level-insouciant/media d1:migrate:prod
+pnpm --filter @level-insouciant/media run deploy
+
+# 5. 管理生产 Worker Secrets（示例）
+pnpm --filter @level-insouciant/media exec cf workers secrets list --script-name level-insouciant-media
+echo "$SECRET_VALUE" | pnpm --filter @level-insouciant/media exec cf workers secrets update <SECRET_NAME> --worker level-insouciant-media --type secret_text
+```
 
 ## Worker 环境变量与 Secrets
 
