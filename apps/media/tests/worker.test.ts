@@ -1375,6 +1375,90 @@ describe("media worker core", () => {
     expect(s2Replay.deduplicated).toBe(true)
     expect(s2Replay.objectKey).toBe(firstAsset.objectKey)
 
+    // Replaying same Idempotency-Key with a DIFFERENT sha256 must fail with 409
+    const otherPng = new Uint8Array(pngBytes)
+    otherPng[pngBytes.byteLength - 1] = 0x00
+    const otherHash = await sha256HexBytes(otherPng)
+    const conflictReplay = await SELF.fetch("https://media.test/api/v1/uploads", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token.secret}`,
+        "Content-Type": "application/json",
+        "Idempotency-Key": "dedup-idem-1",
+      },
+      body: JSON.stringify({
+        filename: "duplicate-copy.png",
+        mimeType: "image/png",
+        sizeBytes: pngBytes.byteLength,
+        sha256: otherHash,
+      }),
+    })
+    expect(conflictReplay.status).toBe(409)
+
+    // Delegated uploadToken must NOT leak another owner's metadata (createdBy / displayName / originalFilename)
+    const delegator = await seedToken("delegator-with-read", [
+      "assets:read",
+      "uploads:delegate",
+    ])
+    const delCreate = await SELF.fetch("https://media.test/api/v1/uploads", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${delegator.secret}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        filename: "delegated-client-name.png",
+        displayName: "Delegated Client Title",
+        mimeType: "image/png",
+        sizeBytes: pngBytes.byteLength,
+      }),
+    })
+    expect(delCreate.status).toBe(201)
+    const { data: delSess } = (await delCreate.json()) as {
+      data: UploadSessionDto
+    }
+    const delPut = await SELF.fetch(delSess.uploadUrl, {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${delSess.uploadToken}`,
+        "Content-Type": "image/png",
+        "Content-Length": String(pngBytes.byteLength),
+      },
+      body: pngBytes,
+    })
+    expect(delPut.status).toBe(200)
+    const delPutJson = (await delPut.json()) as {
+      data: MediaAssetDto
+      deduplicated?: boolean
+    }
+    expect(delPutJson.deduplicated).toBe(true)
+    expect(delPutJson.data.id).toBe(firstAsset.id)
+    expect(delPutJson.data.createdBy).toBeNull()
+    expect(delPutJson.data.displayName).toBe("Delegated Client Title")
+    expect(delPutJson.data.originalFilename).toBe("delegated-client-name.png")
+
+    // GET with short-lived uploadToken is also redacted
+    const delGetToken = await SELF.fetch(delSess.uploadUrl, {
+      headers: { Authorization: `Bearer ${delSess.uploadToken}` },
+    })
+    expect(delGetToken.status).toBe(200)
+    const { data: delGetTokenDto } = (await delGetToken.json()) as {
+      data: UploadSessionDto
+    }
+    expect(delGetTokenDto.asset?.createdBy).toBeNull()
+    expect(delGetTokenDto.asset?.displayName).toBe("Delegated Client Title")
+
+    // GET with delegator's assets:read Bearer token sees full authoritative metadata
+    const delGetFull = await SELF.fetch(delSess.uploadUrl, {
+      headers: { Authorization: `Bearer ${delegator.secret}` },
+    })
+    expect(delGetFull.status).toBe(200)
+    const { data: delGetFullDto } = (await delGetFull.json()) as {
+      data: UploadSessionDto
+    }
+    expect(delGetFullDto.asset?.createdBy).toBe(firstAsset.createdBy)
+    expect(delGetFullDto.asset?.originalFilename).toBe("first.png")
+
     // 3. Post-upload streaming dedup without pre-flight sha256 -> reuses asset, cleans temp R2 object,
     //    and GET /uploads/:id exposes live winner objectKey + deduplicated=true
     const create3 = await SELF.fetch("https://media.test/api/v1/uploads", {
@@ -1630,6 +1714,49 @@ describe("media worker core", () => {
     await reconcileStaleUploadSessions(env)
     expect(await env.BUCKET.head(orphanTempKey)).toBeNull()
     expect(await env.BUCKET.head(winnerKey)).not.toBeNull()
+
+    // 4. Cron recovery of a stale UPLOADING session whose bytes duplicate an existing ACTIVE asset
+    //    must deduplicate atomically, delete the temp R2 object, and emit 0 extra CREATED events
+    const staleSess = await mkSession("cron-dup.png")
+    await env.BUCKET.put(staleSess.objectKey, streamPng, {
+      httpMetadata: { contentType: "image/png" },
+      customMetadata: {
+        assetId: staleSess.assetId,
+        sessionId: staleSess.uploadId,
+      },
+    })
+    const expiredLease = new Date(Date.now() - 60_000).toISOString()
+    await env.DB.prepare(
+      `UPDATE upload_sessions
+       SET status = 'UPLOADING', lease_expires_at = ?
+       WHERE id = ?`
+    )
+      .bind(expiredLease, staleSess.uploadId)
+      .run()
+
+    const rec = await reconcileStaleUploadSessions(env)
+    expect(rec.recovered).toBe(1)
+    expect(await env.BUCKET.head(staleSess.objectKey)).toBeNull()
+    expect(await env.BUCKET.head(winnerKey)).not.toBeNull()
+
+    const recoveredSession = await env.DB.prepare(
+      `SELECT status, asset_id, deduplicated FROM upload_sessions WHERE id = ?`
+    )
+      .bind(staleSess.uploadId)
+      .first<{ status: string; asset_id: string; deduplicated: number }>()
+    expect(recoveredSession).toEqual({
+      status: "COMPLETED",
+      asset_id: jsonA.data.id,
+      deduplicated: 1,
+    })
+
+    const streamHash = await sha256HexBytes(streamPng)
+    const activeStreamAssets = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM assets WHERE status = 'ACTIVE' AND sha256 = ?`
+    )
+      .bind(streamHash)
+      .first<{ n: number }>()
+    expect(activeStreamAssets?.n).toBe(1)
   })
 
   it("enforces SSRF guards on URL import, handles hotlink 403, and deduplicates imports", async () => {

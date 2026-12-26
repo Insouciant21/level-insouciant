@@ -13,6 +13,7 @@ CREATE INDEX IF NOT EXISTS idx_assets_status_mime_size
 ALTER TABLE upload_sessions ADD COLUMN deduplicated INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE upload_sessions ADD COLUMN allow_cross_owner_dedup INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE upload_sessions ADD COLUMN cleanup_object_key TEXT;
+ALTER TABLE upload_sessions ADD COLUMN expected_sha256 TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_upload_sessions_cleanup_key
   ON upload_sessions (cleanup_object_key)

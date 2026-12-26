@@ -8,6 +8,7 @@ import {
   isPlainObject,
   listAssetsFromDb,
   MediaAppError,
+  redactCrossOwnerAsset,
   renameAssetInDb,
   restoreAssetInDb,
   saveBufferedImageWithSession,
@@ -420,7 +421,12 @@ async function runTool(
         )
           .bind(row.asset_id)
           .first<AssetRow>()
-        asset = assetRow ? toAssetDto(assetRow) : null
+        if (assetRow) {
+          const fullDto = toAssetDto(assetRow)
+          asset = principal.scopes.has("assets:read")
+            ? fullDto
+            : redactCrossOwnerAsset(fullDto, row)
+        }
       }
       return toUploadSessionDto(row, originUrl, { asset })
     }

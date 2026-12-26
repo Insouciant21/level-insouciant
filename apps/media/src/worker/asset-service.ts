@@ -457,6 +457,29 @@ export async function getAssetFromDb(
   return toAssetDto(row)
 }
 
+/**
+ * Redacts cross-owner metadata (original owner email, display name, original filename)
+ * when a deduplicated asset is returned to a caller that only holds a short-lived
+ * uploadToken or lacks `assets:read` scope.
+ */
+export function redactCrossOwnerAsset(
+  asset: MediaAssetDto,
+  session: Pick<
+    UploadSessionRow,
+    "created_by" | "display_name" | "original_filename"
+  >
+): MediaAssetDto {
+  if (asset.createdBy === session.created_by) {
+    return asset
+  }
+  return {
+    ...asset,
+    displayName: session.display_name,
+    originalFilename: session.original_filename,
+    createdBy: null,
+  }
+}
+
 async function resolveExistingIdempotentSession(
   env: Env,
   existing: UploadSessionRow,
@@ -464,6 +487,7 @@ async function resolveExistingIdempotentSession(
     filename: string
     mimeType: AcceptedImageMime
     sizeBytes: number
+    sha256: string | null
     originUrl: string
     rotateToken: boolean
   }
@@ -476,12 +500,23 @@ async function resolveExistingIdempotentSession(
     throw new MediaAppError("MEDIA_UPLOAD_CONFLICT", 409)
   }
 
+  if (
+    existing.expected_sha256 &&
+    input.sha256 &&
+    existing.expected_sha256 !== input.sha256
+  ) {
+    throw new MediaAppError("MEDIA_UPLOAD_CONFLICT", 409)
+  }
+
   const nowIso = new Date().toISOString()
 
   if (existing.status === "COMPLETED") {
     const assetRow = await env.DB.prepare(`SELECT * FROM assets WHERE id = ?`)
       .bind(existing.asset_id)
       .first<AssetRow>()
+    if (input.sha256 && assetRow?.sha256 && assetRow.sha256 !== input.sha256) {
+      throw new MediaAppError("MEDIA_UPLOAD_CONFLICT", 409)
+    }
     return {
       session: toUploadSessionDto(existing, input.originUrl, {
         asset: assetRow ? toAssetDto(assetRow) : null,
@@ -592,107 +627,126 @@ export async function createUploadSessionInDb(
         filename,
         mimeType,
         sizeBytes: input.sizeBytes,
+        sha256: preflightSha256,
         originUrl: input.originUrl,
         rotateToken,
       })
     }
   }
 
-  // Pre-flight instant deduplication when caller supplies valid SHA-256 matching an authorized ACTIVE asset.
-  // Persist a real COMPLETED upload_sessions row so GET /uploads/:id, MCP get_upload_status, and Idempotency-Key work consistently.
-  if (preflightSha256) {
-    const existingAsset = await findActiveAssetBySha256(env, {
-      sha256: preflightSha256,
-      sizeBytes: input.sizeBytes,
-      mimeType,
-      createdBy: input.createdBy,
-      canReadAllAssets,
-    })
-    if (existingAsset) {
-      const now = new Date()
-      const nowIso = now.toISOString()
-      const expiresAt = new Date(now.getTime() + UPLOAD_TTL_MS).toISOString()
-      const uploadId = createId()
-      const placeholderObjectKey = `dedup/${uploadId}`
-      const { secret: internalToken } = generateToken("up")
-      const tokenDigest = await sha256Hex(internalToken)
+  // Atomic pre-flight instant deduplication: verify target is still ACTIVE and authorized
+  // inside the INSERT ... SELECT transaction itself so concurrent trashing cleanly falls back
+  // to creating a normal PENDING upload session instead of returning a stale ACTIVE snapshot.
+  if (preflightSha256 && (allowCrossOwnerDedup === 1 || input.createdBy.length > 0)) {
+    const now = new Date()
+    const nowIso = now.toISOString()
+    const expiresAt = new Date(now.getTime() + UPLOAD_TTL_MS).toISOString()
+    const uploadId = createId()
+    const placeholderObjectKey = `dedup/${uploadId}`
+    const { secret: internalToken } = generateToken("up")
+    const tokenDigest = await sha256Hex(internalToken)
 
-      try {
-        await env.DB.prepare(
+    try {
+      const [insertRes, assetRes] = await env.DB.batch([
+        env.DB.prepare(
           `INSERT INTO upload_sessions (
             id, token_digest, asset_id, object_key, original_filename,
             display_name, mime_type, expected_size, idempotency_key,
             created_by, status, deduplicated, allow_cross_owner_dedup,
-            expires_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'COMPLETED', 1, ?, ?, ?, ?)`
-        )
-          .bind(
-            uploadId,
-            tokenDigest,
-            existingAsset.id,
-            placeholderObjectKey,
-            filename,
-            displayName,
-            mimeType,
-            input.sizeBytes,
-            idempotencyKey,
-            input.createdBy,
-            allowCrossOwnerDedup,
-            expiresAt,
-            nowIso,
-            nowIso
+            expected_sha256, expires_at, created_at, updated_at
           )
-          .run()
-      } catch (error) {
-        if (idempotencyKey) {
-          const winner = await env.DB.prepare(
-            `SELECT * FROM upload_sessions
-             WHERE created_by = ? AND idempotency_key = ?
-             LIMIT 1`
-          )
-            .bind(input.createdBy, idempotencyKey)
-            .first<UploadSessionRow>()
-          if (winner) {
-            return resolveExistingIdempotentSession(env, winner, {
-              filename,
-              mimeType,
-              sizeBytes: input.sizeBytes,
-              originUrl: input.originUrl,
-              rotateToken: false,
-            })
+          SELECT ?, ?, a.id, ?, ?, ?, ?, ?, ?, ?, 'COMPLETED', 1, ?, ?, ?, ?, ?
+          FROM assets a
+          WHERE a.status = 'ACTIVE'
+            AND a.sha256 = ? AND a.size_bytes = ? AND a.mime_type = ?
+            AND (? = 1 OR a.created_by = ?)
+          ORDER BY a.created_at ASC, a.id ASC
+          LIMIT 1`
+        ).bind(
+          uploadId,
+          tokenDigest,
+          placeholderObjectKey,
+          filename,
+          displayName,
+          mimeType,
+          input.sizeBytes,
+          idempotencyKey,
+          input.createdBy,
+          allowCrossOwnerDedup,
+          preflightSha256,
+          expiresAt,
+          nowIso,
+          nowIso,
+          preflightSha256,
+          input.sizeBytes,
+          mimeType,
+          allowCrossOwnerDedup,
+          input.createdBy
+        ),
+        env.DB.prepare(
+          `SELECT a.* FROM upload_sessions u
+           JOIN assets a ON a.id = u.asset_id
+           WHERE u.id = ?
+           LIMIT 1`
+        ).bind(uploadId),
+      ])
+
+      if ((insertRes?.meta?.changes ?? 0) === 1) {
+        const matchedRow = (assetRes?.results?.[0] ?? null) as AssetRow | null
+        if (matchedRow) {
+          const matchedAsset = toAssetDto(matchedRow)
+          const dedupRow: UploadSessionRow = {
+            id: uploadId,
+            token_digest: tokenDigest,
+            asset_id: matchedAsset.id,
+            object_key: placeholderObjectKey,
+            original_filename: filename,
+            display_name: displayName,
+            mime_type: mimeType,
+            expected_size: input.sizeBytes,
+            idempotency_key: idempotencyKey,
+            created_by: input.createdBy,
+            status: "COMPLETED",
+            error_code: null,
+            deduplicated: 1,
+            allow_cross_owner_dedup: allowCrossOwnerDedup,
+            cleanup_object_key: null,
+            expected_sha256: preflightSha256,
+            expires_at: expiresAt,
+            created_at: nowIso,
+            updated_at: nowIso,
+          }
+
+          return {
+            session: toUploadSessionDto(dedupRow, input.originUrl, {
+              asset: matchedAsset,
+              deduplicated: true,
+            }),
+            created: false,
           }
         }
-        throw error
       }
-
-      const dedupRow: UploadSessionRow = {
-        id: uploadId,
-        token_digest: tokenDigest,
-        asset_id: existingAsset.id,
-        object_key: placeholderObjectKey,
-        original_filename: filename,
-        display_name: displayName,
-        mime_type: mimeType,
-        expected_size: input.sizeBytes,
-        idempotency_key: idempotencyKey,
-        created_by: input.createdBy,
-        status: "COMPLETED",
-        error_code: null,
-        deduplicated: 1,
-        allow_cross_owner_dedup: allowCrossOwnerDedup,
-        cleanup_object_key: null,
-        expires_at: expiresAt,
-        created_at: nowIso,
-        updated_at: nowIso,
+    } catch (error) {
+      if (idempotencyKey) {
+        const winner = await env.DB.prepare(
+          `SELECT * FROM upload_sessions
+           WHERE created_by = ? AND idempotency_key = ?
+           LIMIT 1`
+        )
+          .bind(input.createdBy, idempotencyKey)
+          .first<UploadSessionRow>()
+        if (winner) {
+          return resolveExistingIdempotentSession(env, winner, {
+            filename,
+            mimeType,
+            sizeBytes: input.sizeBytes,
+            sha256: preflightSha256,
+            originUrl: input.originUrl,
+            rotateToken: false,
+          })
+        }
       }
-
-      return {
-        session: toUploadSessionDto(dedupRow, input.originUrl, {
-          asset: existingAsset,
-          deduplicated: true,
-        }),
-        created: false,
-      }
+      throw error
     }
   }
 
@@ -710,8 +764,9 @@ export async function createUploadSessionInDb(
       `INSERT INTO upload_sessions (
         id, token_digest, asset_id, object_key, original_filename,
         display_name, mime_type, expected_size, idempotency_key,
-        created_by, status, allow_cross_owner_dedup, expires_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?)`
+        created_by, status, allow_cross_owner_dedup, expected_sha256,
+        expires_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?)`
     )
       .bind(
         uploadId,
@@ -725,6 +780,7 @@ export async function createUploadSessionInDb(
         idempotencyKey,
         input.createdBy,
         allowCrossOwnerDedup,
+        preflightSha256,
         expiresAt,
         nowIso,
         nowIso
@@ -746,6 +802,7 @@ export async function createUploadSessionInDb(
           filename,
           mimeType,
           sizeBytes: input.sizeBytes,
+          sha256: preflightSha256,
           originUrl: input.originUrl,
           rotateToken: false,
         })

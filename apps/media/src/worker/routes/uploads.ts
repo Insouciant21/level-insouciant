@@ -12,6 +12,7 @@ import {
   createUploadSessionInDb,
   isPlainObject,
   MediaAppError,
+  redactCrossOwnerAsset,
 } from "../asset-service"
 import {
   authenticateBearerToken,
@@ -173,7 +174,13 @@ export function createUploadRoutes() {
       )
         .bind(session.asset_id)
         .first<AssetRow>()
-      asset = assetRow ? toAssetDto(assetRow) : null
+      if (assetRow) {
+        const fullDto = toAssetDto(assetRow)
+        const canReadAll = Boolean(apiPrincipal?.scopes.has("assets:read"))
+        asset = canReadAll
+          ? fullDto
+          : redactCrossOwnerAsset(fullDto, session)
+      }
     }
 
     const originUrl = new URL(c.req.url).origin
@@ -383,10 +390,13 @@ export function createUploadRoutes() {
       }
 
       if (commit.outcome === "deduplicated") {
+        // PUT only authenticates the short-lived uploadToken (not an assets:read Bearer token),
+        // so redact cross-owner metadata (owner email, original filename, display name).
+        const safeDto = redactCrossOwnerAsset(commit.asset, session)
         return c.json(
           {
-            data: { ...commit.asset, url: commit.asset.publicUrl },
-            url: commit.asset.publicUrl,
+            data: { ...safeDto, url: safeDto.publicUrl },
+            url: safeDto.publicUrl,
             deduplicated: true,
           },
           200
@@ -407,12 +417,12 @@ export function createUploadRoutes() {
           .bind(latestSession.asset_id)
           .first<AssetRow>()
         if (committed) {
-          const dto = toAssetDto(committed)
+          const safeDto = redactCrossOwnerAsset(toAssetDto(committed), session)
           const wasDedup = latestSession.deduplicated === 1
           return c.json(
             {
-              data: { ...dto, url: dto.publicUrl },
-              url: dto.publicUrl,
+              data: { ...safeDto, url: safeDto.publicUrl },
+              url: safeDto.publicUrl,
               deduplicated: wasDedup,
             },
             wasDedup ? 200 : 201
@@ -450,12 +460,15 @@ export function createUploadRoutes() {
             .bind(latestSession.asset_id)
             .first<AssetRow>()
           if (committed) {
-            const dto = toAssetDto(committed)
+            const safeDto = redactCrossOwnerAsset(
+              toAssetDto(committed),
+              session
+            )
             const wasDedup = latestSession.deduplicated === 1
             return c.json(
               {
-                data: { ...dto, url: dto.publicUrl },
-                url: dto.publicUrl,
+                data: { ...safeDto, url: safeDto.publicUrl },
+                url: safeDto.publicUrl,
                 deduplicated: wasDedup,
               },
               wasDedup ? 200 : 201

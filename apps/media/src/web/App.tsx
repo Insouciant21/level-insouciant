@@ -353,7 +353,10 @@ function StudioApp() {
   const effectiveQuery =
     tab === "library" || tab === "trash" ? debouncedQuery : ""
   const currentViewKey = `${tab}|${effectiveQuery}|${mimeFilter}|${sort}|${page}`
+  const currentViewKeyRef = useRef(currentViewKey)
+  currentViewKeyRef.current = currentViewKey
   const requestIdRef = useRef(0)
+  const statsReqIdRef = useRef(0)
   const abortControllerRef = useRef<AbortController | null>(null)
   const activeTabRef = useRef<TabKey>(tab)
   activeTabRef.current = tab
@@ -403,15 +406,20 @@ function StudioApp() {
   }, [debouncedQuery, searchInput])
 
   const loadStats = useCallback(async () => {
+    const reqId = ++statsReqIdRef.current
     setStatsLoading(true)
     setStatsError(null)
     try {
       const next = await fetchStorageStats()
+      if (reqId !== statsReqIdRef.current) return
       setStats(next)
     } catch (err) {
+      if (reqId !== statsReqIdRef.current) return
       setStatsError(formatMediaError(err, "获取存储统计失败"))
     } finally {
-      setStatsLoading(false)
+      if (reqId === statsReqIdRef.current) {
+        setStatsLoading(false)
+      }
     }
   }, [])
 
@@ -1015,14 +1023,27 @@ function StudioApp() {
       .filter((item) => effectiveCheckedIds.has(item.id))
       .map((item) => item.id)
     if (ids.length === 0 || batchBusy) return
+    const snapshotViewKey = currentViewKeyRef.current
     setBatchBusy(true)
     try {
       const res = await batchTrashAdminAssets(ids)
       const trashedMap = new Map(res.succeeded.map((a) => [a.id, a]))
-      setItems((curr) => curr.filter((row) => !trashedMap.has(row.id)))
-      setTotal((curr) => Math.max(0, curr - res.succeeded.length))
-      setCheckedIds(new Set())
-      lastCheckedIdRef.current = null
+      if (currentViewKeyRef.current === snapshotViewKey) {
+        setItems((curr) => curr.filter((row) => !trashedMap.has(row.id)))
+        setTotal((curr) => Math.max(0, curr - res.succeeded.length))
+        setCheckedIds((curr) => {
+          if (curr.size === 0 || trashedMap.size === 0) return curr
+          const next = new Set(curr)
+          for (const id of trashedMap.keys()) next.delete(id)
+          return next.size === curr.size ? curr : next
+        })
+        if (
+          lastCheckedIdRef.current &&
+          trashedMap.has(lastCheckedIdRef.current)
+        ) {
+          lastCheckedIdRef.current = null
+        }
+      }
       setUploadQueue((curr) => {
         let next = curr
         for (const trashed of res.succeeded) {
@@ -1042,7 +1063,9 @@ function StudioApp() {
             : `已将 ${res.succeeded.length} 张图片移入回收站`,
         tone: res.failed.length > 0 ? "info" : "success",
       })
-      void loadAssetsRef.current({ invalidateOnError: true })
+      if (activeTabRef.current === "library" || activeTabRef.current === "trash") {
+        void loadAssetsRef.current({ invalidateOnError: true })
+      }
       void loadStatsRef.current()
     } catch (err) {
       pushStudioToast({
@@ -1063,14 +1086,27 @@ function StudioApp() {
       )
       .map((item) => item.id)
     if (ids.length === 0 || batchBusy) return
+    const snapshotViewKey = currentViewKeyRef.current
     setBatchBusy(true)
     try {
       const res = await batchRestoreAdminAssets(ids)
       const restoredMap = new Map(res.succeeded.map((a) => [a.id, a]))
-      setItems((curr) => curr.filter((row) => !restoredMap.has(row.id)))
-      setTotal((curr) => Math.max(0, curr - res.succeeded.length))
-      setCheckedIds(new Set())
-      lastCheckedIdRef.current = null
+      if (currentViewKeyRef.current === snapshotViewKey) {
+        setItems((curr) => curr.filter((row) => !restoredMap.has(row.id)))
+        setTotal((curr) => Math.max(0, curr - res.succeeded.length))
+        setCheckedIds((curr) => {
+          if (curr.size === 0 || restoredMap.size === 0) return curr
+          const next = new Set(curr)
+          for (const id of restoredMap.keys()) next.delete(id)
+          return next.size === curr.size ? curr : next
+        })
+        if (
+          lastCheckedIdRef.current &&
+          restoredMap.has(lastCheckedIdRef.current)
+        ) {
+          lastCheckedIdRef.current = null
+        }
+      }
       setUploadQueue((curr) => {
         let next = curr
         for (const restored of res.succeeded) {
@@ -1085,7 +1121,9 @@ function StudioApp() {
             : `已恢复 ${res.succeeded.length} 张图片`,
         tone: res.failed.length > 0 ? "info" : "success",
       })
-      void loadAssetsRef.current({ invalidateOnError: true })
+      if (activeTabRef.current === "library" || activeTabRef.current === "trash") {
+        void loadAssetsRef.current({ invalidateOnError: true })
+      }
       void loadStatsRef.current()
     } catch (err) {
       pushStudioToast({

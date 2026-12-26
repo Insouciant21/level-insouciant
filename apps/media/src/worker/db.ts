@@ -66,6 +66,7 @@ export type UploadSessionRow = {
   deduplicated?: number | null
   allow_cross_owner_dedup?: number | null
   cleanup_object_key?: string | null
+  expected_sha256?: string | null
   created_at: string
   updated_at: string
 }
