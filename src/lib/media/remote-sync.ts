@@ -10,10 +10,7 @@ import {
   type UploadSessionDto,
 } from "@level-insouciant/media-client"
 
-import {
-  getMediaBackendMode,
-  getRemoteMediaClient,
-} from "@/lib/media/config"
+import { getRemoteMediaClient } from "@/lib/media/config"
 import { canonicalizeAssetUrl } from "@/lib/media/reference-sync"
 import { isRetryableTransactionConflict } from "@/lib/media/purge-cleanup"
 import { prisma } from "@/lib/prisma"
@@ -726,16 +723,6 @@ export async function syncRemoteMediaChanges(options?: {
   force?: boolean
   maxPages?: number
 }): Promise<SyncRemoteMediaResult> {
-  if (getMediaBackendMode() !== "remote") {
-    return {
-      skipped: true,
-      syncedEvents: 0,
-      lastSeq: 0,
-      hasMore: false,
-      lastSyncedAt: null,
-    }
-  }
-
   const force = options?.force === true
   const maxPages = Math.min(50, Math.max(1, options?.maxPages ?? 20))
 
@@ -779,10 +766,6 @@ export async function createRemoteUploadSession(input: {
   sizeBytes: number
   idempotencyKey?: string
 }): Promise<RemoteUploadSessionResponse> {
-  if (getMediaBackendMode() !== "remote") {
-    throw new Error("MEDIA_REMOTE_MODE_DISABLED")
-  }
-
   const mimeType = validateImageFileMetadata({
     filename: input.filename,
     mimeType: input.mimeType,
@@ -824,10 +807,6 @@ export async function completeRemoteUploadSession(input: {
   uploadId: string
   uploadedByUserId: string
 }): Promise<{ asset: MediaAssetRecord; linkedArticleCount: number }> {
-  if (getMediaBackendMode() !== "remote") {
-    throw new Error("MEDIA_REMOTE_MODE_DISABLED")
-  }
-
   const uploadId = input.uploadId.trim()
   if (!uploadId) {
     throw new Error("MEDIA_UPLOAD_NOT_FOUND")

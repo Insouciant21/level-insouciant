@@ -15,7 +15,6 @@ const MEDIA_ERROR_MESSAGES: Record<string, string> = {
   MEDIA_FILE_TOO_LARGE: "图片不能超过 50 MB。",
   MEDIA_PURGE_FORBIDDEN: "当前图床凭证没有永久删除权限。",
   MEDIA_REFERENCE_REWRITE_FAILED: "文章图片引用清理失败，请稍后重试。",
-  MEDIA_REMOTE_MODE_DISABLED: "当前站点未启用独立图床远程模式。",
   MEDIA_REQUEST_FAILED: "媒体操作失败，请稍后重试。",
   MEDIA_SERVICE_UNAVAILABLE: "独立图床服务暂不可用或尚未配置，请稍后重试。",
   MEDIA_STORAGE_NOT_CONFIGURED: "图片存储尚未配置，请联系管理员。",

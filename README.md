@@ -66,25 +66,16 @@ pnpm dev
 
 ### 媒体存储
 
-博客支持两种媒体后端模式（通过 `MEDIA_BACKEND` 切换）：
+博客统一对接仓库内独立图床服务 `apps/media`（Cloudflare Workers + R2 + D1 + Access），通过 `/api/v1/changes` 增量同步资产投影至 PostgreSQL，并支持受保护永久删除（联动文章引用清理 + Cloudflare Zone CDN 精确缓存清除）。
 
-1. **远程独立图床模式（推荐，`MEDIA_BACKEND="remote"`）**：对接仓库内 `apps/media`（Cloudflare Workers + R2 + D1 + Access），博客本地通过 `/api/v1/changes` 增量同步资产投影，并支持受保护永久删除（联动文章引用清理 + Cloudflare Zone CDN 精确缓存清除）。
+| 变量                      | 必需 | 说明                                                                  |
+| ------------------------- | ---- | --------------------------------------------------------------------- |
+| `MEDIA_SERVICE_URL`       | 是   | 独立图床服务根地址，例如 `https://media.moeblue.top`。                |
+| `MEDIA_SERVICE_TOKEN`     | 是   | 独立图床签发的博客服务端 Bearer Token。                               |
+| `MEDIA_TRANSFORM_ENABLED` | 否   | 设为 `true` 时对白名单域名静态图片启用 Cloudflare Image Transformations。 |
+| `MEDIA_PUBLIC_BASE_URL`   | 否   | 图床公开读取基址（如 `https://pic.moeblue.top`），用于图片变体白名单。 |
 
-| 变量                  | 必需 | 说明                                                             |
-| --------------------- | ---- | ---------------------------------------------------------------- |
-| `MEDIA_BACKEND`       | 是   | 设为 `remote` 启用独立图床服务模式（默认为 `local`）。           |
-| `MEDIA_SERVICE_URL`   | 是   | 独立图床服务根地址，例如 `https://media.moeblue.top`。           |
-| `MEDIA_SERVICE_TOKEN` | 是   | 独立图床签发的博客服务端 Bearer Token。                          |
-
-2. **直连对象存储模式（默认，`MEDIA_BACKEND="local"`）**：设置 `MEDIA_STORAGE_PROVIDER` 为 `oss`、`cos` 或 `r2`，并填写对应的一组变量。未配置媒体存储时，博客和文章管理仍可运行，但后台上传图片会失败并显示配置提示。
-
-| 提供商        | 变量                                                                                                                   |
-| ------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| 阿里云 OSS    | `OSS_REGION`、`OSS_BUCKET`、`OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET`、`OSS_PUBLIC_BASE_URL`；`OSS_ENDPOINT` 可选。 |
-| 腾讯云 COS    | `COS_REGION`、`COS_BUCKET`、`COS_SECRET_ID`、`COS_SECRET_KEY`、`COS_PUBLIC_BASE_URL`。                                 |
-| Cloudflare R2 | `R2_ACCOUNT_ID`、`R2_BUCKET`、`R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY`、`R2_PUBLIC_BASE_URL`；`R2_ENDPOINT` 可选。   |
-
-`*_PUBLIC_BASE_URL` 应指向能够公开读取文件的域名，末尾斜杠可省略。
+未配置 `MEDIA_SERVICE_URL` / `MEDIA_SERVICE_TOKEN` 时，博客与文章管理仍可运行，但后台媒体上传与同步会返回 `MEDIA_SERVICE_UNAVAILABLE`。
 
 ## 独立图床与生态（`apps/media` & `packages/`）
 
@@ -185,8 +176,8 @@ content/          本地文章导入源文件（默认不纳入 Git）
 
 ## 数据与升级
 
-- PostgreSQL 是文章、用户、评论、互动和站点配置的唯一持久数据源；媒体元数据在 `MEDIA_BACKEND=local` 下由 PostgreSQL 保存，在 `MEDIA_BACKEND=remote` 下以独立图床 Cloudflare D1 为权威源、PostgreSQL 保存增量同步投影与文章引用关系。
-- 对象存储（或独立图床 R2）保存上传的媒体文件；数据库只保存文件信息和公开 URL。
+- PostgreSQL 是文章、用户、评论、互动和站点配置的唯一持久数据源；媒体元数据以独立图床 Cloudflare D1 为权威源，PostgreSQL 保存增量同步投影与文章引用关系。
+- 独立图床 Cloudflare R2 保存上传的媒体文件；数据库只保存文件信息和公开 URL。
 - 更新生产环境前请同时备份 PostgreSQL 和对象存储。
 - `docker compose up --build -d` 会先运行 `prisma migrate deploy`，迁移失败时 Web 服务不会启动。
 - 如果更换数据库容器名称、网络或数据库名，请同步调整 `compose.yaml` 中的网络与覆盖变量。

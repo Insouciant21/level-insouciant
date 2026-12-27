@@ -9,19 +9,8 @@ export type BlogMediaTransformConfig = {
 }
 
 function readPublicBaseUrl(): string | null {
-  const candidates = [
-    process.env.MEDIA_PUBLIC_BASE_URL,
-    process.env.R2_PUBLIC_BASE_URL,
-    process.env.OSS_PUBLIC_BASE_URL,
-    process.env.COS_PUBLIC_BASE_URL,
-  ]
-  for (const candidate of candidates) {
-    const trimmed = candidate?.trim()
-    if (trimmed) {
-      return trimmed.replace(/\/+$/, "")
-    }
-  }
-  return null
+  const trimmed = process.env.MEDIA_PUBLIC_BASE_URL?.trim()
+  return trimmed ? trimmed.replace(/\/+$/, "") : null
 }
 
 /**

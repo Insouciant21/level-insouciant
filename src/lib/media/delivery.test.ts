@@ -10,9 +10,6 @@ import {
 const ENV_KEYS = [
   "MEDIA_TRANSFORM_ENABLED",
   "MEDIA_PUBLIC_BASE_URL",
-  "R2_PUBLIC_BASE_URL",
-  "OSS_PUBLIC_BASE_URL",
-  "COS_PUBLIC_BASE_URL",
 ] as const
 
 const originalEnv = new Map<string, string | undefined>(

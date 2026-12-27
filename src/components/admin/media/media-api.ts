@@ -6,7 +6,6 @@ import type {
   MediaListQuery,
   MediaListResult,
 } from "@/lib/media/assets"
-import type { MediaBackendMode } from "@/lib/media/config"
 import { getMediaErrorMessage } from "@/lib/media/errors"
 import type {
   RemoteUploadSessionResponse,
@@ -14,7 +13,6 @@ import type {
 } from "@/lib/media/remote-sync"
 
 const blogUploadScheduler = createUploadScheduler()
-let cachedBackendPromise: Promise<MediaBackendMode> | null = null
 
 async function parseResponse<T>(response: Response): Promise<T> {
   const text = await response.text()
@@ -37,26 +35,6 @@ async function parseResponse<T>(response: Response): Promise<T> {
   }
 
   return payload as T
-}
-
-async function getMediaBackend(): Promise<MediaBackendMode> {
-  if (!cachedBackendPromise) {
-    cachedBackendPromise = fetch("/api/admin/media/config", {
-      cache: "no-store",
-    })
-      .then(async (res) => {
-        if (!res.ok) {
-          throw new Error("MEDIA_SERVICE_UNAVAILABLE")
-        }
-        const data = (await res.json()) as { backend?: MediaBackendMode }
-        return data.backend === "remote" ? "remote" : "local"
-      })
-      .catch((error) => {
-        cachedBackendPromise = null
-        throw error
-      })
-  }
-  return cachedBackendPromise
 }
 
 type RequestOptions = {
@@ -153,32 +131,10 @@ async function uploadMediaFileDirect(file: File): Promise<MediaAssetSummary> {
   return parseResponse<MediaAssetSummary>(completeRes)
 }
 
-async function uploadMediaFileMultipart(file: File): Promise<MediaAssetSummary> {
-  const formData = new FormData()
-  formData.set("file", file)
-  const response = await fetch("/api/admin/media", {
-    method: "POST",
-    body: formData,
-  })
-
-  return parseResponse<MediaAssetSummary>(response)
-}
-
 export async function uploadMediaFile(file: File): Promise<MediaAssetSummary> {
-  return blogUploadScheduler.schedule(file.size, async () => {
-    let backend: MediaBackendMode = "local"
-    try {
-      backend = await getMediaBackend()
-    } catch {
-      throw new Error(getMediaErrorMessage("MEDIA_SERVICE_UNAVAILABLE"))
-    }
-
-    if (backend === "remote") {
-      return uploadMediaFileDirect(file)
-    }
-
-    return uploadMediaFileMultipart(file)
-  })
+  return blogUploadScheduler.schedule(file.size, () =>
+    uploadMediaFileDirect(file)
+  )
 }
 
 export async function renameMediaAsset(

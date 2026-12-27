@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { prisma } from "@/lib/prisma"
 import { publicPageCache } from "@/server/public-page-cache"
@@ -8,17 +8,18 @@ import {
   getMediaAssetDetails,
   listMediaAssets,
   renameMediaAsset,
+  restoreMediaAsset,
   retryMediaAssetDeletion,
 } from "@/lib/media/assets"
 import { isRetryableTransactionConflict } from "@/lib/media/purge-cleanup"
-import {
-  createObjectKey,
-  getActiveMediaProvider,
-  getObjectStorageProvider,
-} from "@/lib/media/storage"
+import { resetRemoteSyncThrottleForTests } from "@/lib/media/remote-sync"
 
 vi.mock("@/lib/prisma", () => ({
   prisma: {
+    mediaSyncState: {
+      findUnique: vi.fn(),
+      upsert: vi.fn(),
+    },
     mediaAsset: {
       count: vi.fn(),
       create: vi.fn(),
@@ -42,11 +43,8 @@ vi.mock("@/lib/prisma", () => ({
   },
 }))
 
-vi.mock("@/lib/media/storage", () => ({
-  createObjectKey: vi.fn(),
-  getActiveMediaProvider: vi.fn(),
-  getObjectStorageProvider: vi.fn(),
-}))
+const originalEnv = { ...process.env }
+const originalFetch = globalThis.fetch
 
 const asset = {
   id: "asset-1",
@@ -76,13 +74,10 @@ const article = {
   publishedAt: new Date("2026-08-03T00:00:00.000Z"),
 }
 
-const storageProvider = {
-  upload: vi.fn(),
-  delete: vi.fn(),
-  publicUrl: vi.fn(),
-}
-
 const tx = {
+  mediaSyncState: {
+    upsert: vi.fn(),
+  },
   mediaAsset: {
     findUnique: vi.fn(),
     findMany: vi.fn(),
@@ -114,16 +109,20 @@ const tx = {
 
 function resetMocks() {
   vi.clearAllMocks()
+  resetRemoteSyncThrottleForTests()
   publicPageCache.clear()
-  vi.mocked(createObjectKey).mockReturnValue(asset.objectKey)
-  vi.mocked(getActiveMediaProvider).mockReturnValue("r2")
-  vi.mocked(getObjectStorageProvider).mockReturnValue(storageProvider)
-  storageProvider.publicUrl.mockReturnValue(asset.publicUrl)
-  storageProvider.upload.mockResolvedValue(undefined)
-  storageProvider.delete.mockResolvedValue(undefined)
+  process.env = {
+    ...originalEnv,
+    MEDIA_SERVICE_URL: "https://media.moeblue.top",
+    MEDIA_SERVICE_TOKEN: "im_blog_token",
+  }
   vi.mocked(prisma.$transaction).mockImplementation(async (callback) =>
     callback(tx as never)
   )
+  vi.mocked(prisma.mediaSyncState.findUnique).mockResolvedValue(null)
+  tx.mediaSyncState.upsert.mockResolvedValue({})
+  tx.mediaAsset.findUnique.mockResolvedValue(null)
+  tx.mediaAsset.create.mockResolvedValue({ ...asset, remoteVersion: 1 })
   tx.mediaAsset.update.mockResolvedValue({ ...asset, status: "DELETING" })
   tx.mediaAsset.updateMany.mockResolvedValue({ count: 1 })
   tx.mediaAsset.findMany.mockResolvedValue([])
@@ -143,70 +142,127 @@ function resetMocks() {
 }
 
 beforeEach(resetMocks)
+afterEach(() => {
+  process.env = { ...originalEnv }
+  globalThis.fetch = originalFetch
+})
 
 describe("media asset service", () => {
-  it("uploads before creating the database record", async () => {
-    vi.mocked(prisma.mediaAsset.create).mockResolvedValue(asset as never)
+  it("uploads to the remote media service and projects the created asset", async () => {
+    const remoteDto = {
+      id: asset.id,
+      displayName: "screen.png",
+      objectKey: asset.objectKey,
+      publicUrl: asset.publicUrl,
+      originalFilename: "screen.png",
+      mimeType: "image/png",
+      sizeBytes: 5,
+      etag: "etag-1",
+      status: "ACTIVE",
+      version: 1,
+      createdBy: "tok-1",
+      createdAt: asset.createdAt.toISOString(),
+      updatedAt: asset.updatedAt.toISOString(),
+      trashedAt: null,
+      deletedAt: null,
+    }
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            data: {
+              uploadId: "up-1",
+              assetId: asset.id,
+              objectKey: asset.objectKey,
+              uploadUrl: "https://media.moeblue.top/api/v1/uploads/up-1/content",
+              uploadToken: "ut-1",
+              expiresAt: "2026-12-27T00:10:00.000Z",
+              maxBytes: 52428800,
+              expectedSize: 5,
+              mimeType: "image/png",
+              status: "PENDING",
+              asset: null,
+            },
+          }),
+          { status: 201 }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ data: remoteDto }), { status: 201 })
+      )
 
     const file = new File([Buffer.from("image")], "screen.png", {
       type: "image/png",
     })
     const result = await createMediaAsset({ file, uploadedByUserId: "admin-1" })
 
-    expect(storageProvider.upload).toHaveBeenCalledWith({
-      objectKey: asset.objectKey,
-      body: Buffer.from("image"),
-      contentType: "image/png",
-    })
-    expect(prisma.mediaAsset.create).toHaveBeenCalledWith({
-      data: expect.objectContaining({
-        displayName: "screen.png",
-        provider: "R2",
-        objectKey: asset.objectKey,
-        publicUrl: asset.publicUrl,
-        uploadedByUserId: "admin-1",
-      }),
-    })
-    expect(storageProvider.upload.mock.invocationCallOrder[0]).toBeLessThan(
-      vi.mocked(prisma.mediaAsset.create).mock.invocationCallOrder[0] ?? 0
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2)
+    expect(tx.mediaAsset.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          id: asset.id,
+          displayName: "screen.png",
+          publicUrl: asset.publicUrl,
+          uploadedByUserId: "admin-1",
+        }),
+      })
     )
     expect(result.id).toBe(asset.id)
   })
 
-  it("cleans up the uploaded object when database creation fails", async () => {
-    vi.mocked(prisma.mediaAsset.create).mockRejectedValue(new Error("db down"))
-
-    const file = new File([Buffer.from("image")], "screen.png", {
-      type: "image/png",
-    })
-
-    await expect(
-      createMediaAsset({ file, uploadedByUserId: "admin-1" })
-    ).rejects.toThrow("db down")
-    expect(storageProvider.delete).toHaveBeenCalledWith(asset.objectKey)
-  })
-
-  it("renames only the display name without scanning articles", async () => {
-    vi.mocked(prisma.mediaAsset.findUnique).mockResolvedValue(asset as never)
-    vi.mocked(prisma.mediaAsset.update).mockResolvedValue({
-      ...asset,
+  it("renames and restores assets via the remote media service without scanning articles", async () => {
+    const renamedDto = {
+      id: asset.id,
       displayName: "Renamed screen",
-      _count: { articleReferences: 2 },
-    } as never)
+      objectKey: asset.objectKey,
+      publicUrl: asset.publicUrl,
+      originalFilename: asset.originalFilename,
+      mimeType: asset.mimeType,
+      sizeBytes: asset.sizeBytes,
+      etag: "etag-1",
+      status: "ACTIVE",
+      version: 2,
+      createdBy: "tok-1",
+      createdAt: asset.createdAt.toISOString(),
+      updatedAt: asset.updatedAt.toISOString(),
+      trashedAt: null,
+      deletedAt: null,
+    }
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ data: renamedDto }), { status: 200 })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ data: { ...renamedDto, version: 3 } }), {
+          status: 200,
+        })
+      )
+    tx.mediaAsset.findUnique
+      .mockResolvedValueOnce({
+        ...asset,
+        remoteVersion: 1,
+      })
+      .mockResolvedValueOnce({
+        ...asset,
+        displayName: "Renamed screen",
+        remoteVersion: 2,
+      })
+      .mockResolvedValueOnce({
+        ...asset,
+        displayName: "Renamed screen",
+        remoteVersion: 2,
+      })
+      .mockResolvedValueOnce({
+        ...asset,
+        displayName: "Renamed screen",
+        remoteVersion: 3,
+      })
+    tx.articleMediaReference.count.mockResolvedValue(2)
 
     const result = await renameMediaAsset("asset-1", "  Renamed screen  ")
 
-    expect(prisma.mediaAsset.update).toHaveBeenCalledWith({
-      where: { id: "asset-1" },
-      data: { displayName: "Renamed screen" },
-      include: {
-        _count: {
-          select: {
-            articleReferences: true,
-          },
-        },
-      },
-    })
     expect(prisma.article.findMany).not.toHaveBeenCalled()
     expect(result).toMatchObject({
       displayName: "Renamed screen",
@@ -214,9 +270,24 @@ describe("media asset service", () => {
       publicUrl: asset.publicUrl,
       linkedArticleCount: 2,
     })
+
+    const restored = await restoreMediaAsset("asset-1")
+    expect(restored.id).toBe(asset.id)
   })
 
   it("lists assets with DB-level linked, unlinked, and paginated queries", async () => {
+    globalThis.fetch = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            events: [],
+            nextSeq: 0,
+            hasMore: false,
+          }),
+          { status: 200 }
+        )
+      )
+    )
     vi.mocked(prisma.mediaAsset.findMany).mockResolvedValueOnce([
       {
         ...asset,
@@ -231,7 +302,10 @@ describe("media asset service", () => {
     })
     expect(prisma.mediaAsset.findMany).toHaveBeenLastCalledWith({
       where: {
-        status: { in: ["ACTIVE", "DELETE_FAILED"] },
+        OR: [
+          { status: { in: ["ACTIVE", "TRASHED", "DELETE_FAILED"] } },
+          { status: "DELETED", articleReferences: { some: {} } },
+        ],
         articleReferences: { some: {} },
       },
       orderBy: { createdAt: "desc" },
@@ -258,7 +332,12 @@ describe("media asset service", () => {
     vi.mocked(prisma.mediaAsset.count).mockResolvedValueOnce(1)
 
     await expect(
-      listMediaAssets({ status: "unlinked", query: "unused", page: 2, pageSize: 12 })
+      listMediaAssets({
+        status: "unlinked",
+        query: "unused",
+        page: 2,
+        pageSize: 12,
+      })
     ).resolves.toMatchObject({
       total: 1,
       page: 2,
@@ -267,7 +346,10 @@ describe("media asset service", () => {
     })
     expect(prisma.mediaAsset.findMany).toHaveBeenLastCalledWith({
       where: {
-        status: { in: ["ACTIVE", "DELETE_FAILED"] },
+        OR: [
+          { status: { in: ["ACTIVE", "TRASHED", "DELETE_FAILED"] } },
+          { status: "DELETED", articleReferences: { some: {} } },
+        ],
         displayName: { contains: "unused", mode: "insensitive" },
         articleReferences: { none: {} },
       },
@@ -321,153 +403,39 @@ describe("media asset service", () => {
     })
   })
 
-  it("removes references and cover before deleting the object", async () => {
-    vi.mocked(prisma.mediaAsset.findUnique).mockResolvedValue(asset as never)
-    vi.mocked(prisma.article.findMany).mockResolvedValue([article] as never)
-    vi.mocked(prisma.mediaAsset.delete).mockResolvedValue(asset as never)
-
-    const result = await deleteMediaAsset("asset-1", "admin-1")
-
-    expect(prisma.article.findMany).toHaveBeenCalledWith({
-      where: {
-        mediaReferences: {
-          some: {
-            mediaAssetId: asset.id,
-          },
-        },
-      },
-      select: expect.objectContaining({
-        id: true,
-        content: true,
-        cover: true,
-      }),
-    })
-    expect(tx.mediaAsset.update).toHaveBeenCalledWith({
-      where: { id: asset.id },
-      data: { status: "DELETING" },
-    })
-    expect(tx.articleMediaReference.deleteMany).toHaveBeenCalledWith({
-      where: { mediaAssetId: asset.id },
-    })
-    expect(tx.article.update).toHaveBeenCalledWith({
-      where: { id: article.id },
-      data: expect.objectContaining({
-        content: "Intro\n",
-        cover: null,
-        lastEditedByUserId: "admin-1",
-      }),
-    })
-    expect(tx.articleRevision.create).toHaveBeenCalled()
-    expect(storageProvider.delete).toHaveBeenCalledWith(asset.objectKey)
-    expect(prisma.mediaAsset.delete).toHaveBeenCalledWith({
-      where: { id: asset.id },
-    })
-    expect(result).toMatchObject({
-      status: "DELETED",
-      affectedArticleCount: 1,
-    })
-  })
-
-  it("keeps a failed deletion retryable", async () => {
-    vi.mocked(prisma.mediaAsset.findUnique).mockResolvedValue(asset as never)
-    vi.mocked(prisma.article.findMany).mockResolvedValue([] as never)
-    storageProvider.delete.mockRejectedValue(new Error("storage down"))
-    vi.mocked(prisma.mediaAsset.update).mockResolvedValue({
-      ...asset,
-      status: "DELETE_FAILED",
-    } as never)
-
-    await expect(deleteMediaAsset("asset-1", "admin-1")).resolves.toMatchObject(
-      {
-        status: "DELETE_FAILED",
-      }
-    )
-    expect(prisma.mediaAsset.update).toHaveBeenCalledWith({
-      where: { id: asset.id },
-      data: { status: "DELETE_FAILED" },
-    })
-
-    storageProvider.delete.mockResolvedValue(undefined)
-    vi.mocked(prisma.mediaAsset.findUnique).mockResolvedValue({
-      ...asset,
-      status: "DELETE_FAILED",
-    } as never)
-    vi.mocked(prisma.mediaAsset.delete).mockResolvedValue(asset as never)
-
-    await expect(retryMediaAssetDeletion("asset-1")).resolves.toMatchObject({
-      status: "DELETED",
-    })
-    expect(prisma.mediaAsset.delete).toHaveBeenCalledWith({
-      where: { id: asset.id },
-    })
-  })
-
-  it("refreshes rewritten article HTML before object storage deletion completes", async () => {
-    vi.mocked(prisma.mediaAsset.findUnique).mockResolvedValue(asset as never)
-    vi.mocked(prisma.article.findMany).mockResolvedValue([article] as never)
-    const request = new Request(
-      "https://blog.moeblue.top/articles/first-article"
-    )
-    const render = async () =>
-      new Response("rewritten article", {
-        headers: { "content-type": "text/html" },
-      })
-    await (await publicPageCache.respond(request, render)).text()
-
-    let cacheStatus: string | null = null
-    storageProvider.delete.mockImplementationOnce(async () => {
-      const response = await publicPageCache.respond(request, render)
-      cacheStatus = response.headers.get("x-page-cache")
-      await response.text()
-    })
-    await deleteMediaAsset(asset.id, "admin-1")
-    expect(cacheStatus).toBe("MISS")
-  })
-
-  it("does not mutate the database when an affected article cannot be rewritten", async () => {
-    vi.mocked(prisma.mediaAsset.findUnique).mockResolvedValue(asset as never)
-    vi.mocked(prisma.article.findMany).mockResolvedValue([
-      { ...article, content: "<Broken" },
-    ] as never)
-
-    await expect(deleteMediaAsset("asset-1", "admin-1")).rejects.toThrow(
-      "MEDIA_REFERENCE_REWRITE_FAILED"
-    )
-    expect(prisma.$transaction).not.toHaveBeenCalled()
-    expect(storageProvider.delete).not.toHaveBeenCalled()
-  })
-
-  it("enforces Article.version optimistic lock when rewriting linked articles on delete", async () => {
-    const versionedArticle = {
-      ...article,
-      version: "11111111-1111-4111-8111-111111111111",
+  it("trashes an asset on default delete without rewriting articles", async () => {
+    const trashedDto = {
+      id: asset.id,
+      displayName: asset.displayName,
+      objectKey: asset.objectKey,
+      publicUrl: asset.publicUrl,
+      originalFilename: asset.originalFilename,
+      mimeType: asset.mimeType,
+      sizeBytes: asset.sizeBytes,
+      etag: "etag-1",
+      status: "TRASHED",
+      version: 2,
+      createdBy: "tok-1",
+      createdAt: asset.createdAt.toISOString(),
+      updatedAt: asset.updatedAt.toISOString(),
+      trashedAt: "2026-12-25T10:00:00.000Z",
+      deletedAt: null,
     }
-    vi.mocked(prisma.mediaAsset.findUnique).mockResolvedValue(asset as never)
-    vi.mocked(prisma.article.findMany).mockResolvedValue([
-      versionedArticle,
-    ] as never)
-    tx.article.update.mockRejectedValueOnce(
-      Object.assign(new Error("Record to update not found"), { code: "P2025" })
-    )
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ data: trashedDto }), { status: 200 })
+      )
 
-    await expect(deleteMediaAsset("asset-1", "admin-1")).rejects.toThrow(
-      "ARTICLE_VERSION_CONFLICT"
-    )
-    expect(tx.article.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: {
-          id: versionedArticle.id,
-          version: versionedArticle.version,
-        },
-      })
-    )
-    expect(storageProvider.delete).not.toHaveBeenCalled()
+    await expect(deleteMediaAsset("asset-1", "admin-1")).resolves.toEqual({
+      assetId: "asset-1",
+      status: "TRASHED",
+      affectedArticleCount: 0,
+    })
+    expect(tx.article.update).not.toHaveBeenCalled()
   })
 
   it("executes remote protected permanent purge (requiring TRASHED, rewriting articles, preserving DELETED tombstone, and supporting retry)", async () => {
-    const originalEnv = { ...process.env }
-    const originalFetch = globalThis.fetch
-    process.env.MEDIA_BACKEND = "remote"
     process.env.MEDIA_SERVICE_URL = "https://media.moeblue.top"
     process.env.MEDIA_SERVICE_TOKEN = "im_blog_purge_token"
 

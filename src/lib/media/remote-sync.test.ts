@@ -4,10 +4,7 @@ import type { MediaAssetDto } from "@level-insouciant/media-client"
 import {
   listMediaAssets,
 } from "@/lib/media/assets"
-import {
-  getMediaBackendMode,
-  getRemoteMediaServiceConfig,
-} from "@/lib/media/config"
+import { getRemoteMediaServiceConfig } from "@/lib/media/config"
 import {
   completeRemoteUploadSession,
   createRemoteUploadSession,
@@ -71,7 +68,6 @@ beforeEach(() => {
   vi.clearAllMocks()
   resetRemoteSyncThrottleForTests()
   process.env = { ...originalEnv }
-  delete process.env.MEDIA_BACKEND
   delete process.env.MEDIA_SERVICE_URL
   delete process.env.MEDIA_SERVICE_TOKEN
 })
@@ -82,17 +78,10 @@ afterEach(() => {
 })
 
 describe("remote media backend config & projection sync", () => {
-  it("defaults MEDIA_BACKEND to local and fails explicitly in remote mode without falling back", () => {
-    expect(getMediaBackendMode()).toBe("local")
-
-    process.env.MEDIA_BACKEND = "remote"
-    expect(getMediaBackendMode()).toBe("remote")
+  it("fails explicitly when remote service credentials are missing", () => {
     expect(() => getRemoteMediaServiceConfig()).toThrow(
       "MEDIA_SERVICE_UNAVAILABLE"
     )
-
-    process.env.MEDIA_BACKEND = "invalid"
-    expect(() => getMediaBackendMode()).toThrow("MEDIA_STORAGE_NOT_CONFIGURED")
   })
 
   it("skips stale versions and resolves UnresolvedMediaReference rows on projection upsert", async () => {
@@ -161,7 +150,6 @@ describe("remote media backend config & projection sync", () => {
   })
 
   it("ingests paginated changes and marks DELETED tombstone without deleting local MediaAsset row", async () => {
-    process.env.MEDIA_BACKEND = "remote"
     process.env.MEDIA_SERVICE_URL = "https://media.moeblue.top"
     process.env.MEDIA_SERVICE_TOKEN = "im_test_token"
 
@@ -248,7 +236,6 @@ describe("remote media backend config & projection sync", () => {
   })
 
   it("creates delegated upload sessions and verifies completion authoritatively", async () => {
-    process.env.MEDIA_BACKEND = "remote"
     process.env.MEDIA_SERVICE_URL = "https://media.moeblue.top"
     process.env.MEDIA_SERVICE_TOKEN = "im_secret_server_token"
 
@@ -424,7 +411,6 @@ describe("remote media backend config & projection sync", () => {
     expect(result?.status).toBe("TRASHED")
 
     // 2. Monotonic sync cursor never regresses when another instance already persisted a higher lastSeq
-    process.env.MEDIA_BACKEND = "remote"
     process.env.MEDIA_SERVICE_URL = "https://media.moeblue.top"
     process.env.MEDIA_SERVICE_TOKEN = "im_test_token"
     vi.mocked(prisma.mediaSyncState.findUnique).mockResolvedValue({

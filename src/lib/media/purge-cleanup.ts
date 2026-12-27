@@ -56,7 +56,7 @@ export const articleForMediaSelect = {
   publishedAt: true,
 } as const
 
-export function isPrismaRecordNotFound(error: unknown): boolean {
+function isPrismaRecordNotFound(error: unknown): boolean {
   return (
     typeof error === "object" &&
     error !== null &&

@@ -34,7 +34,6 @@ export function getMediaServiceErrorResponse(error: unknown): Response {
     code === "ARTICLE_VERSION_CONFLICT" ||
     code === "MEDIA_UPLOAD_CONFLICT" ||
     code === "MEDIA_UPLOAD_NOT_COMPLETED" ||
-    code === "MEDIA_REMOTE_MODE_DISABLED" ||
     code === "MEDIA_ASSET_VERSION_CONFLICT"
   ) {
     return Response.json({ error: code }, { status: 409 })

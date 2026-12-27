@@ -11,11 +11,9 @@ import {
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import type { MediaAssetSummary } from "@/lib/media/assets"
-import type { MediaBackendMode } from "@/lib/media/config"
 
 type MediaAssetCardProps = {
   asset: MediaAssetSummary
-  backend?: MediaBackendMode
   priority?: boolean
   onOpen: (asset: MediaAssetSummary) => void
   onChanged: (updatedAsset?: MediaAssetSummary) => void
@@ -25,7 +23,6 @@ type MediaAssetCardProps = {
 
 const MediaAssetCard = memo(function MediaAssetCard({
   asset,
-  backend = "local",
   priority = false,
   onOpen,
   onChanged,
@@ -71,15 +68,10 @@ const MediaAssetCard = memo(function MediaAssetCard({
   }
 
   async function handleDelete(mode: "default" | "retry" | "purge" = "default") {
-    const isRemote = backend === "remote"
     if (
       mode === "default" &&
       !window.confirm(
-        isRemote
-          ? "确定将该图片移入图床回收站吗？原图链接和文章引用仍会保留，可随时恢复。"
-          : asset.linkedArticleCount > 0
-            ? `该图片已关联 ${asset.linkedArticleCount} 篇文章，删除后会从文章正文和封面中移除引用。确定继续吗？`
-            : "该图片尚未关联文章，确定从对象存储和媒体库中删除吗？"
+        "确定将该图片移入图床回收站吗？原图链接和文章引用仍会保留，可随时恢复。"
       )
     ) {
       return
@@ -236,13 +228,11 @@ const MediaAssetCard = memo(function MediaAssetCard({
             : "未关联文章"}
         </p>
 
-        {asset.status === "DELETE_FAILED" && backend === "remote" ? (
+        {asset.status === "DELETE_FAILED" ? (
           <p className="mt-2 text-xs text-[var(--admin-warning)]">
             远端彻底删除未完成，关联文章引用暂未改动；如已修复权限或网络问题，请点击下方重试彻底删除。
           </p>
-        ) : asset.status === "DELETED" &&
-          asset.linkedArticleCount > 0 &&
-          backend === "remote" ? (
+        ) : asset.status === "DELETED" && asset.linkedArticleCount > 0 ? (
           <p className="mt-2 text-xs text-[var(--admin-warning)]">
             远端原图已删除，但仍有 {asset.linkedArticleCount} 篇关联文章引用待清理；修复文章或冲突后请点击下方重试清理。
           </p>
@@ -254,9 +244,8 @@ const MediaAssetCard = memo(function MediaAssetCard({
 
         <div className="mt-4 flex flex-wrap gap-2">
           {!(
-            backend === "remote" &&
-            (asset.status === "DELETE_FAILED" ||
-              (asset.status === "DELETED" && asset.linkedArticleCount > 0))
+            asset.status === "DELETE_FAILED" ||
+            (asset.status === "DELETED" && asset.linkedArticleCount > 0)
           ) ? (
             <>
               <Button
@@ -304,22 +293,20 @@ const MediaAssetCard = memo(function MediaAssetCard({
                 )}
                 恢复
               </Button>
-              {backend === "remote" ? (
-                <Button
-                  type="button"
-                  variant="destructive"
-                  size="sm"
-                  onClick={() => void handleDelete("purge")}
-                  disabled={isBusy}
-                >
-                  {isBusy ? (
-                    <LoaderCircle className="size-3.5 animate-spin" />
-                  ) : (
-                    <Trash2 className="size-3.5" aria-hidden="true" />
-                  )}
-                  彻底删除
-                </Button>
-              ) : null}
+              <Button
+                type="button"
+                variant="destructive"
+                size="sm"
+                onClick={() => void handleDelete("purge")}
+                disabled={isBusy}
+              >
+                {isBusy ? (
+                  <LoaderCircle className="size-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="size-3.5" aria-hidden="true" />
+                )}
+                彻底删除
+              </Button>
             </>
           ) : asset.status === "DELETE_FAILED" ||
             (asset.status === "DELETED" && asset.linkedArticleCount > 0) ? (
@@ -333,11 +320,7 @@ const MediaAssetCard = memo(function MediaAssetCard({
               {isBusy ? (
                 <LoaderCircle className="size-3.5 animate-spin" />
               ) : null}
-              {asset.status === "DELETED"
-                ? "重试清理引用"
-                : backend === "remote"
-                  ? "重试彻底删除"
-                  : "重试删除"}
+              {asset.status === "DELETED" ? "重试清理引用" : "重试彻底删除"}
             </Button>
           ) : (
             <Button
@@ -352,7 +335,7 @@ const MediaAssetCard = memo(function MediaAssetCard({
               ) : (
                 <Trash2 className="size-3.5" aria-hidden="true" />
               )}
-              {backend === "remote" ? "移入回收站" : "删除"}
+              移入回收站
             </Button>
           )}
         </div>
