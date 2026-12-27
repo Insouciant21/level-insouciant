@@ -14,7 +14,7 @@ Level Insouciant 是一个基于 Astro 和 PostgreSQL 的自托管小型博客 C
 - 自动生成 Sitemap、RSS、robots.txt 和 Open Graph 图片。
 - 用户注册与登录、个人资料、评论与回复、点赞和阅读统计。
 - 管理后台提供文章、评论、标签、媒体、统计和站点设置管理。
-- 媒体文件支持本地直连对象存储（阿里云 OSS、腾讯云 COS、Cloudflare R2），也支持接入独立图床服务（`apps/media`，基于 Cloudflare Workers + R2 + D1 + Access），具备受保护永久删除、文章引用清理与 CDN 精确缓存清除能力。
+- 媒体文件统一接入仓库内独立图床服务（`apps/media`，基于 Cloudflare Workers + R2 + D1 + Access），支持 50 MiB 会话直传、SHA-256 原子去重、无损原图宽高解析、Cloudflare Image Transformations 按预设缩放、外链转存 R2、受保护永久删除、文章引用清理与 CDN 精确缓存清除。
 - 配套 Studio Light-table 独立图床管理台、AI Agent MCP 端点、Typora CLI 脚本以及 PicGo 桌面版 / CLI 专属插件（`packages/picgo-plugin-moeblue-media`）。
 - 支持通过 Docker Compose 部署，并在 Web 服务启动前自动执行 Prisma 迁移。
 

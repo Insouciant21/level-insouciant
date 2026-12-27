@@ -6,7 +6,7 @@
 
 - **公开图片 CDN**：`https://pic.moeblue.top` 直接由 R2 Bucket `insouciant21-pic` 提供只读访问（不经过 Worker，不消耗 Worker 请求配额）。
 - **独立图床 Worker**：`https://media.moeblue.top`（`apps/media`，配置位于 `cloudflare.config.ts`，Worker 名 `level-insouciant-media`，D1 库 `level-insouciant-media`）。
-  - `/` 与 `/admin-api/*`：受 Cloudflare Access Zero Trust 保护，Worker 校验 `Cf-Access-Jwt-Assertion` RS256 签名、`aud`、`iss` 与 `ADMIN_EMAILS`。管理台采用 Studio Light-table 界面（中性灰双主题、可折叠侧栏、网格/列表切换、底部胶片条、4 底板透明检视器、可缩放灯箱、全局拖拽/粘贴上传与跨页上传 HUD）。
+  - `/` 与 `/admin-api/*`：受 Cloudflare Access Zero Trust 保护，Worker 校验 `Cf-Access-Jwt-Assertion` RS256 签名、`aud`、`iss` 与 `ADMIN_EMAILS`。管理台采用 Studio Light-table 界面（中性灰双主题、可折叠侧栏、网格/列表切换、批量多选操作、格式筛选与排序、存储概览、底部胶片条、4 底板透明检视器、自定义复制模板、外链转存 R2、可缩放灯箱、全局拖拽/粘贴上传与跨页上传 HUD）。
   - `/api/v1/*` 与 `/mcp`：Cloudflare Access 配置 Bypass，由 Worker 强制校验 Bearer API Token（SHA-256 摘要 + Scope）或短期 `uploadToken`。
 - **博客本地投影**：博客（`https://blog.moeblue.top`）通过 `/api/v1/changes` 增量同步到 PostgreSQL `MediaAsset`，保留关联文章、未解析引用（`UnresolvedMediaReference`）和受保护永久删除能力。
 - **客户端接入**：
@@ -48,6 +48,7 @@ echo "$SECRET_VALUE" | pnpm --filter @level-insouciant/media exec cf workers sec
 | 名称 | 类型 | 说明 |
 |---|---|---|
 | `PUBLIC_BASE_URL` | Var | `https://pic.moeblue.top` |
+| `IMAGE_TRANSFORMS_ENABLED` | Var | 生产为 `true`（配合 Zone WAF 白名单启用 `thumb` / `display` 两档 Cloudflare Image Transformations 变体） |
 | `PURGE_POLICY` | Var | 生产为 `protected`（仅允许 `PROTECTED_PURGE_TOKEN_IDS` 执行永久删除），独立部署可设 `standalone` |
 | `CF_ACCESS_TEAM_DOMAIN` | Var | `insouciant21.cloudflareaccess.com` |
 | `ADMIN_EMAILS` | Var | 管理员邮箱白名单（逗号分隔） |
@@ -59,7 +60,7 @@ echo "$SECRET_VALUE" | pnpm --filter @level-insouciant/media exec cf workers sec
 ## 生产切流与旧 R2 写凭据收缩清单
 
 1. **前置数据库迁移（不停机预备）**：
-   - 应用生产 D1 迁移 `0001_init.sql`、`0002_leases.sql`、`0003_cdn_purge_queue.sql`。
+   - 应用生产 D1 迁移 `0001_init.sql` 至 `0005_asset_sha256.sql`（通过 `pnpm --filter @level-insouciant/media d1:migrate:prod`）。
    - 在博客 PostgreSQL 应用 Prisma 迁移 `20261225_remote_media_projection`（确保 `MediaAssetStatus.TRASHED` 枚举与 `Article.mediaReferencesIncomplete` 列已就绪）。
    - 保持生产 Worker **暂不配置 `PROTECTED_PURGE_TOKEN_IDS`**（受保护永久删除处于禁用状态）。
    - （可选预热）可先运行一次 `apps/media/scripts/migrate-from-pg.mjs` 导入历史存量资产，以缩短维护切换窗口。

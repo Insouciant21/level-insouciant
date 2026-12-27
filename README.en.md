@@ -14,7 +14,7 @@ Live demo: [blog.moeblue.top](https://blog.moeblue.top)
 - Generated Sitemap, RSS, robots.txt, and Open Graph images.
 - User registration and sign-in, profiles, threaded comments, likes, and view statistics.
 - Administration for articles, comments, tags, media, statistics, and site settings.
-- Media storage supports direct object storage (Alibaba Cloud OSS, Tencent Cloud COS, or Cloudflare R2) as well as the standalone Media Service (`apps/media` on Cloudflare Workers + R2 + D1 + Access) with protected purge, article reference cleanup, and exact-URL CDN cache purging.
+- Media storage connects to the standalone Media Service (`apps/media` on Cloudflare Workers + R2 + D1 + Access), supporting 50 MiB direct session uploads, atomic SHA-256 deduplication, lossless dimension extraction, Cloudflare Image Transformations presets, external URL import to R2, protected purge, article reference cleanup, and exact-URL CDN cache purging.
 - Includes the Studio Light-table media console, AI Agent MCP endpoint, Typora CLI uploader, and dedicated PicGo Desktop / CLI plugin (`packages/picgo-plugin-moeblue-media`).
 - Docker Compose deployment with automatic Prisma migrations before the Web service starts.
 
@@ -66,25 +66,16 @@ The development server runs at <http://localhost:4321> by default. Set `SITE_URL
 
 ### Media storage
 
-Two media backend modes are supported via `MEDIA_BACKEND`:
+The blog connects to the standalone media service `apps/media` (Cloudflare Workers + R2 + D1 + Access), incrementally syncing asset projections into PostgreSQL via `/api/v1/changes` with protected purge (linked article cleanup + Cloudflare Zone exact-URL CDN cache purging).
 
-1. **Standalone remote media service (recommended, `MEDIA_BACKEND="remote"`)**: Connects to `apps/media` (Cloudflare Workers + R2 + D1 + Access), incrementally syncing asset projections via `/api/v1/changes` with protected purge and Cloudflare Zone cache invalidation.
+| Variable                  | Required | Description                                                                                 |
+| ------------------------- | -------- | ------------------------------------------------------------------------------------------- |
+| `MEDIA_SERVICE_URL`       | Yes      | Base origin of the standalone media service (e.g. `https://media.moeblue.top`).             |
+| `MEDIA_SERVICE_TOKEN`     | Yes      | Blog server Bearer token issued by the standalone media console.                            |
+| `MEDIA_TRANSFORM_ENABLED` | No       | Set to `true` to rewrite allowlisted static images via Cloudflare Image Transformations.    |
+| `MEDIA_PUBLIC_BASE_URL`   | No       | Public read origin of the media bucket (e.g. `https://pic.moeblue.top`) for the allowlist. |
 
-| Variable              | Required | Description                                                               |
-| --------------------- | -------- | ------------------------------------------------------------------------- |
-| `MEDIA_BACKEND`       | Yes      | Set to `remote` to enable the standalone media service (defaults `local`). |
-| `MEDIA_SERVICE_URL`   | Yes      | Base origin of the standalone media service (e.g. `https://media.moeblue.top`). |
-| `MEDIA_SERVICE_TOKEN` | Yes      | Blog server Bearer token issued by the standalone media console.          |
-
-2. **Direct object storage (default, `MEDIA_BACKEND="local"`)**: Set `MEDIA_STORAGE_PROVIDER` to `oss`, `cos`, or `r2`, then configure the corresponding variables. The blog and article editor remain usable without media storage, but image uploads fail with a configuration message.
-
-| Provider          | Variables                                                                                                                        |
-| ----------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| Alibaba Cloud OSS | `OSS_REGION`, `OSS_BUCKET`, `OSS_ACCESS_KEY_ID`, `OSS_ACCESS_KEY_SECRET`, and `OSS_PUBLIC_BASE_URL`; `OSS_ENDPOINT` is optional. |
-| Tencent Cloud COS | `COS_REGION`, `COS_BUCKET`, `COS_SECRET_ID`, `COS_SECRET_KEY`, and `COS_PUBLIC_BASE_URL`.                                        |
-| Cloudflare R2     | `R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and `R2_PUBLIC_BASE_URL`; `R2_ENDPOINT` is optional.   |
-
-Each `*_PUBLIC_BASE_URL` must point to a domain from which uploaded objects can be read publicly. A trailing slash is optional.
+The blog and article editor remain usable without `MEDIA_SERVICE_URL` / `MEDIA_SERVICE_TOKEN`, while admin media uploads and sync return `MEDIA_SERVICE_UNAVAILABLE`.
 
 ## Standalone media service & ecosystem (`apps/media` & `packages/`)
 
@@ -175,8 +166,8 @@ content/          Local article import sources (ignored by Git by default)
 
 ## Data and upgrades
 
-- PostgreSQL is the persistent source of truth for articles, users, comments, engagement, and site settings. In `MEDIA_BACKEND=local`, PostgreSQL also owns media metadata; in `MEDIA_BACKEND=remote`, Cloudflare D1 is the authoritative media store while PostgreSQL holds synced projections and article reference links.
-- Object storage (or standalone R2) stores uploaded media files; the database stores metadata and public URLs.
+- PostgreSQL is the persistent source of truth for articles, users, comments, engagement, and site settings. Cloudflare D1 (owned by `apps/media`) is the authoritative media store, while PostgreSQL holds synced projections and article reference links.
+- Cloudflare R2 (via `apps/media`) stores uploaded media files; the database stores metadata and public URLs.
 - Back up both PostgreSQL and object storage before production upgrades.
 - `docker compose up --build -d` runs `prisma migrate deploy` before starting the Web service. The Web service stays stopped if migrations fail.
 - If the database container name, network, or database name changes, update the network and override values in `compose.yaml`.
