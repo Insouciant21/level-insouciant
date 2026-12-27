@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import { getCurrentAdmin } from "@/lib/auth"
 import { createMediaAsset, listMediaAssets } from "@/lib/media/assets"
-import { GET, POST } from "@/server/endpoints/api/admin/media"
+import { GET, POST } from "@/pages/api/admin/media"
 
 vi.mock("@/lib/auth", () => ({
   getCurrentAdmin: vi.fn(),
@@ -32,7 +32,9 @@ describe("GET /api/admin/media", () => {
   it("requires an administrator", async () => {
     vi.mocked(getCurrentAdmin).mockResolvedValue(null)
 
-    const response = await GET(new Request("http://localhost/api/admin/media"))
+    const response = await GET({
+      request: new Request("http://localhost/api/admin/media"),
+    })
 
     expect(response.status).toBe(401)
     expect(await response.json()).toEqual({ error: "AUTH_REQUIRED" })
@@ -40,11 +42,11 @@ describe("GET /api/admin/media", () => {
   })
 
   it("passes search, filter, and pagination to the service", async () => {
-    const response = await GET(
-      new Request(
+    const response = await GET({
+      request: new Request(
         "http://localhost/api/admin/media?query=screen&status=linked&page=2&pageSize=12"
-      )
-    )
+      ),
+    })
 
     expect(response.status).toBe(200)
     expect(listMediaAssets).toHaveBeenCalledWith({
@@ -59,12 +61,12 @@ describe("GET /api/admin/media", () => {
 
 describe("POST /api/admin/media", () => {
   it("rejects requests without a file", async () => {
-    const response = await POST(
-      new Request("http://localhost/api/admin/media", {
+    const response = await POST({
+      request: new Request("http://localhost/api/admin/media", {
         method: "POST",
         body: new FormData(),
-      })
-    )
+      }),
+    })
 
     expect(response.status).toBe(400)
     expect(await response.json()).toEqual({ error: "INVALID_MEDIA_FILE" })
@@ -80,12 +82,12 @@ describe("POST /api/admin/media", () => {
       id: "asset-1",
     } as never)
 
-    const response = await POST(
-      new Request("http://localhost/api/admin/media", {
+    const response = await POST({
+      request: new Request("http://localhost/api/admin/media", {
         method: "POST",
         body: formData,
-      })
-    )
+      }),
+    })
 
     expect(response.status).toBe(201)
     expect(createMediaAsset).toHaveBeenCalledWith({
@@ -105,12 +107,12 @@ describe("POST /api/admin/media", () => {
       new Error("INVALID_MEDIA_TYPE")
     )
 
-    const response = await POST(
-      new Request("http://localhost/api/admin/media", {
+    const response = await POST({
+      request: new Request("http://localhost/api/admin/media", {
         method: "POST",
         body: formData,
-      })
-    )
+      }),
+    })
 
     expect(response.status).toBe(400)
     expect(await response.json()).toEqual({ error: "INVALID_MEDIA_TYPE" })

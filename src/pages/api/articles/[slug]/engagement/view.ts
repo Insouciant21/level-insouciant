@@ -1,6 +1,24 @@
-import type { APIRoute } from "astro"
-import * as handlers from "@/server/endpoints/api/articles/[slug]/engagement/view"
-export const POST: APIRoute = (ctx) =>
-  handlers.POST(ctx.request, {
-    params: Promise.resolve(ctx.params as { slug: string }),
+import type { APIContext } from "astro"
+
+import {
+  attachBehaviorViewerCookie,
+  getOrCreateBehaviorViewerId,
+} from "@/lib/behavior-session"
+import { isArticlePublished } from "@/lib/content"
+import { recordPageView } from "@/lib/behavior"
+
+export async function POST({ params }: Pick<APIContext, "params">) {
+  const slug = params.slug ?? ""
+  if (!(await isArticlePublished(slug))) {
+    return Response.json({ error: "NOT_FOUND" }, { status: 404 })
+  }
+
+  const { viewerId, isNew } = await getOrCreateBehaviorViewerId()
+  const result = await recordPageView(slug, viewerId)
+  const response = Response.json(result)
+
+  return attachBehaviorViewerCookie(response, {
+    viewerId,
+    shouldSet: isNew,
   })
+}

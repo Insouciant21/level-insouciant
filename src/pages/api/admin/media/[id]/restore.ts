@@ -1,6 +1,22 @@
-import type { APIRoute } from "astro"
-import * as handlers from "@/server/endpoints/api/admin/media/[id]/restore"
-export const POST: APIRoute = (ctx) =>
-  handlers.POST(ctx.request, {
-    params: Promise.resolve(ctx.params as { id: string }),
-  })
+import type { APIContext } from "astro"
+
+import { getCurrentAdmin } from "@/lib/auth"
+import { restoreMediaAsset } from "@/lib/media/assets"
+import { getMediaServiceErrorResponse } from "@/server/media-error-response"
+
+export async function POST({ params }: Pick<APIContext, "params">) {
+  const admin = await getCurrentAdmin()
+
+  if (!admin) {
+    return Response.json({ error: "AUTH_REQUIRED" }, { status: 401 })
+  }
+
+  const id = params.id ?? ""
+
+  try {
+    const asset = await restoreMediaAsset(id)
+    return Response.json(asset)
+  } catch (error) {
+    return getMediaServiceErrorResponse(error)
+  }
+}

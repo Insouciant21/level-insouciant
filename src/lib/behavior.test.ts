@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest"
-import { GET, POST } from "@/server/endpoints/api/articles/[slug]/engagement"
-import { GET as getComments } from "@/server/endpoints/api/articles/[slug]/comments"
-import { POST as legacyView } from "@/server/endpoints/api/articles/[slug]/engagement/view"
+import { GET, POST } from "@/pages/api/articles/[slug]/engagement"
+import { GET as getComments } from "@/pages/api/articles/[slug]/comments"
+import { POST as legacyView } from "@/pages/api/articles/[slug]/engagement/view"
 
 const db = vi.hoisted(() => ({
   pageView: {
@@ -29,7 +29,7 @@ vi.mock("@/lib/behavior-session", () => ({
   }),
   attachBehaviorViewerCookie: (r: Response) => r,
 }))
-const route = { params: Promise.resolve({ slug: "post" }) }
+const params = { slug: "post" }
 const request = new Request("https://example.org/", {
   method: "POST",
   headers: { "Idempotency-Key": "a".repeat(32) },
@@ -42,8 +42,8 @@ afterEach(() => {
 it("reuses the insert key even if the cookie response was lost", async () => {
   vi.stubEnv("DATABASE_URL", "mock")
   db.pageView.count.mockRejectedValueOnce(new Error("lost"))
-  expect((await POST(request, route)).status).toBe(503)
-  const response = await POST(request, route)
+  expect((await POST({ request, params })).status).toBe(503)
+  const response = await POST({ request, params })
   expect(await response.json()).toEqual({
     viewRecorded: true,
     views: 7,
@@ -63,11 +63,11 @@ it("reuses the insert key even if the cookie response was lost", async () => {
 it("retains read-only GET and unkeyed legacy view", async () => {
   vi.stubEnv("DATABASE_URL", "mock")
   const req = new Request("https://example.org/")
-  expect((await GET(req, route)).status).toBe(200)
-  expect((await POST(req, route)).status).toBe(400)
+  expect((await GET({ params })).status).toBe(200)
+  expect((await POST({ request: req, params })).status).toBe(400)
   expect(db.pageView.createMany).not.toHaveBeenCalled()
   expect(db.pageView.create).not.toHaveBeenCalled()
-  expect(await (await legacyView(req, route)).json()).toEqual({ views: 7 })
+  expect(await (await legacyView({ params })).json()).toEqual({ views: 7 })
 })
 it("paginates by root and rejects corrupt cursors", async () => {
   vi.stubEnv("DATABASE_URL", "mock")
@@ -83,7 +83,10 @@ it("paginates by root and rejects corrupt cursors", async () => {
     .mockResolvedValueOnce([row("a", null), row("b", "a"), row("c", "b")])
     .mockResolvedValueOnce([])
   const read = (query: string) =>
-    getComments(new Request("https://example.org/?limit=1" + query), route)
+    getComments({
+      request: new Request("https://example.org/?limit=1" + query),
+      params,
+    })
   expect((await read("&cursor=invalid")).status).toBe(400)
   const page = await (await read("")).json()
   expect(page.comments[0].replies[0].replies[0].replyToAuthorName).toBe("b")

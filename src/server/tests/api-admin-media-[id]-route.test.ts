@@ -7,7 +7,7 @@ import {
   renameMediaAsset,
   retryMediaAssetDeletion,
 } from "@/lib/media/assets"
-import { DELETE, GET, PATCH } from "@/server/endpoints/api/admin/media/[id]"
+import { DELETE, GET, PATCH } from "@/pages/api/admin/media/[id]"
 
 vi.mock("@/lib/auth", () => ({
   getCurrentAdmin: vi.fn(),
@@ -21,7 +21,7 @@ vi.mock("@/lib/media/assets", () => ({
 }))
 
 const admin = { id: "admin-1", role: "ADMIN" }
-const params = { params: Promise.resolve({ id: "asset-1" }) }
+const params = { id: "asset-1" }
 
 beforeEach(() => {
   vi.clearAllMocks()
@@ -37,10 +37,7 @@ describe("GET /api/admin/media/:id", () => {
     }
     vi.mocked(getMediaAssetDetails).mockResolvedValue(details as never)
 
-    const response = await GET(
-      new Request("http://localhost/api/admin/media/asset-1"),
-      params
-    )
+    const response = await GET({ params })
 
     expect(response.status).toBe(200)
     expect(getMediaAssetDetails).toHaveBeenCalledWith("asset-1")
@@ -50,10 +47,7 @@ describe("GET /api/admin/media/:id", () => {
   it("returns not found when the media asset does not exist", async () => {
     vi.mocked(getMediaAssetDetails).mockResolvedValue(null)
 
-    const response = await GET(
-      new Request("http://localhost/api/admin/media/missing"),
-      { params: Promise.resolve({ id: "missing" }) }
-    )
+    const response = await GET({ params: { id: "missing" } })
 
     expect(response.status).toBe(404)
     expect(await response.json()).toEqual({ error: "MEDIA_ASSET_NOT_FOUND" })
@@ -64,13 +58,13 @@ describe("PATCH /api/admin/media/:id", () => {
   it("requires an administrator", async () => {
     vi.mocked(getCurrentAdmin).mockResolvedValue(null)
 
-    const response = await PATCH(
-      new Request("http://localhost/api/admin/media/asset-1", {
+    const response = await PATCH({
+      request: new Request("http://localhost/api/admin/media/asset-1", {
         method: "PATCH",
         body: JSON.stringify({ displayName: "Renamed" }),
       }),
-      params
-    )
+      params,
+    })
 
     expect(response.status).toBe(401)
     expect(renameMediaAsset).not.toHaveBeenCalled()
@@ -82,13 +76,13 @@ describe("PATCH /api/admin/media/:id", () => {
       displayName: "Renamed",
     } as never)
 
-    const response = await PATCH(
-      new Request("http://localhost/api/admin/media/asset-1", {
+    const response = await PATCH({
+      request: new Request("http://localhost/api/admin/media/asset-1", {
         method: "PATCH",
         body: JSON.stringify({ displayName: "Renamed" }),
       }),
-      params
-    )
+      params,
+    })
 
     expect(response.status).toBe(200)
     expect(renameMediaAsset).toHaveBeenCalledWith("asset-1", "Renamed")
@@ -99,13 +93,13 @@ describe("PATCH /api/admin/media/:id", () => {
   })
 
   it("rejects an invalid rename body", async () => {
-    const response = await PATCH(
-      new Request("http://localhost/api/admin/media/asset-1", {
+    const response = await PATCH({
+      request: new Request("http://localhost/api/admin/media/asset-1", {
         method: "PATCH",
         body: "not json",
       }),
-      params
-    )
+      params,
+    })
 
     expect(response.status).toBe(400)
     expect(await response.json()).toEqual({
@@ -122,12 +116,12 @@ describe("DELETE /api/admin/media/:id", () => {
       affectedArticleCount: 2,
     })
 
-    const response = await DELETE(
-      new Request("http://localhost/api/admin/media/asset-1", {
+    const response = await DELETE({
+      request: new Request("http://localhost/api/admin/media/asset-1", {
         method: "DELETE",
       }),
-      params
-    )
+      params,
+    })
 
     expect(response.status).toBe(200)
     expect(deleteMediaAsset).toHaveBeenCalledWith("asset-1", admin.id)
@@ -144,12 +138,12 @@ describe("DELETE /api/admin/media/:id", () => {
       affectedArticleCount: 0,
     })
 
-    const response = await DELETE(
-      new Request("http://localhost/api/admin/media/asset-1?retry=1", {
+    const response = await DELETE({
+      request: new Request("http://localhost/api/admin/media/asset-1?retry=1", {
         method: "DELETE",
       }),
-      params
-    )
+      params,
+    })
 
     expect(response.status).toBe(200)
     expect(retryMediaAssetDeletion).toHaveBeenCalledWith("asset-1", admin.id)
@@ -161,12 +155,12 @@ describe("DELETE /api/admin/media/:id", () => {
       new Error("MEDIA_REFERENCE_REWRITE_FAILED")
     )
 
-    const response = await DELETE(
-      new Request("http://localhost/api/admin/media/asset-1", {
+    const response = await DELETE({
+      request: new Request("http://localhost/api/admin/media/asset-1", {
         method: "DELETE",
       }),
-      params
-    )
+      params,
+    })
 
     expect(response.status).toBe(409)
     expect(await response.json()).toEqual({

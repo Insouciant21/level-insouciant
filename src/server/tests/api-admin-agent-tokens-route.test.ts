@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import { getCurrentAdmin } from "@/lib/auth"
 import { issueAgentToken, updateAgentToken } from "@/lib/agent-tokens"
-import { PATCH, POST } from "@/server/endpoints/api/admin/agent-tokens"
+import { PATCH, POST } from "@/pages/api/admin/agent-tokens"
 
 vi.mock("@/lib/auth", () => ({
   getCurrentAdmin: vi.fn(),
@@ -30,16 +30,16 @@ describe("POST /api/admin/agent-tokens", () => {
   it("passes custom days or null (never-expiring) when creating a token", async () => {
     vi.mocked(issueAgentToken).mockResolvedValue("li_secret")
 
-    const response = await POST(
-      new Request("http://localhost/api/admin/agent-tokens", {
+    const response = await POST({
+      request: new Request("http://localhost/api/admin/agent-tokens", {
         method: "POST",
         body: JSON.stringify({
           name: "ChatGPT",
           access: "PUBLISH",
           days: 180,
         }),
-      })
-    )
+      }),
+    })
 
     expect(response.status).toBe(201)
     expect(issueAgentToken).toHaveBeenCalledWith("admin-1", {
@@ -48,16 +48,16 @@ describe("POST /api/admin/agent-tokens", () => {
       days: 180,
     })
 
-    const neverResponse = await POST(
-      new Request("http://localhost/api/admin/agent-tokens", {
+    const neverResponse = await POST({
+      request: new Request("http://localhost/api/admin/agent-tokens", {
         method: "POST",
         body: JSON.stringify({
           name: "Permanent",
           access: "READ",
           days: null,
         }),
-      })
-    )
+      }),
+    })
 
     expect(neverResponse.status).toBe(201)
     expect(issueAgentToken).toHaveBeenLastCalledWith("admin-1", {
@@ -72,24 +72,24 @@ describe("PATCH /api/admin/agent-tokens", () => {
   it("requires an administrator", async () => {
     vi.mocked(getCurrentAdmin).mockResolvedValue(null)
 
-    const response = await PATCH(
-      new Request("http://localhost/api/admin/agent-tokens", {
+    const response = await PATCH({
+      request: new Request("http://localhost/api/admin/agent-tokens", {
         method: "PATCH",
         body: JSON.stringify({ id: "tok-1", access: "PUBLISH" }),
-      })
-    )
+      }),
+    })
 
     expect(response.status).toBe(401)
     expect(updateAgentToken).not.toHaveBeenCalled()
   })
 
   it("rejects empty or invalid updates", async () => {
-    const response = await PATCH(
-      new Request("http://localhost/api/admin/agent-tokens", {
+    const response = await PATCH({
+      request: new Request("http://localhost/api/admin/agent-tokens", {
         method: "PATCH",
         body: JSON.stringify({ id: "tok-1" }),
-      })
-    )
+      }),
+    })
 
     expect(response.status).toBe(400)
     expect(await response.json()).toEqual({ error: "INVALID_TOKEN_SETTINGS" })
@@ -97,21 +97,21 @@ describe("PATCH /api/admin/agent-tokens", () => {
 
   it("returns 404 when the token does not exist and 409 when revoked", async () => {
     vi.mocked(updateAgentToken).mockResolvedValueOnce({ status: "not_found" })
-    const missing = await PATCH(
-      new Request("http://localhost/api/admin/agent-tokens", {
+    const missing = await PATCH({
+      request: new Request("http://localhost/api/admin/agent-tokens", {
         method: "PATCH",
         body: JSON.stringify({ id: "tok-1", access: "READ" }),
-      })
-    )
+      }),
+    })
     expect(missing.status).toBe(404)
 
     vi.mocked(updateAgentToken).mockResolvedValueOnce({ status: "revoked" })
-    const revoked = await PATCH(
-      new Request("http://localhost/api/admin/agent-tokens", {
+    const revoked = await PATCH({
+      request: new Request("http://localhost/api/admin/agent-tokens", {
         method: "PATCH",
         body: JSON.stringify({ id: "tok-1", days: 30 }),
-      })
-    )
+      }),
+    })
     expect(revoked.status).toBe(409)
     expect(await revoked.json()).toEqual({ error: "TOKEN_REVOKED" })
   })
@@ -130,12 +130,12 @@ describe("PATCH /api/admin/agent-tokens", () => {
       token: updated as never,
     })
 
-    const response = await PATCH(
-      new Request("http://localhost/api/admin/agent-tokens", {
+    const response = await PATCH({
+      request: new Request("http://localhost/api/admin/agent-tokens", {
         method: "PATCH",
         body: JSON.stringify({ id: "tok-1", access: "PUBLISH", days: 90 }),
-      })
-    )
+      }),
+    })
 
     expect(response.status).toBe(200)
     expect(updateAgentToken).toHaveBeenCalledWith("admin-1", {
@@ -150,12 +150,12 @@ describe("PATCH /api/admin/agent-tokens", () => {
       status: "updated",
       token: permanent as never,
     })
-    const neverResponse = await PATCH(
-      new Request("http://localhost/api/admin/agent-tokens", {
+    const neverResponse = await PATCH({
+      request: new Request("http://localhost/api/admin/agent-tokens", {
         method: "PATCH",
         body: JSON.stringify({ id: "tok-1", days: null }),
-      })
-    )
+      }),
+    })
     expect(neverResponse.status).toBe(200)
     expect(updateAgentToken).toHaveBeenLastCalledWith("admin-1", {
       id: "tok-1",

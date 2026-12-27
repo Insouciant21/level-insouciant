@@ -1,6 +1,21 @@
-import type { APIRoute } from "astro"
-import * as handlers from "@/server/endpoints/api/articles/[slug]/engagement/like"
-export const POST: APIRoute = (ctx) =>
-  handlers.POST(ctx.request, {
-    params: Promise.resolve(ctx.params as { slug: string }),
-  })
+import type { APIContext } from "astro"
+
+import { getCurrentUser } from "@/lib/auth"
+import { isArticlePublished } from "@/lib/content"
+import { toggleLike } from "@/lib/behavior"
+
+export async function POST({ params }: Pick<APIContext, "params">) {
+  const slug = params.slug ?? ""
+  if (!(await isArticlePublished(slug))) {
+    return Response.json({ error: "NOT_FOUND" }, { status: 404 })
+  }
+
+  const user = await getCurrentUser()
+
+  if (!user) {
+    return Response.json({ error: "AUTH_REQUIRED" }, { status: 401 })
+  }
+
+  const result = await toggleLike(slug, user.id)
+  return Response.json(result)
+}
