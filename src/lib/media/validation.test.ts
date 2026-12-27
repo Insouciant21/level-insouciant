@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest"
 import {
   MAX_MEDIA_FILE_SIZE,
   validateImageFileMetadata,
-} from "@/lib/media/validation"
+} from "@level-insouciant/media-client"
 
 describe("image upload validation", () => {
   it("accepts each supported image type at the size limit", () => {
