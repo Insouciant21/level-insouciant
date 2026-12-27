@@ -8,6 +8,7 @@ import {
 import {
   MediaServiceError,
   uploadDirectBytesWithMeta,
+  validateImageFileMetadata,
 } from "@level-insouciant/media-client"
 
 import {
@@ -42,7 +43,6 @@ import {
   getObjectStorageProvider,
 } from "@/lib/media/storage"
 import type { MediaProviderKey } from "@/lib/media/types"
-import { validateImageFileMetadata } from "@/lib/media/validation"
 
 export type MediaListStatus = "all" | "linked" | "unlinked"
 

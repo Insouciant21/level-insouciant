@@ -1,5 +1,6 @@
 import { ArticleEngagementPanel } from "./article-engagement-panel"
 import { IslandProvider } from "@/components/providers/island-provider"
+import { QueryProvider } from "@/components/providers/query-provider"
 export default function ArticleEngagementIsland({
   slug,
   location,
@@ -9,7 +10,9 @@ export default function ArticleEngagementIsland({
 }) {
   return (
     <IslandProvider location={location}>
-      <ArticleEngagementPanel slug={slug} />
+      <QueryProvider>
+        <ArticleEngagementPanel slug={slug} />
+      </QueryProvider>
     </IslandProvider>
   )
 }

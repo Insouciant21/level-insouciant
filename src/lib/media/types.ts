@@ -1,7 +1,8 @@
-export type MediaProviderKey = "oss" | "cos" | "r2"
+import type { AcceptedImageMime } from "@level-insouciant/media-client"
 
-export type AcceptedImageMime =
-  "image/jpeg" | "image/png" | "image/webp" | "image/gif"
+export type { AcceptedImageMime }
+
+export type MediaProviderKey = "oss" | "cos" | "r2"
 
 export type ObjectUploadInput = {
   objectKey: string
