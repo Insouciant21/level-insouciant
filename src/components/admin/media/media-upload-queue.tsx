@@ -9,7 +9,7 @@ import {
 import { Check, ImagePlus, LoaderCircle, RotateCcw, X } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
-import { canStartUpload } from "./media-upload-limit"
+import { canStartUpload } from "@level-insouciant/media-client"
 import { uploadMediaFile } from "@/components/admin/media/media-api"
 import type { MediaAssetSummary } from "@/lib/media/assets"
 

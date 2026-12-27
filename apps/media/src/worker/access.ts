@@ -40,10 +40,6 @@ const CLOCK_SKEW_SECONDS = 30
 
 const jwksCache = new Map<string, { keys: AccessJwk[]; fetchedAt: number }>()
 
-export function clearJwksCacheForTest() {
-  jwksCache.clear()
-}
-
 function base64UrlToUint8Array(input: string): Uint8Array {
   const padded = input
     .replace(/-/g, "+")
@@ -112,7 +108,7 @@ async function fetchJwks(
   return []
 }
 
-export async function verifyAccessJwtDetailed(input: {
+async function verifyAccessJwtDetailed(input: {
   token: string
   keys: AccessJwk[]
   teamDomain: string

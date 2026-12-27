@@ -15,7 +15,7 @@ export type PerfectScrollbarConstructor = new (
   options?: PerfectScrollbarOptions
 ) => PerfectScrollbarInstance
 
-export const defaultPerfectScrollbarOptions = {
+const defaultPerfectScrollbarOptions = {
   suppressScrollX: true,
   wheelPropagation: false,
   // The library floors bounding-box heights; zoom can create a false 1px overflow.

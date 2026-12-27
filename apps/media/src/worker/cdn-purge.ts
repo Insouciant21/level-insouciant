@@ -80,7 +80,7 @@ export async function purgeCdnCacheUrl(
   }
 }
 
-export async function enqueueFailedCdnPurge(
+async function enqueueFailedCdnPurge(
   env: Pick<Env, "DB">,
   publicUrl: string,
   now: Date = new Date()

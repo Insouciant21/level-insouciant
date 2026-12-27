@@ -51,7 +51,7 @@ export function resetRemoteSyncThrottleForTests(): void {
   lastAutoSyncCompletedAt = 0
 }
 
-export function mapRemoteStatusToLocal(
+function mapRemoteStatusToLocal(
   status: MediaAssetDto["status"]
 ): MediaAssetStatus | null {
   switch (status) {

@@ -16,10 +16,6 @@ import type {
 const blogUploadScheduler = createUploadScheduler()
 let cachedBackendPromise: Promise<MediaBackendMode> | null = null
 
-export function resetMediaClientBackendCacheForTests() {
-  cachedBackendPromise = null
-}
-
 async function parseResponse<T>(response: Response): Promise<T> {
   const text = await response.text()
   let payload: unknown = null

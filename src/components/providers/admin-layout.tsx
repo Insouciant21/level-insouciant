@@ -1,6 +1,6 @@
 import type { ComponentProps } from "react"
 import { AdminShell } from "@/components/admin/admin-shell"
-import AdminPageTransition from "@/components/admin/admin-page-transition"
+import { MotionReveal } from "@/components/motion/page-transition"
 import { LocationContext } from "@/lib/navigation"
 export default function AdminLayout({
   location,
@@ -9,7 +9,7 @@ export default function AdminLayout({
   return (
     <LocationContext.Provider value={location}>
       <AdminShell {...props}>
-        <AdminPageTransition>{props.children}</AdminPageTransition>
+        <MotionReveal variant="terminal">{props.children}</MotionReveal>
       </AdminShell>
     </LocationContext.Provider>
   )

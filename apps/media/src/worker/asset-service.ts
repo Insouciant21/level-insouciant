@@ -56,7 +56,7 @@ export class MediaAppError extends Error {
   }
 }
 
-export async function findActiveAssetBySha256(
+async function findActiveAssetBySha256(
   env: Env,
   input: {
     sha256: string

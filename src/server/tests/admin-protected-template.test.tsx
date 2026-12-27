@@ -18,14 +18,25 @@ vi.mock("@/components/motion/page-transition", () => ({
   ),
 }))
 
-import AdminProtectedTemplate from "@/components/admin/admin-page-transition"
+vi.mock("@/components/admin/admin-shell", () => ({
+  AdminShell: ({ children }: { children: ReactNode }) => (
+    <div data-testid="admin-shell">{children}</div>
+  ),
+}))
 
-describe("AdminProtectedTemplate", () => {
+import AdminLayout from "@/components/providers/admin-layout"
+
+describe("AdminLayout", () => {
   it("wraps protected content in the terminal page transition", () => {
     render(
-      <AdminProtectedTemplate>
+      <AdminLayout
+        location="/admin/dashboard"
+        userName="Admin"
+        siteIconUrl="/favicon.ico"
+        siteName="Blog"
+      >
         <p>Admin content</p>
-      </AdminProtectedTemplate>
+      </AdminLayout>
     )
 
     expect(

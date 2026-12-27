@@ -9,7 +9,7 @@ export type StudioToastData = {
   onAction?: () => void
 }
 
-export const studioToastManager = Toast.createToastManager()
+const studioToastManager = Toast.createToastManager()
 
 export function pushStudioToast(options: {
   title: string

@@ -1,4 +1,4 @@
-export function slugifySegment(value: string) {
+function slugifySegment(value: string) {
   return value
     .trim()
     .toLowerCase()

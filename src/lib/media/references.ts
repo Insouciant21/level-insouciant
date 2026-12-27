@@ -339,17 +339,6 @@ function matchesTargetUrl(
   return canonicalizeReferenceUrl(candidateUrl) === targetCanonical
 }
 
-export function countImageReference(source: string, publicUrl: string): number {
-  const targetCanonical = canonicalizeReferenceUrl(publicUrl)
-  return extractImageReferences(source).reduce(
-    (count, reference) =>
-      matchesTargetUrl(reference.url, targetCanonical)
-        ? count + reference.count
-        : count,
-    0
-  )
-}
-
 export function hasMissingImageAlt(source: string): boolean {
   let tree: MdxNode
   try {
