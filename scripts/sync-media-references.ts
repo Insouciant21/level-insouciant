@@ -2,7 +2,10 @@ import { PrismaPg } from "@prisma/adapter-pg"
 import { PrismaClient } from "@prisma/client"
 import { Pool } from "pg"
 
-import { syncArticleMediaReferences } from "./media-reference-sync.mjs"
+import {
+  collectArticleMediaUrlReferencesDetailed,
+  syncArticleMediaReferences,
+} from "@/lib/media/reference-sync"
 
 async function main() {
   if (!process.env.DATABASE_URL) {
@@ -27,7 +30,15 @@ async function main() {
     })
 
     for (const article of articles) {
-      await syncArticleMediaReferences(prisma, article)
+      const precomputed = collectArticleMediaUrlReferencesDetailed(
+        article.content,
+        article.cover
+      )
+      await prisma.$transaction(async (tx) => {
+        await syncArticleMediaReferences(tx, article, precomputed, {
+          enforceBlockedStatus: false,
+        })
+      })
     }
 
     console.log(`Synced media references for ${articles.length} article(s).`)

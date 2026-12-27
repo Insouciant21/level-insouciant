@@ -6,10 +6,11 @@ import { PrismaPg } from "@prisma/adapter-pg"
 import { PrismaClient } from "@prisma/client"
 import { Pool } from "pg"
 
+import { buildSearchDocument } from "@/lib/content-search"
 import {
-  collectArticleMediaUrlReferences,
-  syncArticleMediaReferencesInTx,
-} from "./media-reference-sync.mjs"
+  collectArticleMediaUrlReferencesDetailed,
+  syncArticleMediaReferences,
+} from "@/lib/media/reference-sync"
 
 const cwd = process.cwd()
 const sourceDirectories = [
@@ -17,25 +18,46 @@ const sourceDirectories = [
   path.join(cwd, "content", "articles"),
 ]
 
-function buildSearchDocument(input) {
-  return [input.title, input.desc, input.category, input.tags.join(" "), input.content].join(" ").trim()
-}
-
-async function resolveArticlesDirectory() {
+async function resolveArticlesDirectory(): Promise<string> {
   for (const directory of sourceDirectories) {
     try {
       const stat = await fs.stat(directory)
       if (stat.isDirectory()) {
         return directory
       }
-    } catch {}
+    } catch {
+      // Try next fallback seed directory.
+    }
   }
 
   throw new Error("No article seed directory found.")
 }
 
-function assertFrontmatter(data, filePath) {
-  const requiredFields = ["title", "desc", "date", "tags", "category", "cover", "draft", "slug"]
+type ArticleFrontmatter = {
+  title: string
+  desc: string
+  date: string
+  tags: string[]
+  category: string
+  cover: string
+  draft: boolean
+  slug: string
+}
+
+function assertFrontmatter(
+  data: Record<string, unknown>,
+  filePath: string
+): ArticleFrontmatter {
+  const requiredFields = [
+    "title",
+    "desc",
+    "date",
+    "tags",
+    "category",
+    "cover",
+    "draft",
+    "slug",
+  ] as const
 
   for (const field of requiredFields) {
     if (!(field in data)) {
@@ -43,7 +65,10 @@ function assertFrontmatter(data, filePath) {
     }
   }
 
-  if (!Array.isArray(data.tags) || !data.tags.every((tag) => typeof tag === "string")) {
+  if (
+    !Array.isArray(data.tags) ||
+    !data.tags.every((tag): tag is string => typeof tag === "string")
+  ) {
     throw new Error(`Invalid "tags" frontmatter in ${filePath}`)
   }
 
@@ -60,7 +85,7 @@ function assertFrontmatter(data, filePath) {
     desc: String(data.desc),
     date: String(data.date),
     tags: data.tags,
-    category: String(data.category),
+    category: data.category,
     cover: String(data.cover),
     draft: data.draft,
     slug: String(data.slug),
@@ -80,7 +105,9 @@ async function main() {
   const prisma = new PrismaClient({ adapter })
 
   try {
-    const files = (await fs.readdir(articlesDirectory)).filter((file) => file.endsWith(".mdx")).sort()
+    const files = (await fs.readdir(articlesDirectory))
+      .filter((file) => file.endsWith(".mdx"))
+      .sort()
 
     for (const fileName of files) {
       const filePath = path.join(articlesDirectory, fileName)
@@ -95,7 +122,7 @@ async function main() {
         content: parsed.content,
       })
 
-      const precomputed = collectArticleMediaUrlReferences(
+      const precomputed = collectArticleMediaUrlReferencesDetailed(
         parsed.content,
         frontmatter.cover
       )
@@ -117,7 +144,7 @@ async function main() {
             draft: frontmatter.draft,
             publishedAt: new Date(frontmatter.date),
             legacySourcePath: path.relative(cwd, filePath),
-            mediaReferencesIncomplete: Boolean(precomputed.parseFailed),
+            mediaReferencesIncomplete: precomputed.parseFailed,
           },
           update: {
             title: frontmatter.title,
@@ -130,7 +157,7 @@ async function main() {
             draft: frontmatter.draft,
             publishedAt: new Date(frontmatter.date),
             legacySourcePath: path.relative(cwd, filePath),
-            mediaReferencesIncomplete: Boolean(precomputed.parseFailed),
+            mediaReferencesIncomplete: precomputed.parseFailed,
           },
           select: {
             id: true,
@@ -140,14 +167,13 @@ async function main() {
           },
         })
 
-        await syncArticleMediaReferencesInTx(tx, saved, {
-          precomputed,
-          enforceBlockedStatus: true,
-        })
+        await syncArticleMediaReferences(tx, saved, precomputed)
       })
     }
 
-    console.log(`Imported ${files.length} article(s) from ${path.relative(cwd, articlesDirectory)}.`)
+    console.log(
+      `Imported ${files.length} article(s) from ${path.relative(cwd, articlesDirectory)}.`
+    )
   } finally {
     await prisma.$disconnect()
     await pool.end()
