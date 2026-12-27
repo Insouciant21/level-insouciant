@@ -1,5 +1,4 @@
 import { getCurrentAdmin } from "@/lib/auth"
-import { getMediaBackendMode } from "@/lib/media/config"
 import {
   normalizeMediaServiceError,
   syncRemoteMediaChanges,
@@ -14,13 +13,6 @@ export async function POST() {
   }
 
   try {
-    if (getMediaBackendMode() !== "remote") {
-      return Response.json(
-        { error: "MEDIA_REMOTE_MODE_DISABLED" },
-        { status: 409 }
-      )
-    }
-
     const result = await syncRemoteMediaChanges({ force: true })
     return Response.json(result)
   } catch (error) {

@@ -8,7 +8,7 @@
 - **独立图床 Worker**：`https://media.moeblue.top`（`apps/media`，配置位于 `cloudflare.config.ts`，Worker 名 `level-insouciant-media`，D1 库 `level-insouciant-media`）。
   - `/` 与 `/admin-api/*`：受 Cloudflare Access Zero Trust 保护，Worker 校验 `Cf-Access-Jwt-Assertion` RS256 签名、`aud`、`iss` 与 `ADMIN_EMAILS`。管理台采用 Studio Light-table 界面（中性灰双主题、可折叠侧栏、网格/列表切换、底部胶片条、4 底板透明检视器、可缩放灯箱、全局拖拽/粘贴上传与跨页上传 HUD）。
   - `/api/v1/*` 与 `/mcp`：Cloudflare Access 配置 Bypass，由 Worker 强制校验 Bearer API Token（SHA-256 摘要 + Scope）或短期 `uploadToken`。
-- **博客本地投影**：博客（`https://blog.moeblue.top`）在 `MEDIA_BACKEND=remote` 下通过 `/api/v1/changes` 增量同步到 PostgreSQL `MediaAsset`，保留关联文章、未解析引用（`UnresolvedMediaReference`）和受保护永久删除能力。
+- **博客本地投影**：博客（`https://blog.moeblue.top`）通过 `/api/v1/changes` 增量同步到 PostgreSQL `MediaAsset`，保留关联文章、未解析引用（`UnresolvedMediaReference`）和受保护永久删除能力。
 - **客户端接入**：
   - **PicGo 桌面版（≥ 2.3.1） / PicGo-Core CLI（≥ 1.5.0）**：推荐使用仓库专属插件 [packages/picgo-plugin-moeblue-media](../../packages/picgo-plugin-moeblue-media/README.md)（支持 50 MiB 会话直传与可选相册删图同步回收站）；免构建备选为 `picgo-plugin-web-uploader`（`POST /api/v1/assets`，单文件上限 5 MB）。
   - **Typora / 命令行脚本**：[scripts/upload-cli.mjs](./scripts/upload-cli.mjs) 支持 50 MiB 会话直传与多图按序输出直链。
@@ -71,7 +71,7 @@ echo "$SECRET_VALUE" | pnpm --filter @level-insouciant/media exec cf workers sec
      - 若存在 `mismatched`（如预热后在旧端改名或状态变化），按 PG 最终值更新对应 D1 记录后重跑对账；
      - 若存在 `extraInRemote`（预热后在旧端已删除、但 D1 仍残留的记录），核实确属已删除资产后从 D1 清理（若独立图床中刻意预先上传了与博客无关的资产，仅在确认清单无误后显式使用 `--allow-extra-remote` 放行并逐条复核）。
 4. **启动新版博客远程模式（永久删除仍保持禁用）**：
-   - 将博客升级至本版本镜像，并在博客 `.env` 中设置 `MEDIA_BACKEND="remote"`、`MEDIA_SERVICE_URL="https://media.moeblue.top"`、`MEDIA_SERVICE_TOKEN="<blog-server-prod token>"` 启动 `web` 容器。
+   - 将博客升级至本版本镜像，并在博客 `.env` 中设置 `MEDIA_SERVICE_URL="https://media.moeblue.top"`、`MEDIA_SERVICE_TOKEN="<blog-server-prod token>"` 启动 `web` 容器。
 5. **执行新版存量文章引用重建并核对（开放永久删除前必须执行）**：
    - 旧版扫描器不会为字面量 JSX 图片标签（如 `<img src="..." />`、`<MdxBodyImage />`、`<source srcSet="..." />`）或引用式图片建立 `ArticleMediaReference`。在旧版写入全部退出并完成步骤 4 切换后，必须使用本版本脚本对存量文章执行一次全量引用重建。
    - 注意：生产精简镜像（`Dockerfile` 的 `runner` 阶段）**不包含 `scripts/` 目录**。请在具备完整仓库依赖并已执行 `pnpm prisma generate` 的环境（如宿主机仓库检出目录，或构建阶段临时容器）注入生产 `DATABASE_URL` 后执行：

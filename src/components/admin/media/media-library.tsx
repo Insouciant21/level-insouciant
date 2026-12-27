@@ -297,20 +297,18 @@ function MediaLibrary({ initialData }: MediaLibraryProps) {
             </select>
           </label>
           <div className="flex gap-2">
-            {data.backend === "remote" ? (
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => void handleManualSync()}
-                disabled={isSyncing || isLoading}
-              >
-                <RefreshCw
-                  className={isSyncing ? "size-4 animate-spin" : "size-4"}
-                  aria-hidden="true"
-                />
-                同步远端
-              </Button>
-            ) : null}
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => void handleManualSync()}
+              disabled={isSyncing || isLoading}
+            >
+              <RefreshCw
+                className={isSyncing ? "size-4 animate-spin" : "size-4"}
+                aria-hidden="true"
+              />
+              同步远端
+            </Button>
             <Button
               type="button"
               variant="outline"
@@ -371,7 +369,6 @@ function MediaLibrary({ initialData }: MediaLibraryProps) {
                 <MediaAssetCard
                   key={asset.id}
                   asset={asset}
-                  backend={data.backend}
                   priority={index < PRIORITY_THUMBNAIL_COUNT}
                   onOpen={handleOpenAsset}
                   onChanged={handleAssetChanged}
