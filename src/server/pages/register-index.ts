@@ -4,10 +4,10 @@ import { getCurrentUser } from "@/lib/auth"
 import { createPageMetadata } from "@/lib/seo"
 import { getSiteConfig } from "@/lib/site-config"
 type RegisterPageProps = {
-  searchParams: Promise<{
+  searchParams: {
     error?: string
     next?: string
-  }>
+  }
 }
 const errorMessages: Record<string, string> = {
   DATABASE_NOT_CONFIGURED: "数据库尚未配置完成，暂时无法注册。",
@@ -16,15 +16,15 @@ const errorMessages: Record<string, string> = {
   RESERVED_EMAIL: "这个邮箱已被保留，请使用其他邮箱注册。",
 }
 export async function load({ searchParams }: RegisterPageProps) {
-  const [user, params] = await Promise.all([getCurrentUser(), searchParams])
-  const next = safeRedirect(params.next ?? "")
+  const user = await getCurrentUser()
+  const next = safeRedirect(searchParams.next ?? "")
 
   if (user) {
     redirect(next)
   }
 
-  const error = params.error
-    ? (errorMessages[params.error] ?? "注册失败，请稍后再试。")
+  const error = searchParams.error
+    ? (errorMessages[searchParams.error] ?? "注册失败，请稍后再试。")
     : null
 
   return { next, error }

@@ -6,8 +6,7 @@ import {
   generateMetadata,
 } from "@/server/pages/categories-category-index"
 const input = {
-  params: Promise.resolve(Astro.params as { category: string }),
-  searchParams: Promise.resolve(Object.fromEntries(Astro.url.searchParams)),
+  params: { category: Astro.params.category ?? "" },
 }
 const data = await load(input)
 const metadata = await generateMetadata(input)

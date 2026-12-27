@@ -2,9 +2,9 @@ import type { Metadata } from "@/types/seo"
 import { createPageMetadata } from "@/lib/seo"
 import { getSiteConfig } from "@/lib/site-config"
 type AdminNewArticlePageProps = {
-  searchParams: Promise<{
+  searchParams: {
     error?: string
-  }>
+  }
 }
 const errorMessages: Record<string, string> = {
   ARTICLE_SLUG_TAKEN: "这个 slug 已经存在了，请换一个新的。",
@@ -15,9 +15,8 @@ const errorMessages: Record<string, string> = {
   MEDIA_STORAGE_NOT_CONFIGURED: "图片存储尚未配置，请联系管理员。",
 }
 export async function load({ searchParams }: AdminNewArticlePageProps) {
-  const params = await searchParams
-  const message = params.error
-    ? (errorMessages[params.error] ?? "创建失败，请稍后再试。")
+  const message = searchParams.error
+    ? (errorMessages[searchParams.error] ?? "创建失败，请稍后再试。")
     : null
 
   return { message, publishedAt: new Date().toISOString().slice(0, 10) }

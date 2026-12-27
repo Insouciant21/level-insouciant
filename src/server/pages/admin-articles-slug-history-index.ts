@@ -4,17 +4,15 @@ import { getArticleRevisionHistory } from "@/lib/content-admin"
 import { createPageMetadata } from "@/lib/seo"
 import { getSiteConfig } from "@/lib/site-config"
 type AdminArticleHistoryPageProps = {
-  params: Promise<{
+  params: {
     slug: string
-  }>
-  searchParams: Promise<{
+  }
+  searchParams: {
     restored?: string
     error?: string
-  }>
+  }
 }
-function getPageMessage(
-  params: Awaited<AdminArticleHistoryPageProps["searchParams"]>
-) {
+function getPageMessage(params: AdminArticleHistoryPageProps["searchParams"]) {
   if (params.restored) {
     return "历史版本已恢复，当前文章也同步生成了一条新的修订记录。"
   }
@@ -33,7 +31,7 @@ export async function load({
   params,
   searchParams,
 }: AdminArticleHistoryPageProps) {
-  const [{ slug }, query] = await Promise.all([params, searchParams])
+  const { slug } = params
   const history = await getArticleRevisionHistory(slug)
 
   if (!history) {
@@ -41,7 +39,7 @@ export async function load({
   }
 
   const { article, revisions } = history
-  const message = getPageMessage(query)
+  const message = getPageMessage(searchParams)
 
   return { slug, article, revisions, message }
 }

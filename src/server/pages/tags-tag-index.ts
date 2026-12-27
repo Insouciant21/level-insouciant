@@ -4,12 +4,12 @@ import { getArticlesByTag } from "@/lib/content"
 import { createPageMetadata } from "@/lib/seo"
 import { getSiteConfig } from "@/lib/site-config"
 type TagPageProps = {
-  params: Promise<{
+  params: {
     tag: string
-  }>
+  }
 }
 export async function load({ params }: TagPageProps) {
-  const { tag } = await params
+  const { tag } = params
   const archive = await getArticlesByTag(tag)
 
   if (!archive) {
@@ -21,7 +21,7 @@ export async function load({ params }: TagPageProps) {
 export async function generateMetadata({
   params,
 }: TagPageProps): Promise<Metadata> {
-  const { tag } = await params
+  const { tag } = params
   const [archive, siteConfig] = await Promise.all([
     getArticlesByTag(tag),
     getSiteConfig(),

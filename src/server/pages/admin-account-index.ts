@@ -6,21 +6,20 @@ import { requireAdmin } from "@/lib/auth"
 import { createPageMetadata } from "@/lib/seo"
 import { getSiteConfig } from "@/lib/site-config"
 type AdminAccountPageProps = {
-  searchParams: Promise<AccountPageSearchParams>
+  searchParams: AccountPageSearchParams
 }
 export async function load({ searchParams }: AdminAccountPageProps) {
   const admin = await requireAdmin()
-  const [profile, comments, params] = await Promise.all([
+  const [profile, comments] = await Promise.all([
     getAccountProfile(admin.id),
     getOwnComments(admin.id),
-    searchParams,
   ])
 
   if (!profile) {
     notFound()
   }
 
-  return { profile, comments, params }
+  return { profile, comments, params: searchParams }
 }
 export async function generateMetadata(): Promise<Metadata> {
   const siteConfig = await getSiteConfig()
