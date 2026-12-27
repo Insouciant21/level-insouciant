@@ -8,7 +8,7 @@ import {
 import { MediaAppError, saveBufferedImageWithSession } from "./asset-service"
 import type { Env } from "./env"
 
-export const MAX_URL_IMPORT_BYTES = 20 * 1024 * 1024
+const MAX_URL_IMPORT_BYTES = 20 * 1024 * 1024
 const IMPORT_FETCH_TIMEOUT_MS = 15_000
 const MAX_REDIRECT_HOPS = 3
 

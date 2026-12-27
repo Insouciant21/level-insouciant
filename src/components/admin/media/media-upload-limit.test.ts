@@ -1,5 +1,5 @@
 import { expect, it } from "vitest"
-import { canStartUpload } from "./media-upload-limit"
+import { canStartUpload } from "@level-insouciant/media-client"
 
 const mb = 1024 * 1024
 it("allows three small uploads and two medium uploads", () => {

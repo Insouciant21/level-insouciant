@@ -2,13 +2,23 @@ import { describe, expect, it } from "vitest"
 
 import {
   canonicalizeReferenceUrl,
-  countImageReference,
   extractFallbackImageReferences,
   extractImageReferences,
   hasMissingImageAlt,
   mayContainImageSyntax,
   removeImageReferences,
 } from "@/lib/media/references"
+
+function countImageReference(source: string, publicUrl: string): number {
+  const targetCanonical = canonicalizeReferenceUrl(publicUrl)
+  return extractImageReferences(source).reduce(
+    (count, reference) =>
+      canonicalizeReferenceUrl(reference.url) === targetCanonical
+        ? count + reference.count
+        : count,
+    0
+  )
+}
 
 const firstImageUrl = "https://cdn.example.com/images/first.png"
 const secondImageUrl = "https://cdn.example.com/images/second.png"
