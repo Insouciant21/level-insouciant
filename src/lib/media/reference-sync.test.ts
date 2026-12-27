@@ -242,4 +242,48 @@ describe("article media reference sync", () => {
       })
     ).rejects.toThrow("MEDIA_ASSET_DELETING")
   })
+
+  it("allows full reference resync when enforceBlockedStatus is false", async () => {
+    const deleteMany = vi.fn().mockResolvedValue({ count: 0 })
+    const createMany = vi.fn().mockResolvedValue({ count: 1 })
+    const tx = {
+      mediaAsset: {
+        findMany: vi.fn().mockResolvedValue([
+          {
+            id: "asset-deleting",
+            publicUrl: "https://img.test/post/aaaaaa.png",
+            status: "DELETE_FAILED",
+          },
+        ]),
+      },
+      articleMediaReference: {
+        deleteMany,
+        createMany,
+      },
+    }
+
+    await expect(
+      syncArticleMediaReferences(
+        tx as never,
+        {
+          id: "article-1",
+          content: "![Keep](https://img.test/post/aaaaaa.png)",
+          cover: null,
+        },
+        undefined,
+        { enforceBlockedStatus: false }
+      )
+    ).resolves.toBeUndefined()
+
+    expect(createMany).toHaveBeenCalledWith({
+      data: [
+        {
+          articleId: "article-1",
+          mediaAssetId: "asset-deleting",
+          contentReferenceCount: 1,
+          coverReference: false,
+        },
+      ],
+    })
+  })
 })

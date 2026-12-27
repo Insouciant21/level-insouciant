@@ -76,7 +76,7 @@ echo "$SECRET_VALUE" | pnpm --filter @level-insouciant/media exec cf workers sec
    - 旧版扫描器不会为字面量 JSX 图片标签（如 `<img src="..." />`、`<MdxBodyImage />`、`<source srcSet="..." />`）或引用式图片建立 `ArticleMediaReference`。在旧版写入全部退出并完成步骤 4 切换后，必须使用本版本脚本对存量文章执行一次全量引用重建。
    - 注意：生产精简镜像（`Dockerfile` 的 `runner` 阶段）**不包含 `scripts/` 目录**。请在具备完整仓库依赖并已执行 `pnpm prisma generate` 的环境（如宿主机仓库检出目录，或构建阶段临时容器）注入生产 `DATABASE_URL` 后执行：
      ```bash
-     pnpm prisma generate && DATABASE_URL="<prod_database_url>" node scripts/sync-media-references.mjs
+     pnpm prisma generate && DATABASE_URL="<prod_database_url>" pnpm exec tsx scripts/sync-media-references.ts
      ```
    - 核对脚本以退出码 `0` 完成，并抽查 PostgreSQL 中 `ArticleMediaReference`、`UnresolvedMediaReference` 与 `Article."mediaReferencesIncomplete"` 计数符合预期；**若重建失败，继续保持永久删除禁用（不配置 `PROTECTED_PURGE_TOKEN_IDS`），排查修复并重建成功后再进入下一步。**
 6. **开放受保护永久删除**：

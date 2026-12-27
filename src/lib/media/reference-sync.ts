@@ -193,8 +193,10 @@ export async function syncArticleMediaReferences(
   article: Pick<Article, "id" | "content" | "cover"> & {
     mediaReferencesIncomplete?: boolean
   },
-  precomputed?: CollectedArticleReferences
+  precomputed?: CollectedArticleReferences,
+  options?: { enforceBlockedStatus?: boolean }
 ): Promise<void> {
+  const enforceBlockedStatus = options?.enforceBlockedStatus ?? true
   const { refsByUrl, parseFailed } =
     precomputed ??
     collectArticleMediaUrlReferencesDetailed(article.content, article.cover)
@@ -232,9 +234,11 @@ export async function syncArticleMediaReferences(
     candidateUrls
   )
 
-  for (const asset of matchedAssets) {
-    if (asset.status && BLOCKED_REFERENCE_STATUSES.has(asset.status)) {
-      throw new Error("MEDIA_ASSET_DELETING")
+  if (enforceBlockedStatus) {
+    for (const asset of matchedAssets) {
+      if (asset.status && BLOCKED_REFERENCE_STATUSES.has(asset.status)) {
+        throw new Error("MEDIA_ASSET_DELETING")
+      }
     }
   }
 
