@@ -207,4 +207,3 @@ Node adapter 以 SSR 模式运行，入口为 `dist/server/entry.mjs`。文章�
 
 - `ms` 覆盖中间件处理至响应流结束，包含下游读取等待。`stages.render` 统计取得响应前的处理时间，`stages.mdx` 只统计实际执行的正文渲染。
 - `stages.db` 汇总 Prisma 查询事件的次数及耗时。并行查询耗时之和可能超过请求时间。内存字段 `rss`、`heapUsed` 和 `external` 是进程级字节数。
-- 使用 `node scripts/validation/web-vitals.mjs http://127.0.0.1:4322/` 测量本地页面。脚本通过 Playwright 的 Chromium 注入开发依赖 `web-vitals`，在两种视口执行键盘操作，输出 LCP、INP、CLS、TTFB、HTML 字节数和 DOM 节点数。时间单位为毫秒，缺失指标为 `null`。使用隔离数据库，因为进入文章互动区可能记录浏览。实验室样本不能代表线上用户分位数。
