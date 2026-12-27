@@ -2,9 +2,9 @@ import type { Metadata } from "@/types/seo"
 import { createPageMetadata } from "@/lib/seo"
 import { getSiteConfig } from "@/lib/site-config"
 type AdminLoginPageProps = {
-  searchParams: Promise<{
+  searchParams: {
     error?: string
-  }>
+  }
 }
 const errorMessages: Record<string, string> = {
   DATABASE_NOT_CONFIGURED: "数据库尚未配置完成，暂时无法登录后台。",
@@ -12,12 +12,9 @@ const errorMessages: Record<string, string> = {
   NO_ACCESS: "当前账号没有后台权限。",
 }
 export async function load({ searchParams }: AdminLoginPageProps) {
-  const [params, siteConfig] = await Promise.all([
-    searchParams,
-    getSiteConfig(),
-  ])
-  const error = params.error
-    ? (errorMessages[params.error] ?? "登录失败，请稍后重试。")
+  const siteConfig = await getSiteConfig()
+  const error = searchParams.error
+    ? (errorMessages[searchParams.error] ?? "登录失败，请稍后重试。")
     : null
 
   return { siteConfig, error }

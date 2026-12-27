@@ -2,12 +2,12 @@ import type { Metadata } from "@/types/seo"
 import { createPageMetadata } from "@/lib/seo"
 import { getSiteConfig } from "@/lib/site-config"
 type SearchPageProps = {
-  searchParams: Promise<{
+  searchParams: {
     q?: string
-  }>
+  }
 }
 export async function load({ searchParams }: SearchPageProps) {
-  const { q = "" } = await searchParams
+  const { q = "" } = searchParams
 
   return { q }
 }

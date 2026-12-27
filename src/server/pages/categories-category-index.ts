@@ -4,12 +4,12 @@ import { getArticlesByCategory } from "@/lib/content"
 import { createPageMetadata } from "@/lib/seo"
 import { getSiteConfig } from "@/lib/site-config"
 type CategoryPageProps = {
-  params: Promise<{
+  params: {
     category: string
-  }>
+  }
 }
 export async function load({ params }: CategoryPageProps) {
-  const { category } = await params
+  const { category } = params
   const archive = await getArticlesByCategory(category)
 
   if (!archive) {
@@ -21,7 +21,7 @@ export async function load({ params }: CategoryPageProps) {
 export async function generateMetadata({
   params,
 }: CategoryPageProps): Promise<Metadata> {
-  const { category } = await params
+  const { category } = params
   const [archive, siteConfig] = await Promise.all([
     getArticlesByCategory(category),
     getSiteConfig(),

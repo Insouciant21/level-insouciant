@@ -4,11 +4,9 @@ import Page from "@/views/admin-articles-new-index"
 import { load, generateMetadata } from "@/server/pages/admin-articles-new-index"
 import { requireAdmin } from "@/lib/auth"
 await requireAdmin()
-const input = {
-  params: Promise.resolve(Astro.params),
-  searchParams: Promise.resolve(Object.fromEntries(Astro.url.searchParams)),
-}
-const data = await load(input)
+const data = await load({
+  searchParams: Object.fromEntries(Astro.url.searchParams),
+})
 const metadata = await generateMetadata()
 ---
 

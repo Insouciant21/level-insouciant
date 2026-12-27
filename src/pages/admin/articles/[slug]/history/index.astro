@@ -7,11 +7,10 @@ import {
 } from "@/server/pages/admin-articles-slug-history-index"
 import { requireAdmin } from "@/lib/auth"
 await requireAdmin()
-const input = {
-  params: Promise.resolve(Astro.params as { slug: string }),
-  searchParams: Promise.resolve(Object.fromEntries(Astro.url.searchParams)),
-}
-const data = await load(input)
+const data = await load({
+  params: { slug: Astro.params.slug ?? "" },
+  searchParams: Object.fromEntries(Astro.url.searchParams),
+})
 const metadata = await generateMetadata()
 ---
 

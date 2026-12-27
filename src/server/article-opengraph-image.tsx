@@ -17,15 +17,15 @@ const responseHeaders = {
 }
 
 type ArticleOgImageProps = {
-  params: Promise<{
+  params: {
     slug: string
-  }>
+  }
 }
 
 export default async function ArticleOpenGraphImage({
   params,
 }: ArticleOgImageProps) {
-  const { slug } = await params
+  const { slug } = params
   const [article, siteConfig] = await Promise.all([
     getArticleSummaryBySlug(slug),
     getSiteConfig(),

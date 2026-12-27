@@ -7,7 +7,7 @@ import { requireUser } from "@/lib/auth"
 import { createPageMetadata } from "@/lib/seo"
 import { getSiteConfig } from "@/lib/site-config"
 type AccountPageProps = {
-  searchParams: Promise<AccountPageSearchParams>
+  searchParams: AccountPageSearchParams
 }
 export async function load({ searchParams }: AccountPageProps) {
   const user = await requireUser()
@@ -16,17 +16,16 @@ export async function load({ searchParams }: AccountPageProps) {
     redirect("/admin/account")
   }
 
-  const [profile, comments, params] = await Promise.all([
+  const [profile, comments] = await Promise.all([
     getAccountProfile(user.id),
     getOwnComments(user.id),
-    searchParams,
   ])
 
   if (!profile) {
     notFound()
   }
 
-  return { profile, comments, params }
+  return { profile, comments, params: searchParams }
 }
 export async function generateMetadata(): Promise<Metadata> {
   const siteConfig = await getSiteConfig()

@@ -4,27 +4,27 @@ import { getManagedArticleBySlug } from "@/lib/content-admin"
 import { createPageMetadata } from "@/lib/seo"
 import { getSiteConfig } from "@/lib/site-config"
 type AdminEditArticlePageProps = {
-  params: Promise<{
+  params: {
     slug: string
-  }>
-  searchParams: Promise<{
+  }
+  searchParams: {
     created?: string
     saved?: string
     error?: string
-  }>
+  }
 }
 export async function load({
   params,
   searchParams,
 }: AdminEditArticlePageProps) {
-  const [{ slug }, query] = await Promise.all([params, searchParams])
+  const { slug } = params
   const article = await getManagedArticleBySlug(slug)
 
   if (!article) {
     notFound()
   }
 
-  return { slug, query, article }
+  return { slug, query: searchParams, article }
 }
 export async function generateMetadata(): Promise<Metadata> {
   const siteConfig = await getSiteConfig()
