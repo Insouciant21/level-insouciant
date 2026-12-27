@@ -1,4 +1,4 @@
-import { defineConfig } from "astro/config"
+import { defineConfig, passthroughImageService } from "astro/config"
 import node from "@astrojs/node"
 import react from "@astrojs/react"
 import tailwind from "@tailwindcss/vite"
@@ -8,6 +8,9 @@ export default defineConfig({
   output: "server",
   adapter: node({ mode: "standalone", bodySizeLimit: 55 * 1024 * 1024 }),
   integrations: [react()],
+  image: {
+    service: passthroughImageService(),
+  },
   vite: {
     plugins: [tailwind()],
     resolve: {
