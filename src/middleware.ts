@@ -3,6 +3,7 @@ import { defineMiddleware } from "astro:middleware"
 import { getActionContext } from "astro:actions"
 import { publicPageCache } from "./server/public-page-cache"
 import {
+  readFormDataForOutcome,
   resolveActionResultForForm,
   toFormResponse,
 } from "./server/form-submission"
@@ -45,16 +46,14 @@ export const onRequest = defineMiddleware(async (context, next) => {
             // to their own page URL with ?_action=<name>. Run the action once via
             // Astro's dispatcher and terminate with PRG/error — never render the
             // page (which could re-issue an old session cookie after logout).
-            const formData = await request
-              .clone()
-              .formData()
-              .catch(() => new FormData())
             const result = await action.handler()
+            const formData = await readFormDataForOutcome(request, result)
             response = toFormResponse(
               resolveActionResultForForm({
                 actionName: action.name,
                 result,
                 formData,
+                originPathname: url.pathname,
               })
             )
           } else {

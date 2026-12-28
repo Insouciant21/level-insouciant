@@ -1,13 +1,19 @@
 import { safeRedirect } from "@/server/request-context"
 import { isFormErrorKey, type FormErrorKey } from "@/lib/form-error-keys"
 
-function getAccountFallbackPath(formData: FormData): string {
-  return formData.get("accountRole") === "ADMIN" ? "/admin/account" : "/account"
+function getAccountFallbackPath(
+  formData: FormData,
+  originPathname?: string
+): string {
+  if (formData.get("accountRole") === "ADMIN") return "/admin/account"
+  if (originPathname === "/admin/account") return "/admin/account"
+  return "/account"
 }
 
 export function getFormFallbackPath(
   actionName: string,
-  formData: FormData
+  formData: FormData,
+  originPathname?: string
 ): string {
   const slug = encodeURIComponent(String(formData.get("slug") ?? "").trim())
   switch (actionName) {
@@ -22,7 +28,7 @@ export function getFormFallbackPath(
     case "updateProfileAction":
     case "changePasswordAction":
     case "deleteOwnCommentAction":
-      return getAccountFallbackPath(formData)
+      return getAccountFallbackPath(formData, originPathname)
     case "createArticleAction":
       return "/admin/articles/new"
     case "updateArticleAction":
@@ -60,7 +66,8 @@ function appendErrorParam(path: string, errorKey: FormErrorKey): string {
 export function buildFormErrorRedirect(
   actionName: string,
   errorKey: FormErrorKey,
-  formData: FormData
+  formData: FormData,
+  originPathname?: string
 ): string {
   if (actionName === "userLoginAction") {
     const next = safeRedirect(
@@ -79,13 +86,24 @@ export function buildFormErrorRedirect(
       String(formData.get("redirectTo") ?? "").trim(),
       "/"
     )
+    if (errorKey === "INVALID_CREDENTIALS") {
+      // Account was already created, but auto sign-in failed: send to login so
+      // retrying login does not produce EMAIL_TAKEN on the register page.
+      return appendErrorParam(
+        `/login?next=${encodeURIComponent(next)}`,
+        errorKey
+      )
+    }
     return appendErrorParam(
       `/register?next=${encodeURIComponent(next)}`,
       errorKey
     )
   }
 
-  return appendErrorParam(getFormFallbackPath(actionName, formData), errorKey)
+  return appendErrorParam(
+    getFormFallbackPath(actionName, formData, originPathname),
+    errorKey
+  )
 }
 
 function escapeHtml(value: string): string {
@@ -158,9 +176,10 @@ export function resolveActionResultForForm(input: {
   actionName: string
   result: { data?: unknown; error?: unknown } | undefined
   formData: FormData
+  originPathname?: string
 }): ResolvedFormOutcome {
-  const { actionName, result, formData } = input
-  const fallbackPath = getFormFallbackPath(actionName, formData)
+  const { actionName, result, formData, originPathname } = input
+  const fallbackPath = getFormFallbackPath(actionName, formData, originPathname)
 
   if (!result) {
     return pageOutcome(
@@ -209,9 +228,16 @@ export function resolveActionResultForForm(input: {
       )
     }
 
-    if (isFormErrorKey(rawMessage)) {
+    const isServerConfigKey =
+      rawMessage === "DATABASE_NOT_CONFIGURED" ||
+      rawMessage === "SITE_SETTINGS_SAVE_FAILED"
+    if (
+      isFormErrorKey(rawMessage) &&
+      rawMessage !== "INTERNAL_ERROR" &&
+      (status < 500 || isServerConfigKey)
+    ) {
       return redirectOutcome(
-        buildFormErrorRedirect(actionName, rawMessage, formData)
+        buildFormErrorRedirect(actionName, rawMessage, formData, originPathname)
       )
     }
 
@@ -243,6 +269,39 @@ export function resolveActionResultForForm(input: {
       : fallbackPath
 
   return redirectOutcome(location)
+}
+
+/**
+ * Reads original form fields only when resolving the outcome actually needs them.
+ * Skips parsing entirely for body-limit/media rejections (avoids buffering a
+ * >10 MiB payload twice) and for success results that already carry redirectTo.
+ */
+export async function readFormDataForOutcome(
+  request: Request,
+  result: { data?: unknown; error?: unknown } | undefined
+): Promise<FormData> {
+  const error = result?.error as { code?: string; status?: number } | undefined
+  if (
+    error &&
+    (error.status === 413 ||
+      error.code === "CONTENT_TOO_LARGE" ||
+      error.status === 415 ||
+      error.code === "UNSUPPORTED_MEDIA_TYPE")
+  ) {
+    return new FormData()
+  }
+  if (!error && result?.data) {
+    const redirectTo = (result.data as { redirectTo?: unknown }).redirectTo
+    if (typeof redirectTo === "string" && redirectTo) {
+      return new FormData()
+    }
+  }
+
+  try {
+    return await request.clone().formData()
+  } catch {
+    return new FormData()
+  }
 }
 
 export function toFormResponse(outcome: ResolvedFormOutcome): Response {
