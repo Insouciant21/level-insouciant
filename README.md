@@ -22,7 +22,7 @@ Level Insouciant 是一个基于 Astro 和 PostgreSQL 的自托管小型博客 C
 
 - **主站博客**：Astro 7 SSR + Node adapter、React 19、TypeScript、Tailwind CSS 4、Radix UI、Motion、Tiptap、CodeMirror、MDX、PostgreSQL、Prisma 7、Auth.js Core
 - **独立图床 (`apps/media`)**：Cloudflare Workers、R2、D1、Cloudflare Access、Hono、React 19、`@base-ui/react`、Tailwind CSS 4、`cf` CLI 1.4、`@cloudflare/vite-plugin` 2.2
-- **工具链与测试**：pnpm 11 Monorepo、Vitest、Testing Library、ESLint、Docker Compose
+- **工具链与测试**：pnpm 12 Monorepo、Vitest、Testing Library、ESLint、Docker Compose
 
 ## 快速开始
 
@@ -30,7 +30,7 @@ Level Insouciant 是一个基于 Astro 和 PostgreSQL 的自托管小型博客 C
 
 ### 本地开发
 
-要求 Node.js 24、pnpm 11 和可访问的 PostgreSQL 数据库。
+要求 Node.js 24、pnpm 12 和可访问的 PostgreSQL 数据库。
 
 ```bash
 git clone https://github.com/Insouciant21/level-insouciant.git

@@ -17,33 +17,13 @@ FROM base AS prod-deps
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY packages/media-client/package.json ./packages/media-client/package.json
 COPY apps/media/package.json ./apps/media/package.json
-RUN pnpm --filter 'level-insouciant...' --fail-if-no-match install --prod --frozen-lockfile --os linux --cpu x64 --libc glibc \
+RUN pnpm --filter 'level-insouciant...' --fail-if-no-match install --prod --frozen-lockfile --ignore-scripts --os linux --cpu x64 --libc glibc \
   && rm -rf \
-    /app/node_modules/.pnpm/prisma@* \
-    /app/node_modules/.pnpm/@prisma+studio-core@* \
-    /app/node_modules/.pnpm/@prisma+engines@* \
-    /app/node_modules/.pnpm/@prisma+dev@* \
-    /app/node_modules/.pnpm/@electric-sql+pglite@* \
-    /app/node_modules/.pnpm/effect@* \
-    /app/node_modules/.pnpm/elkjs@* \
-    /app/node_modules/.pnpm/@ts-morph+* \
-    /app/node_modules/.pnpm/typescript@* \
-    /app/node_modules/.pnpm/@rolldown+binding-* \
-    /app/node_modules/.pnpm/rolldown@* \
-    /app/node_modules/.pnpm/@esbuild+* \
-    /app/node_modules/.pnpm/esbuild@* \
-    /app/node_modules/.pnpm/lightningcss-* \
-    /app/node_modules/.pnpm/lightningcss@* \
-    /app/node_modules/.pnpm/@img+sharp* \
-    /app/node_modules/.pnpm/sharp@* \
-    /app/node_modules/.pnpm/@astrojs+compiler* \
-    /app/node_modules/.pnpm/tsx@* \
     /app/node_modules/.pnpm/@prisma+client@*/node_modules/@prisma/client/runtime/query_compiler_*_bg.cockroachdb.* \
     /app/node_modules/.pnpm/@prisma+client@*/node_modules/@prisma/client/runtime/query_compiler_*_bg.mysql.* \
     /app/node_modules/.pnpm/@prisma+client@*/node_modules/@prisma/client/runtime/query_compiler_*_bg.sqlite.* \
     /app/node_modules/.pnpm/@prisma+client@*/node_modules/@prisma/client/runtime/query_compiler_*_bg.sqlserver.* \
-    /app/node_modules/.pnpm/@prisma+client@*/node_modules/@prisma/client/runtime/*.map \
-  && find /app/node_modules -xtype l -delete
+    /app/node_modules/.pnpm/@prisma+client@*/node_modules/@prisma/client/runtime/*.map
 
 FROM deps AS builder
 COPY . .
