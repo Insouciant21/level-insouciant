@@ -11,19 +11,19 @@ export const size = {
 
 export const contentType = "image/png"
 
-const responseHeaders = {
-  "content-type": "image/png",
-  "cache-control": "public, s-maxage=300, stale-while-revalidate=86400",
-}
+const cacheControl =
+  "public, max-age=300, s-maxage=300, stale-while-revalidate=86400"
 
 type ArticleOgImageProps = {
   params: {
     slug: string
   }
+  request?: Request
 }
 
 export default async function ArticleOpenGraphImage({
   params,
+  request,
 }: ArticleOgImageProps) {
   const { slug } = params
   const [article, siteConfig] = await Promise.all([
@@ -110,7 +110,17 @@ export default async function ArticleOpenGraphImage({
     </div>,
     {
       ...size,
-      headers: responseHeaders,
+      cacheControl,
+      requestHeaders: request?.headers,
+      etagSeed: JSON.stringify([
+        "article",
+        slug,
+        siteConfig.name,
+        article.title,
+        article.desc,
+        article.category,
+        article.tags,
+      ]),
     }
   )
 }

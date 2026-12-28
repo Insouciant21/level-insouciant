@@ -188,7 +188,7 @@ export function buildRssXml(
   }>,
   config: SiteConfig = defaultSiteConfig
 ) {
-  const latestDate = articles[0]?.date ?? new Date().toISOString()
+  const latestDate = articles[0]?.date
 
   const items = articles
     .map((article) => {
@@ -214,7 +214,7 @@ export function buildRssXml(
     <link>${escapeXml(config.url)}</link>
     <description>${escapeXml(config.description)}</description>
     <language>${config.language}</language>
-    <lastBuildDate>${new Date(latestDate).toUTCString()}</lastBuildDate>
+    ${latestDate ? `<lastBuildDate>${new Date(latestDate).toUTCString()}</lastBuildDate>` : ""}
     <atom:link href="${escapeXml(absoluteUrl("/rss.xml", config))}" rel="self" type="application/rss+xml" />
 ${items}
   </channel>
