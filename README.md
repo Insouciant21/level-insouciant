@@ -178,9 +178,11 @@ content/          本地文章导入源文件（默认不纳入 Git）
 
 - PostgreSQL 是文章、用户、评论、互动和站点配置的唯一持久数据源；媒体元数据以独立图床 Cloudflare D1 为权威源，PostgreSQL 保存增量同步投影与文章引用关系。
 - 独立图床 Cloudflare R2 保存上传的媒体文件；数据库只保存文件信息和公开 URL。
-- 更新生产环境前请同时备份 PostgreSQL 和对象存储。
-- `docker compose up --build -d` 会先运行 `prisma migrate deploy`，迁移失败时 Web 服务不会启动。
-- 如果更换数据库容器名称、网络或数据库名，请同步调整 `compose.yaml` 中的网络与覆盖变量。
+- **生产环境部署与回滚以 [DEPLOYMENT.md](DEPLOYMENT.md) 为准**（仓库内的 `docs/` 已被 Git 忽略，不存放权威运维说明）。
+- 生产博客运行在 VPS `int21-us`（WARP Mesh 地址 `10.250.0.2`，用户 `edward`）的 `/opt/level-insouciant-astro` 目录，Compose 项目名为 `level-insouciant-astro`。`/home/edward/workspace/level-insouciant` 是指向该目录的软链接。
+- 生产机 `compose.yaml` 刻意将 `migrate` 放在 `migrate` profile 下并移除了 `depends_on`：纯代码更新直接构建并切换 `web` 容器；**包含新迁移时必须显式构建 `migrate` 目标并执行 `run --rm migrate`**，不能依赖未重新构建的 `:local` 迁移镜像。
+- 更新生产环境前先备份 PostgreSQL；`.env` 备份放到 `/home/edward/backups/level-insouciant/`（权限 `700`/`600`），不要留在代码目录。
+- 旧镜像只保留当前运行版和最近一个可回滚版，过期标签及时 `docker rmi` 清理。
 
 ## Astro 运行架构
 

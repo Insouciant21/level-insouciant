@@ -168,6 +168,8 @@ content/          Local article import sources (ignored by Git by default)
 
 - PostgreSQL is the persistent source of truth for articles, users, comments, engagement, and site settings. Cloudflare D1 (owned by `apps/media`) is the authoritative media store, while PostgreSQL holds synced projections and article reference links.
 - Cloudflare R2 (via `apps/media`) stores uploaded media files; the database stores metadata and public URLs.
-- Back up both PostgreSQL and object storage before production upgrades.
-- `docker compose up --build -d` runs `prisma migrate deploy` before starting the Web service. The Web service stays stopped if migrations fail.
-- If the database container name, network, or database name changes, update the network and override values in `compose.yaml`.
+- **Production deployment and rollback follow [DEPLOYMENT.md](DEPLOYMENT.md)** (the `docs/` directory is git-ignored and does not hold authoritative runbooks).
+- The production blog runs on VPS `int21-us` (Cloudflare WARP Mesh address `10.250.0.2`, user `edward`) in `/opt/level-insouciant-astro`, using Compose project `level-insouciant-astro`. `/home/edward/workspace/level-insouciant` is a symlink to this directory.
+- On the production host, `compose.yaml` intentionally puts `migrate` behind the `migrate` profile and omits `depends_on`: code-only releases build and recreate `web` directly. **When new migrations are present, build the `migrate` target and run `run --rm migrate` explicitly**—never reuse a stale `:local` migration image.
+- Back up PostgreSQL before production upgrades. Store `.env` backups under `/home/edward/backups/level-insouciant/` (`700`/`600` permissions), never inside the checkout.
+- Keep only the currently running image and one rollback image; remove stale tags with `docker rmi` once obsolete.
