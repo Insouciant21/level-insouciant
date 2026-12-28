@@ -1,47 +1,31 @@
-import { actions } from "astro:actions"
-
-function toFormEndpointUrl(action: { toString(): string }): string {
-  return `/forms${action.toString()}`
+// String form actions keep native submission on the server PRG endpoint (/forms)
+// even after React hydration (function references would trigger React RPC).
+function toFormEndpointUrl(name: string): string {
+  return `/forms?_action=${name}`
 }
 
-export const userLoginAction = toFormEndpointUrl(actions.userLoginAction)
-export const adminLoginAction = toFormEndpointUrl(actions.adminLoginAction)
-export const userRegisterAction = toFormEndpointUrl(actions.userRegisterAction)
-export const logoutAction = toFormEndpointUrl(actions.logoutAction)
-export const updateProfileAction = toFormEndpointUrl(
-  actions.updateProfileAction
-)
-export const changePasswordAction = toFormEndpointUrl(
-  actions.changePasswordAction
-)
+export const userLoginAction = toFormEndpointUrl("userLoginAction")
+export const adminLoginAction = toFormEndpointUrl("adminLoginAction")
+export const userRegisterAction = toFormEndpointUrl("userRegisterAction")
+export const logoutAction = toFormEndpointUrl("logoutAction")
+export const updateProfileAction = toFormEndpointUrl("updateProfileAction")
+export const changePasswordAction = toFormEndpointUrl("changePasswordAction")
 export const deleteOwnCommentAction = toFormEndpointUrl(
-  actions.deleteOwnCommentAction
+  "deleteOwnCommentAction"
 )
-export const createArticleAction = toFormEndpointUrl(
-  actions.createArticleAction
-)
-export const updateArticleAction = toFormEndpointUrl(
-  actions.updateArticleAction
-)
+export const createArticleAction = toFormEndpointUrl("createArticleAction")
+export const updateArticleAction = toFormEndpointUrl("updateArticleAction")
 export const restoreArticleRevisionAction = toFormEndpointUrl(
-  actions.restoreArticleRevisionAction
+  "restoreArticleRevisionAction"
 )
-export const publishArticleAction = toFormEndpointUrl(
-  actions.publishArticleAction
-)
-export const hideArticleAction = toFormEndpointUrl(actions.hideArticleAction)
-export const deleteArticleAction = toFormEndpointUrl(
-  actions.deleteArticleAction
-)
-export const hideCommentAction = toFormEndpointUrl(actions.hideCommentAction)
-export const approveCommentAction = toFormEndpointUrl(
-  actions.approveCommentAction
-)
-export const deleteCommentAction = toFormEndpointUrl(
-  actions.deleteCommentAction
-)
-export const renameTagAction = toFormEndpointUrl(actions.renameTagAction)
-export const removeTagAction = toFormEndpointUrl(actions.removeTagAction)
+export const publishArticleAction = toFormEndpointUrl("publishArticleAction")
+export const hideArticleAction = toFormEndpointUrl("hideArticleAction")
+export const deleteArticleAction = toFormEndpointUrl("deleteArticleAction")
+export const hideCommentAction = toFormEndpointUrl("hideCommentAction")
+export const approveCommentAction = toFormEndpointUrl("approveCommentAction")
+export const deleteCommentAction = toFormEndpointUrl("deleteCommentAction")
+export const renameTagAction = toFormEndpointUrl("renameTagAction")
+export const removeTagAction = toFormEndpointUrl("removeTagAction")
 export const updateSiteSettingsAction = toFormEndpointUrl(
-  actions.updateSiteSettingsAction
+  "updateSiteSettingsAction"
 )

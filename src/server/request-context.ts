@@ -39,10 +39,4 @@ export function redirect(location: string): never {
 export function notFound(): never {
   throw new HttpSignal(404)
 }
-export function safeRedirect(value: string, fallback = "/") {
-  return value.startsWith("/") &&
-    !value.startsWith("//") &&
-    !/[\\\r\n]/.test(value)
-    ? value
-    : fallback
-}
+export { safeRedirect } from "@/lib/safe-redirect"

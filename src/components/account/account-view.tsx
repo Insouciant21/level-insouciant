@@ -9,6 +9,10 @@ import {
 import { PageShell } from "@/components/blog/page-shell"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import {
+  EnhancedActionForm,
+  EnhancedSubmitButton,
+} from "@/components/form/enhanced-action-form"
 import { Card } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -94,10 +98,9 @@ export function UserAccountView({
                 </h2>
               </div>
 
-              <form
-                method="post"
-                data-astro-reload=""
+              <EnhancedActionForm
                 action={updateProfileAction}
+                errorClassName="text-sm text-destructive"
                 className="grid gap-4"
               >
                 <input type="hidden" name="accountRole" value="USER" />
@@ -137,13 +140,14 @@ export function UserAccountView({
                   />
                 </div>
 
-                <Button
+                <EnhancedSubmitButton
                   type="submit"
+                  pendingLabel="保存中..."
                   className="mt-2 w-full justify-center sm:w-fit"
                 >
                   保存资料
-                </Button>
-              </form>
+                </EnhancedSubmitButton>
+              </EnhancedActionForm>
             </Card>
 
             <Card size="sm" className={accountCardClass}>
@@ -154,10 +158,9 @@ export function UserAccountView({
                 </h2>
               </div>
 
-              <form
-                method="post"
-                data-astro-reload=""
+              <EnhancedActionForm
                 action={changePasswordAction}
+                errorClassName="text-sm text-destructive"
                 className="grid gap-4"
               >
                 <input type="hidden" name="accountRole" value="USER" />
@@ -196,13 +199,14 @@ export function UserAccountView({
                   />
                 </div>
 
-                <Button
+                <EnhancedSubmitButton
                   type="submit"
+                  pendingLabel="更新中..."
                   className="mt-2 w-full justify-center sm:w-fit"
                 >
                   更新密码
-                </Button>
-              </form>
+                </EnhancedSubmitButton>
+              </EnhancedActionForm>
             </Card>
           </div>
 
@@ -385,10 +389,9 @@ export function AdminAccountView({
               </h2>
             </div>
 
-            <form
-              method="post"
-              data-astro-reload=""
+            <EnhancedActionForm
               action={updateProfileAction}
+              errorClassName="text-sm text-[var(--admin-danger)]"
               className="grid gap-4"
             >
               <input type="hidden" name="accountRole" value="ADMIN" />
@@ -437,14 +440,15 @@ export function AdminAccountView({
                 />
               </div>
 
-              <Button
+              <EnhancedSubmitButton
                 type="submit"
+                pendingLabel="保存中..."
                 className="mt-2 w-full justify-center sm:w-fit"
               >
                 <Save className="size-4" aria-hidden="true" />
                 保存资料
-              </Button>
-            </form>
+              </EnhancedSubmitButton>
+            </EnhancedActionForm>
           </Card>
 
           <Card
@@ -458,10 +462,9 @@ export function AdminAccountView({
               </h2>
             </div>
 
-            <form
-              method="post"
-              data-astro-reload=""
+            <EnhancedActionForm
               action={changePasswordAction}
+              errorClassName="text-sm text-[var(--admin-danger)]"
               className="grid gap-4"
             >
               <input type="hidden" name="accountRole" value="ADMIN" />
@@ -512,14 +515,15 @@ export function AdminAccountView({
                 />
               </div>
 
-              <Button
+              <EnhancedSubmitButton
                 type="submit"
+                pendingLabel="更新中..."
                 className="mt-2 w-full justify-center sm:w-fit"
               >
                 <KeyRound className="size-4" aria-hidden="true" />
                 更新密码
-              </Button>
-            </form>
+              </EnhancedSubmitButton>
+            </EnhancedActionForm>
           </Card>
         </div>
 

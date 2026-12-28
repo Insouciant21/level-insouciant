@@ -257,7 +257,7 @@ export function resolveActionResultForForm(input: {
     return pageOutcome(
       "服务器处理失败",
       "操作未能完成，请稍后重试。若问题持续存在，请刷新页面后确认状态。",
-      status >= 500 ? 500 : 400,
+      rawMessage === "INTERNAL_ERROR" || status >= 500 ? 500 : 400,
       fallbackPath
     )
   }
