@@ -16,12 +16,17 @@ import {
 } from "@/components/admin/deferred-article-editor"
 import { MediaPicker } from "@/components/admin/media/media-picker"
 import { Button } from "@/components/ui/button"
+import {
+  EnhancedActionForm,
+  EnhancedSubmitButton,
+} from "@/components/form/enhanced-action-form"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Textarea } from "@/components/ui/textarea"
 import { uploadMediaFile } from "@/components/admin/media/media-api"
 import { canUseVisualEditor } from "@/lib/mdx-editor/visual-support"
 import { hasMissingImageAlt } from "@/lib/media/references"
+import { FORM_ERROR_MESSAGES } from "@/lib/form-error-messages"
 import { cn } from "@/lib/utils"
 
 type AdminArticleEditorFormProps = {
@@ -59,7 +64,6 @@ function AdminArticleEditorForm({
   const [coverUploadError, setCoverUploadError] = React.useState<string | null>(
     null
   )
-  const [imageAltError, setImageAltError] = React.useState<string | null>(null)
   const [activeEditorView, setActiveEditorView] = React.useState<
     "visual" | "source"
   >(() => (canUseVisualEditor(values.content) ? "visual" : "source"))
@@ -104,14 +108,11 @@ function AdminArticleEditorForm({
     }
   }
 
-  function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
-    if (hasMissingImageAlt(draft.content)) {
-      event.preventDefault()
-      setImageAltError("请为正文中的每张图片填写 alt 文本后再保存。")
-      return
-    }
-
-    setImageAltError(null)
+  function validateArticleForm(formData: FormData) {
+    const content = String(formData.get("content") ?? "")
+    return hasMissingImageAlt(content)
+      ? FORM_ERROR_MESSAGES.ARTICLE_IMAGE_ALT_REQUIRED
+      : null
   }
 
   const showingSourceEditor =
@@ -165,11 +166,10 @@ function AdminArticleEditorForm({
         {message ? <p className="admin-copy">{message}</p> : null}
       </div>
 
-      <form
-        method="post"
-        data-astro-reload=""
+      <EnhancedActionForm
         action={action}
-        onSubmit={handleSubmit}
+        validate={validateArticleForm}
+        errorClassName="mt-4 border-t border-[var(--admin-danger)]/20 pt-4 text-sm text-[var(--admin-danger)]"
       >
         <section
           data-editor-section="metadata"
@@ -499,33 +499,30 @@ function AdminArticleEditorForm({
 
             <div className="flex flex-wrap items-center justify-end gap-3 border-t border-white/10 pt-5">
               <div className="flex flex-wrap gap-3">
-                <Button
+                <EnhancedSubmitButton
                   type="submit"
                   name="intent"
                   value="draft"
                   variant="outline"
+                  pendingLabel="保存中..."
                 >
                   <Save className="size-4" aria-hidden="true" />
                   保存草稿
-                </Button>
-                <Button type="submit" name="intent" value="publish">
+                </EnhancedSubmitButton>
+                <EnhancedSubmitButton
+                  type="submit"
+                  name="intent"
+                  value="publish"
+                  pendingLabel="发布中..."
+                >
                   <Send className="size-4" aria-hidden="true" />
                   发布更新
-                </Button>
+                </EnhancedSubmitButton>
               </div>
             </div>
-
-            {imageAltError ? (
-              <p
-                role="alert"
-                className="border-t border-[var(--admin-danger)]/20 pt-4 text-sm text-[var(--admin-danger)]"
-              >
-                {imageAltError}
-              </p>
-            ) : null}
           </div>
         </section>
-      </form>
+      </EnhancedActionForm>
     </section>
   )
 }

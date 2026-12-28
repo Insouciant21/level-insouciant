@@ -242,6 +242,24 @@ describe("resolveActionResultForForm", () => {
     const response = toFormResponse(outcome)
     expect(response.status).toBe(500)
     expect(response.headers.get("location")).toBeNull()
+
+    // Domain action wrappers (e.g. userRegisterAction) throw ActionError with
+    // code BAD_REQUEST for toFormErrorKey fallback; INTERNAL_ERROR still yields 500.
+    const badRequestInternal = toFormResponse(
+      resolveActionResultForForm({
+        actionName: "userRegisterAction",
+        result: {
+          error: {
+            code: "BAD_REQUEST",
+            status: 400,
+            message: "INTERNAL_ERROR",
+          },
+        },
+        formData: new FormData(),
+      })
+    )
+    expect(badRequestInternal.status).toBe(500)
+    expect(badRequestInternal.headers.get("location")).toBeNull()
   })
 
   it("uses originPathname for legacy admin account tabs missing accountRole", () => {
