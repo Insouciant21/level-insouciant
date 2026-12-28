@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { renderToStaticMarkup } from "react-dom/server"
 import { afterEach, expect, it, vi } from "vitest"
 import { load as home } from "@/server/pages/index"
 import { load as tags } from "@/server/pages/tags-index"
 import sitemap from "@/server/sitemap"
 import TagsPage from "@/views/tags-index"
+import { initTagFilters } from "@/lib/archive-filters"
 import HomePage from "@/views/index"
 import { getAllCategories, getArticlesByTag } from "@/lib/content"
 
@@ -34,22 +35,27 @@ const records = Array.from({ length: 15 }, (_, i) => ({
 }))
 findMany.mockResolvedValue(records)
 afterEach(() => {
-  cleanup()
+  document.body.innerHTML = ""
   findMany.mockClear()
 })
 
-it("limits the home island to displayed fields with full totals", async () => {
+it("renders home SSR HTML with full totals and 6 articles without hydration props", async () => {
   const data = await home()
   expect(data).toMatchObject({ articleCount: 15, tagCount: 16 })
   expect(data.articles).toHaveLength(6)
   expect(data.tags).toHaveLength(14)
   expect(data.articles[0]).not.toHaveProperty("tags")
   expect(data).not.toHaveProperty("allArticles")
-  render(<HomePage {...data} location="/" />)
-  expect(screen.getByText("全部 15 份")).toBeTruthy()
-  expect(screen.getByText("16 项")).toBeTruthy()
-  expect(screen.queryByText(/Dead End/)).toBeNull()
-  expect(screen.getAllByText("Entry 5")).toHaveLength(2)
+
+  document.body.innerHTML = renderToStaticMarkup(<HomePage {...data} />)
+  const bodyText = document.body.textContent || ""
+  expect(bodyText).toContain("全部 15 份")
+  expect(bodyText).toContain("16 项")
+  expect(bodyText).not.toMatch(/Dead End/)
+  const headings = Array.from(document.querySelectorAll("h2, h3")).map(
+    (el) => el.textContent
+  )
+  expect(headings.filter((t) => t === "Entry 5")).toHaveLength(2)
   expect(findMany).toHaveBeenCalledTimes(1)
 })
 
@@ -69,17 +75,55 @@ it("shares card data across all tag sections and preserves filtered anchors", as
   const data = await tags()
   expect(findMany).toHaveBeenCalledTimes(1)
   expect(JSON.stringify(data).split("Description 0")).toHaveLength(2)
-  render(<TagsPage {...data} location="/tags" />)
+  document.body.innerHTML = renderToStaticMarkup(<TagsPage {...data} />)
+  initTagFilters(document)
+
   expect(document.querySelectorAll("#shared h3")).toHaveLength(15)
-  expect(screen.getAllByText("Entry 0")).toHaveLength(2)
-  fireEvent.change(screen.getByLabelText("过滤标签"), {
-    target: { value: "TOPIC-0" },
-  })
-  expect(document.querySelector('a[href="#topic-0"]')).toBeTruthy()
-  expect(document.querySelector("#topic-0 h3")?.textContent).toBe("Entry 0")
-  expect(document.querySelector("#shared")).toBeNull()
-  fireEvent.click(screen.getByLabelText("清空标签过滤"))
-  expect(document.querySelectorAll("h3")).toHaveLength(30)
+  const sharedWrapper = document.querySelector("#shared")!
+    .parentElement as HTMLElement
+  expect(sharedWrapper.style.display).not.toBe("none")
+
+  const input = document.querySelector<HTMLInputElement>(
+    '[aria-label="过滤标签"]'
+  )!
+  input.value = "TOPIC-0"
+  input.dispatchEvent(new Event("input", { bubbles: true }))
+
+  expect(sharedWrapper.style.display).toBe("none")
+  const topicSection = document.querySelector("#topic-0")!
+  expect(topicSection.querySelector("h3")?.textContent).toBe("Entry 0")
+  const topicWrapper = topicSection.parentElement as HTMLElement
+  expect(topicWrapper.style.display).not.toBe("none")
+  const topicLink = document.querySelector<HTMLElement>('a[href="#topic-0"]')!
+  expect(topicLink.style.display).not.toBe("none")
+  expect(document.querySelector("[data-tag-count]")?.textContent).toBe(
+    "1 个主题"
+  )
+  expect(
+    (document.querySelector("[data-tag-empty]") as HTMLElement).style.display
+  ).toBe("none")
+
+  input.value = "no-such-tag"
+  input.dispatchEvent(new Event("input", { bubbles: true }))
+  expect(document.querySelector("[data-tag-count]")?.textContent).toBe(
+    "0 个主题"
+  )
+  expect(
+    (document.querySelector("[data-tag-empty]") as HTMLElement).style.display
+  ).toBe("")
+  expect(
+    (document.querySelector("[data-tag-sections]") as HTMLElement).style.display
+  ).toBe("none")
+
+  const clearBtn = document.querySelector<HTMLButtonElement>(
+    '[aria-label="清空标签过滤"]'
+  )!
+  clearBtn.click()
+  expect(input.value).toBe("")
+  expect(document.querySelectorAll("#shared h3")).toHaveLength(15)
+  expect(document.querySelector("[data-tag-count]")?.textContent).toBe(
+    "16 个主题"
+  )
 })
 
 it("keeps normalized route counts consistent with unique cards and detail pages", async () => {

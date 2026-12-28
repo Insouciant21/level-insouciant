@@ -10,9 +10,5 @@ const metadata = await generateMetadata(input)
 ---
 
 <BaseLayout metadata={metadata} protectedAdmin={false}>
-  <Page
-    {...data}
-    location={Astro.url.pathname + Astro.url.search}
-    client:idle
-  />
+  <Page {...data} />
 </BaseLayout>

@@ -14,7 +14,7 @@ Moeblue Media（`media.moeblue.top`）专属 **PicGo 桌面版（≥ 2.3.1） / 
 
 ### 1. 构建插件产物
 
-在仓库根目录执行（仓库使用 pnpm 11.17.0，构建环境需 Node ≥ 22.13；插件编译后的运行环境仅需 Node ≥ 16.9）：
+在仓库根目录执行（仓库通过根目录 package.json 的 packageManager 固定 pnpm 版本，构建环境需 Node ≥ 22.13；插件编译后的运行环境仅需 Node ≥ 16.9）：
 
 ```bash
 pnpm --filter picgo-plugin-moeblue-media build
