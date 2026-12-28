@@ -38,15 +38,15 @@ function View({
       </section>
 
       <section className="grid gap-4 xl:grid-cols-[minmax(0,1.08fr)_minmax(0,0.92fr)]">
-        <MotionReveal variant="fadeUp" duration={0.3} delay={0.06}>
+        <MotionReveal variant="fadeUp">
           <HomeTimeline articles={articles} total={articleCount} />
         </MotionReveal>
 
         <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-1">
-          <MotionReveal variant="fadeUp" duration={0.3} delay={0.1}>
+          <MotionReveal variant="fadeUp">
             <HomeTagCloud items={tags} total={tagCount} />
           </MotionReveal>
-          <MotionReveal variant="fadeUp" duration={0.3} delay={0.14}>
+          <MotionReveal variant="fadeUp">
             <HomeProfileCard
               {...profile}
               quotes={hitokotoQuotes}

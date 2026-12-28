@@ -6,7 +6,6 @@ import { ArticlePaginationNav } from "@/components/blog/article-pagination-nav"
 import { ReadingProgressBar } from "@/components/blog/reading-progress-bar"
 import { ArticleTableOfContents } from "@/components/blog/article-table-of-contents"
 import ArticleEngagementIsland from "@/components/blog/article-engagement-island"
-import { MotionReveal } from "@/components/motion/page-transition"
 import { TagList } from "@/components/blog/tag-list"
 import { renderMdx } from "@/components/blog/content-prose"
 import { getArchiveSignal } from "@/lib/archive-presentation"
@@ -149,40 +148,38 @@ const readingMinutes = estimateReadingMinutes(article.content)
       />
     </div>
 
-    <MotionReveal client:visible variant="fadeUp" duration={0.3}>
+    <div class="entry-reveal entry-reveal-up">
       <ArticleEngagementIsland
         slug={article.slug}
         location={Astro.url.pathname}
         client:visible
       />
-    </MotionReveal>
+    </div>
 
-    <MotionReveal client:visible variant="fadeUp" duration={0.3} delay={0.04}>
+    <div class="entry-reveal entry-reveal-up">
       <ArticlePaginationNav
         previous={pagination?.previous ?? null}
         next={pagination?.next ?? null}
       />
-    </MotionReveal>
+    </div>
 
     {relatedArticles.length > 0 ? (
-      <MotionReveal client:visible variant="fadeUp" duration={0.3} delay={0.08}>
-        <section class="mx-auto grid w-full max-w-[1200px] gap-4">
-          <div class="site-section-header pb-3">
-            <div>
-              <p class="utility-kicker">Cross Reference</p>
-              <h2 class="mt-1 text-xl font-semibold tracking-tight">
-                相关文章
-              </h2>
-            </div>
-            <p class="text-sm text-muted-foreground">根据标签与分类自动关联</p>
+      <section class="entry-reveal entry-reveal-up mx-auto grid w-full max-w-[1200px] gap-4">
+        <div class="site-section-header pb-3">
+          <div>
+            <p class="utility-kicker">Cross Reference</p>
+            <h2 class="mt-1 text-xl font-semibold tracking-tight">
+              相关文章
+            </h2>
           </div>
-          <div class="grid gap-4">
-            {relatedArticles.map((entry) => (
-              <ArticleCard article={entry} />
-            ))}
-          </div>
-        </section>
-      </MotionReveal>
+          <p class="text-sm text-muted-foreground">根据标签与分类自动关联</p>
+        </div>
+        <div class="grid gap-4">
+          {relatedArticles.map((entry) => (
+            <ArticleCard article={entry} />
+          ))}
+        </div>
+      </section>
     ) : null}
   </main>
 </BaseLayout>

@@ -36,7 +36,7 @@ function View({ tags, articlesBySlug }: Awaited<ReturnType<typeof load>>) {
       <PageIntro eyebrow="Tags" title="标签归档" />
 
       {tags.length > 0 ? (
-        <MotionReveal variant="fadeUp" duration={0.28} delay={0.02}>
+        <MotionReveal variant="fadeUp">
           <div className="grid gap-6">
             <section className={`${tagOverviewPanelClass} px-6 py-6`}>
               <header className="site-section-header">

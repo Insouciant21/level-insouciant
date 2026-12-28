@@ -1,6 +1,5 @@
 import Link from "@/lib/navigation"
 import { ArrowRight } from "lucide-react"
-import { motion as Motion, useReducedMotion } from "motion/react"
 
 import { getArchiveSignal } from "@/lib/archive-presentation"
 import { cn } from "@/lib/utils"
@@ -16,7 +15,6 @@ type HomeDoorCardProps = {
   featured: boolean
   wide?: boolean
   index: number
-  reducedMotion: boolean
 }
 
 function getDoorTitleClass(title: string, featured: boolean) {
@@ -57,20 +55,14 @@ function HomeDoorCard({
   featured,
   wide = false,
   index,
-  reducedMotion,
 }: HomeDoorCardProps) {
   const signal = getArchiveSignal(article)
 
   return (
-    <Motion.article
-      initial={reducedMotion ? false : { opacity: 0, y: 10 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{
-        duration: reducedMotion ? 0 : 0.34,
-        delay: reducedMotion ? 0 : 0.02 + Math.min(index, 5) * 0.04,
-        ease: [0.22, 1, 0.36, 1],
-      }}
+    <article
+      style={{ animationDelay: `${0.02 + Math.min(index, 5) * 0.04}s` }}
       className={cn(
+        "entry-reveal entry-reveal-up",
         "door-card group relative flex flex-col overflow-hidden border shadow-[0_18px_42px_-34px_rgba(0,0,0,0.42)] hover:shadow-[0_26px_54px_-32px_rgba(0,0,0,0.46)]",
         featured
           ? "min-h-[16.5rem] border-[#73766f]/65 sm:min-h-[18rem] lg:col-span-2 lg:row-span-2 lg:min-h-[24rem]"
@@ -135,12 +127,11 @@ function HomeDoorCard({
           </div>
         </div>
       </div>
-    </Motion.article>
+    </article>
   )
 }
 
 function HomeDoorGrid({ articles, showDeadEnd = true }: HomeDoorGridProps) {
-  const reducedMotion = useReducedMotion()
   const isCompactTerminusRow = articles.length >= 6
 
   return (
@@ -152,22 +143,16 @@ function HomeDoorGrid({ articles, showDeadEnd = true }: HomeDoorGridProps) {
           featured={index === 0 || (articles.length >= 4 && index === 3)}
           wide={articles.length === 2 && index === 1}
           index={index}
-          reducedMotion={Boolean(reducedMotion)}
         />
       ))}
 
       {showDeadEnd ? (
-        <Motion.div
-          initial={reducedMotion ? false : { opacity: 0, y: 8 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{
-            duration: reducedMotion ? 0 : 0.32,
-            delay: reducedMotion
-              ? 0
-              : 0.04 + Math.min(articles.length, 6) * 0.04,
-            ease: [0.22, 1, 0.36, 1],
+        <div
+          style={{
+            animationDelay: `${0.04 + Math.min(articles.length, 6) * 0.04}s`,
           }}
           className={cn(
+            "entry-reveal entry-reveal-up",
             "relative flex flex-col items-center justify-center overflow-hidden rounded-[0.25rem] border border-[#8a4f34]/55 bg-[#181b17] text-center text-[#d9d1ad] shadow-[inset_0_0_48px_rgba(0,0,0,0.8)]",
             getDeadEndLayoutClass(articles.length),
             isCompactTerminusRow
@@ -183,7 +168,7 @@ function HomeDoorGrid({ articles, showDeadEnd = true }: HomeDoorGridProps) {
               Dead End — 前方通道封锁
             </p>
           </div>
-        </Motion.div>
+        </div>
       ) : null}
     </div>
   )

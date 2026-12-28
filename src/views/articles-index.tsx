@@ -53,7 +53,7 @@ function View({ articles }: Awaited<ReturnType<typeof load>>) {
       <PageIntro eyebrow="Archive" title="层级档案" />
 
       {articles.length > 0 ? (
-        <MotionReveal variant="fadeUp" duration={0.28} delay={0.02}>
+        <MotionReveal variant="fadeUp">
           <div className="grid gap-8">
             <section
               aria-label="档案筛选栏"
