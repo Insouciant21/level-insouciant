@@ -11,6 +11,7 @@ import { visit } from "unist-util-visit"
 import { measure } from "@/server/performance"
 
 import { CodeBlockFigure } from "@/components/blog/code-block-figure"
+import Link from "@/lib/navigation"
 import { normalizeMdxSource, type parseMdxTree } from "@/lib/mdx"
 import {
   getBlogMediaDeliveryCacheKey,
@@ -183,6 +184,7 @@ async function renderSource(source: string, key: string) {
     <div className="prose-block min-w-0">
       <Content
         components={{
+          a: Link,
           figure: CodeBlockFigure,
           img: BodyImage,
           MdxBodyImage: BodyImage,

@@ -21,6 +21,7 @@ import { resolveBlogMediaUrl } from "@/lib/media/delivery"
 import { getSiteConfig } from "@/lib/site-config"
 import { extractTableOfContents } from "@/lib/toc"
 import { notFound } from "@/server/request-context"
+import "katex/dist/katex.min.css"
 
 const articleDocumentPanelClass = "public-summary-panel-document"
 const articleHeaderBadgeClass =
@@ -119,7 +120,8 @@ const readingMinutes = estimateReadingMinutes(article.content)
               <img
                 src={resolveBlogMediaUrl(article.cover, "display")}
                 alt={article.title}
-                class="max-h-[24rem] w-full rounded-[0.1875rem] object-cover"
+                class="aspect-video max-h-[24rem] w-full rounded-[0.1875rem] object-cover"
+                fetchpriority="high"
               />
               <figcaption class="mt-2 flex items-center justify-between px-1 font-mono text-[0.62rem] tracking-[0.18em] text-muted-foreground uppercase">
                 <span>SPECIMEN // {signal.designation}</span>

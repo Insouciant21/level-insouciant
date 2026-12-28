@@ -8,7 +8,6 @@ import { SiteHeader } from "@/components/blog/site-header"
 import { SiteFooter } from "@/components/blog/site-footer"
 import AdminLayout from "@/components/providers/admin-layout"
 import "@/styles/globals.css"
-import "katex/dist/katex.min.css"
 import "@fontsource/barlow-condensed/400.css"
 import "@fontsource/barlow-condensed/500.css"
 import "@fontsource/barlow-condensed/600.css"
@@ -28,8 +27,10 @@ interface Props {
   protectedAdmin?: boolean
 }
 const { metadata = {}, protectedAdmin = false } = Astro.props
-const siteConfig = await getSiteConfig()
-const user = protectedAdmin ? await requireAdmin() : await getCurrentUser()
+const [siteConfig, user] = await Promise.all([
+  getSiteConfig(),
+  protectedAdmin ? requireAdmin() : getCurrentUser(),
+])
 const isAdmin = Astro.url.pathname.startsWith("/admin")
 const title =
   typeof metadata.title === "string"
@@ -55,7 +56,9 @@ const location = Astro.url.pathname + Astro.url.search
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
     <link rel="icon" href="/icon.png" sizes="512x512" type="image/png" />
     <link rel="apple-touch-icon" href="/apple-icon.png" />
-    <link rel="canonical" href={metadata.alternates?.canonical} />
+    {metadata.alternates?.canonical && (
+      <link rel="canonical" href={metadata.alternates.canonical} />
+    )}
     <link
       rel="alternate"
       type="application/rss+xml"
@@ -189,9 +192,29 @@ const location = Astro.url.pathname + Astro.url.search
 </style>
 <script>
   // Admin transitions intentionally use complete documents (editor and auth state reset).
-  document.addEventListener("astro:page-load", () => {
-    document
+  // Decorate dynamically too so Radix portals (mobile sheet, dropdown) are covered.
+  function markAdminLinks(root: ParentNode) {
+    root
       .querySelectorAll<HTMLAnchorElement>('a[href^="/admin"]')
-      .forEach((link) => (link.dataset.astroReload = ""))
-  })
+      .forEach((link) => {
+        link.dataset.astroReload = ""
+        link.dataset.astroPrefetch = "false"
+      })
+  }
+
+  markAdminLinks(document)
+  document.addEventListener("astro:page-load", () => markAdminLinks(document))
+  new MutationObserver((records) => {
+    for (const record of records) {
+      for (const node of record.addedNodes) {
+        if (!(node instanceof Element)) continue
+        if (node.matches('a[href^="/admin"]')) {
+          const link = node as HTMLAnchorElement
+          link.dataset.astroReload = ""
+          link.dataset.astroPrefetch = "false"
+        }
+        markAdminLinks(node)
+      }
+    }
+  }).observe(document.body, { childList: true, subtree: true })
 </script>

@@ -237,7 +237,7 @@ function AdminMobileNav({
                   </Link>
                 </SheetClose>
                 <SheetClose asChild>
-                  <form method="post" action={logoutAction}>
+                  <form method="post" action={logoutAction} data-astro-reload="">
                     <input
                       type="hidden"
                       name="redirectTo"
@@ -372,7 +372,7 @@ function AdminShell({
                 <ExternalLink className="size-3.5" aria-hidden="true" />
                 查看站点
               </Link>
-              <form method="post" action={logoutAction}>
+              <form method="post" action={logoutAction} data-astro-reload="">
                 <input type="hidden" name="redirectTo" value="/admin/login" />
                 <Button
                   type="submit"

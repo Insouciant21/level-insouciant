@@ -94,6 +94,7 @@ function UserMenu({ user }: UserMenuProps) {
               method="post"
               id="site-user-logout"
               action={logoutAction}
+              data-astro-reload=""
               className="hidden"
             >
               <input type="hidden" name="redirectTo" value="/" />
