@@ -1,6 +1,7 @@
 import type { APIRoute } from "astro"
 import { actions } from "astro:actions"
 import {
+  readFormDataForOutcome,
   resolveActionResultForForm,
   toFormResponse,
 } from "@/server/form-submission"
@@ -40,13 +41,8 @@ export const POST: APIRoute = async (ctx) => {
   const result = ctx.getActionResult(formActions[key]) as
     { data?: unknown; error?: unknown } | undefined
 
-  // Read the original request stream (handleAction consumes a clone).
-  let formData = new FormData()
-  try {
-    formData = await ctx.request.clone().formData()
-  } catch {
-    // Leave empty FormData if body is already consumed or non-form.
-  }
+  // handleAction consumed a clone; read original fields only if needed.
+  const formData = await readFormDataForOutcome(ctx.request, result)
 
   return toFormResponse(
     resolveActionResultForForm({

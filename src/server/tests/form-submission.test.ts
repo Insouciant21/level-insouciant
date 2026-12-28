@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest"
+import { vi } from "vitest"
 import {
   buildFormErrorRedirect,
+  readFormDataForOutcome,
   resolveActionResultForForm,
   toFormResponse,
 } from "@/server/form-submission"
@@ -222,5 +224,96 @@ describe("resolveActionResultForForm", () => {
         })
       ).headers.get("location")
     ).toBe("/login?next=%2F&error=DATABASE_NOT_CONFIGURED")
+  })
+
+  it("renders 500 HTML page for sanitized INTERNAL_ERROR (never 303 loop back to failing page)", () => {
+    // Shape produced by formAction sanitizer for an unexpected DB failure.
+    const outcome = resolveActionResultForForm({
+      actionName: "updateProfileAction",
+      result: {
+        error: {
+          code: "INTERNAL_SERVER_ERROR",
+          status: 500,
+          message: "INTERNAL_ERROR",
+        },
+      },
+      formData: form({ accountRole: "ADMIN" }),
+    })
+    const response = toFormResponse(outcome)
+    expect(response.status).toBe(500)
+    expect(response.headers.get("location")).toBeNull()
+  })
+
+  it("uses originPathname for legacy admin account tabs missing accountRole", () => {
+    const response = toFormResponse(
+      resolveActionResultForForm({
+        actionName: "changePasswordAction",
+        result: {
+          error: {
+            code: "BAD_REQUEST",
+            status: 400,
+            message: "INVALID_CURRENT_PASSWORD",
+          },
+        },
+        formData: new FormData(),
+        originPathname: "/admin/account",
+      })
+    )
+    expect(response.status).toBe(303)
+    expect(response.headers.get("location")).toBe(
+      "/admin/account?error=INVALID_CURRENT_PASSWORD"
+    )
+  })
+
+  it("sends post-registration auto-login failure to /login with next preserved", () => {
+    expect(
+      buildFormErrorRedirect(
+        "userRegisterAction",
+        "INVALID_CREDENTIALS",
+        form({ redirectTo: "/articles" })
+      )
+    ).toBe("/login?next=%2Farticles&error=INVALID_CREDENTIALS")
+    expect(
+      buildFormErrorRedirect(
+        "userRegisterAction",
+        "EMAIL_TAKEN",
+        form({ redirectTo: "/articles" })
+      )
+    ).toBe("/register?next=%2Farticles&error=EMAIL_TAKEN")
+  })
+
+  it("readFormDataForOutcome skips parsing body on 413/415 and on successful redirectTo", async () => {
+    const makeRequest = () => {
+      const req = new Request("http://localhost/forms", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: "slug=hello",
+      })
+      const spy = vi.spyOn(req, "clone")
+      return { req, spy }
+    }
+
+    const a = makeRequest()
+    await readFormDataForOutcome(a.req, {
+      error: { code: "CONTENT_TOO_LARGE", status: 413 },
+    })
+    expect(a.spy).not.toHaveBeenCalled()
+
+    const b = makeRequest()
+    await readFormDataForOutcome(b.req, {
+      error: { code: "UNSUPPORTED_MEDIA_TYPE", status: 415 },
+    })
+    expect(b.spy).not.toHaveBeenCalled()
+
+    const c = makeRequest()
+    await readFormDataForOutcome(c.req, { data: { redirectTo: "/account" } })
+    expect(c.spy).not.toHaveBeenCalled()
+
+    const d = makeRequest()
+    const fd = await readFormDataForOutcome(d.req, {
+      error: { code: "BAD_REQUEST", status: 400, message: "INVALID_TAG" },
+    })
+    expect(d.spy).toHaveBeenCalledTimes(1)
+    expect(fd.get("slug")).toBe("hello")
   })
 })
