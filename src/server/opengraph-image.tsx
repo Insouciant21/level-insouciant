@@ -9,12 +9,16 @@ export const size = {
 
 export const contentType = "image/png"
 
-const responseHeaders = {
-  "content-type": "image/png",
-  "cache-control": "public, s-maxage=3600, stale-while-revalidate=86400",
+const cacheControl =
+  "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400"
+
+type OpenGraphImageProps = {
+  request?: Request
 }
 
-export default async function OpenGraphImage() {
+export default async function OpenGraphImage({
+  request,
+}: OpenGraphImageProps = {}) {
   const siteConfig = await getSiteConfig()
 
   return createOgImageResponse(
@@ -70,7 +74,14 @@ export default async function OpenGraphImage() {
     </div>,
     {
       ...size,
-      headers: responseHeaders,
+      cacheControl,
+      requestHeaders: request?.headers,
+      etagSeed: JSON.stringify([
+        "site",
+        siteConfig.name,
+        siteConfig.description,
+        siteConfig.url,
+      ]),
     }
   )
 }

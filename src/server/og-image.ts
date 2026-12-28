@@ -1,6 +1,8 @@
 import { createRequire } from "node:module"
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, readFileSync, statSync } from "node:fs"
 import { dirname, join } from "node:path"
+
+import { isNotModified, weakEtag } from "@/lib/http-cache"
 
 type SatoriOptions = Parameters<typeof import("satori").default>[1]
 type SatoriFont = NonNullable<SatoriOptions>["fonts"][number]
@@ -90,14 +92,45 @@ function loadFonts(): Promise<SatoriFont[]> {
   return fontsPromise
 }
 
+const OG_TEMPLATE_REVISION = "2026-12-29-a3"
+
+function getFontStamp(): string {
+  return [barlowFontPath(400), barlowFontPath(700), notoFontPath()]
+    .map((file) => {
+      const stat = statSync(file)
+      return `${stat.size}:${Math.trunc(stat.mtimeMs)}`
+    })
+    .join("|")
+}
+
 export async function createOgImageResponse(
   element: SatoriElement,
   options: {
     width: number
     height: number
-    headers?: Record<string, string>
+    cacheControl: string
+    requestHeaders?: Headers
+    etagSeed: string
   }
 ): Promise<Response> {
+  const seed = JSON.stringify([
+    OG_TEMPLATE_REVISION,
+    options.width,
+    options.height,
+    getFontStamp(),
+    options.etagSeed,
+  ])
+  const etag = weakEtag(seed)
+  const headers = {
+    "content-type": "image/png",
+    "cache-control": options.cacheControl,
+    etag,
+  }
+
+  if (options.requestHeaders && isNotModified(options.requestHeaders, etag)) {
+    return new Response(null, { status: 304, headers })
+  }
+
   const [svg] = await Promise.all([
     satori(element, {
       width: options.width,
@@ -107,10 +140,5 @@ export async function createOgImageResponse(
     ensureWasm(),
   ])
   const png = new Resvg(svg).render().asPng()
-  return new Response(toArrayBuffer(png), {
-    headers: {
-      "content-type": "image/png",
-      ...options.headers,
-    },
-  })
+  return new Response(toArrayBuffer(png), { status: 200, headers })
 }
