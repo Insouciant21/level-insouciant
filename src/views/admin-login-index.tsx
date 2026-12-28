@@ -38,6 +38,7 @@ function View({ siteConfig, error }: Awaited<ReturnType<typeof load>>) {
         <form
           method="post"
           action={adminLoginAction}
+          data-astro-reload=""
           className="grid gap-5 px-6 py-8 sm:px-8 sm:py-10"
         >
           <div>

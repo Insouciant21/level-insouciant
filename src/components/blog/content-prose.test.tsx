@@ -24,6 +24,15 @@ describe("server MDX rendering", () => {
     expect(html).toContain('data-copy-code="const value = 1"')
     expect(html).toContain('data-language="js"')
   })
+  it("marks MDX admin links as non-prefetchable full reloads", async () => {
+    const html = await renderMdx("[后台](/admin/dashboard) 和 [文章](/articles)")
+    const anchors = html.match(/<a\b[^>]*>[^<]*<\/a>/g) ?? []
+    expect(anchors).toHaveLength(2)
+    expect(anchors[0]).toContain('href="/admin/dashboard"')
+    expect(anchors[0]).toContain('data-astro-reload=""')
+    expect(anchors[0]).toContain('data-astro-prefetch="false"')
+    expect(anchors[1]).toBe('<a href="/articles">文章</a>')
+  })
   it("resets heading state when reusing compiled content", async () => {
     expect(await renderMdx("## 同名\n\n## 同名")).toBe(
       await renderMdx("## 同名\n\n## 同名")

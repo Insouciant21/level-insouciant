@@ -5,7 +5,10 @@ import tailwind from "@tailwindcss/vite"
 import { fileURLToPath } from "node:url"
 
 export default defineConfig({
+  site: "https://blog.moeblue.top",
   output: "server",
+  trailingSlash: "never",
+  session: false,
   adapter: node({ mode: "standalone", bodySizeLimit: 55 * 1024 * 1024 }),
   integrations: [react()],
   image: {
@@ -19,8 +22,9 @@ export default defineConfig({
   },
   security: {
     checkOrigin: true,
+    actionBodySizeLimit: 10 * 1024 * 1024,
     allowedDomains: [
-      { hostname: "blog.moeblue.top" },
+      { protocol: "https", hostname: "blog.moeblue.top" },
       { hostname: "localhost" },
       { hostname: "127.0.0.1" },
     ],

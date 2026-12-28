@@ -37,6 +37,7 @@ function View({ next, error }: Awaited<ReturnType<typeof load>>) {
           <form
             method="post"
             action={userRegisterAction}
+            data-astro-reload=""
             className="grid gap-4"
           >
             <input type="hidden" name="redirectTo" value={next} />

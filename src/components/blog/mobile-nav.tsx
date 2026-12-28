@@ -138,7 +138,11 @@ function MobileNav({ user, pathname = "/", config }: MobileNavProps) {
                     {user.role === "ADMIN" ? "进入后台" : "进入资料页"}
                   </Link>
                 </SheetClose>
-                <form method="post" action={logoutAction}>
+                <form
+                  method="post"
+                  action={logoutAction}
+                  data-astro-reload=""
+                >
                   <input type="hidden" name="redirectTo" value="/" />
                   <Button
                     type="submit"

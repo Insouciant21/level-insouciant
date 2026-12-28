@@ -12,6 +12,7 @@ import {
   ARTICLE_IMAGE_MIME_TYPES,
   createArticleEditorExtensions,
 } from "@/lib/mdx-editor/tiptap"
+import "katex/dist/katex.min.css"
 
 type ArticleRichEditorProps = {
   value: string
