@@ -3,10 +3,14 @@ import { SearchConsole } from "@/components/blog/search-console"
 
 import type { load } from "@/server/pages/search-index"
 import { IslandProvider } from "@/components/providers/island-provider"
-function View({ q }: Awaited<ReturnType<typeof load>>) {
+function View({ q, initialResults, initialError }: Awaited<ReturnType<typeof load>>) {
   return (
     <PageShell className="gap-0 py-0">
-      <SearchConsole initialQuery={q} />
+      <SearchConsole
+        initialQuery={q}
+        initialResults={initialResults}
+        initialError={initialError}
+      />
     </PageShell>
   )
 }

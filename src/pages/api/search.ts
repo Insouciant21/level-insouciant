@@ -1,10 +1,10 @@
 import type { APIContext } from "astro"
 
 import { searchArticles } from "@/lib/content"
+import { readSearchQuery } from "@/lib/search-query"
 
 export async function GET({ request }: Pick<APIContext, "request">) {
-  const { searchParams } = new URL(request.url)
-  const query = searchParams.get("q")?.trim() ?? ""
+  const query = readSearchQuery(new URL(request.url).searchParams)
 
   if (!query) {
     return Response.json({ results: [] })
