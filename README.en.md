@@ -22,7 +22,7 @@ Live demo: [blog.moeblue.top](https://blog.moeblue.top)
 
 - **Blog app**: Astro 7 SSR + Node adapter, React 19, TypeScript, Tailwind CSS 4, Radix UI, Motion, Tiptap, CodeMirror, MDX, PostgreSQL, Prisma 7, Auth.js Core
 - **Standalone media service (`apps/media`)**: Cloudflare Workers, R2, D1, Cloudflare Access, Hono, React 19, `@base-ui/react`, Tailwind CSS 4, Cloudflare `cf` CLI 1.4, `@cloudflare/vite-plugin` 2.2
-- **Tooling & testing**: pnpm 11 monorepo, Vitest, Testing Library, ESLint, Docker Compose
+- **Tooling & testing**: pnpm 12 monorepo, Vitest, Testing Library, ESLint, Docker Compose
 
 ## Quick start
 
@@ -30,7 +30,7 @@ You can deploy with Docker Compose or run a local development environment. Both 
 
 ### Local development
 
-Local development requires Node.js 24, pnpm 11, and an accessible PostgreSQL database.
+Local development requires Node.js 24, pnpm 12, and an accessible PostgreSQL database.
 
 ```bash
 git clone https://github.com/Insouciant21/level-insouciant.git

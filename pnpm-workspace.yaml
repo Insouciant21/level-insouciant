@@ -7,8 +7,12 @@ allowBuilds:
   msw: true
   prisma: true
   sharp: true
-  unrs-resolver: true
   workerd: true
+overrides:
+  '@prisma/client>prisma:peer': '-'
+  '@prisma/client>typescript:peer': '-'
+  '@astrojs/astro2tsx>@emnapi/runtime': '1.11.3'
+  '@napi-rs/wasm-runtime@1.2.4>@emnapi/runtime': '1.11.3'
 minimumReleaseAgeExclude:
   - '@cloudflare/workers-types@5.20261223.1'
 supportedArchitectures:
