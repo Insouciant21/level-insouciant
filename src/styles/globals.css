@@ -1455,3 +1455,102 @@ body:has(.admin-console) [data-slot="dropdown-menu-separator"] {
 body:has(.admin-console) [data-slot="dropdown-menu-label"] {
   color: var(--admin-muted);
 }
+
+/*
+ * Decorative entrance motion runs purely in CSS so SSR output is always visible
+ * (no inline opacity:0 gating content on JS hydration) and respects reduced motion.
+ * Avoid backwards fill: delayed elements stay visible before their animation starts.
+ */
+@media (prefers-reduced-motion: no-preference) {
+  .entry-reveal,
+  .entry-stagger > .entry-reveal {
+    animation-duration: 260ms;
+    animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+    animation-fill-mode: none;
+  }
+
+  .entry-reveal-fade {
+    animation-name: entry-reveal-fade;
+  }
+
+  .entry-reveal-up {
+    animation-name: entry-reveal-up;
+  }
+
+  .entry-reveal-left {
+    animation-name: entry-reveal-left;
+  }
+
+  .entry-reveal-right {
+    animation-name: entry-reveal-right;
+  }
+
+  .entry-reveal-scale {
+    animation-name: entry-reveal-scale;
+  }
+
+  .entry-stagger > .entry-reveal:nth-child(2) {
+    animation-delay: 40ms;
+  }
+
+  .entry-stagger > .entry-reveal:nth-child(3) {
+    animation-delay: 80ms;
+  }
+
+  .entry-stagger > .entry-reveal:nth-child(n + 4) {
+    animation-delay: 120ms;
+  }
+
+  @keyframes entry-reveal-fade {
+    from {
+      opacity: 0.72;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  @keyframes entry-reveal-up {
+    from {
+      opacity: 0.88;
+      transform: translateY(6px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  @keyframes entry-reveal-left {
+    from {
+      opacity: 0.88;
+      transform: translateX(-6px);
+    }
+    to {
+      opacity: 1;
+      transform: translateX(0);
+    }
+  }
+
+  @keyframes entry-reveal-right {
+    from {
+      opacity: 0.88;
+      transform: translateX(6px);
+    }
+    to {
+      opacity: 1;
+      transform: translateX(0);
+    }
+  }
+
+  @keyframes entry-reveal-scale {
+    from {
+      opacity: 0.9;
+      transform: scale(0.992);
+    }
+    to {
+      opacity: 1;
+      transform: scale(1);
+    }
+  }
+}

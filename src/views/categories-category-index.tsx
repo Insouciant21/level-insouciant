@@ -13,7 +13,7 @@ function View({ archive }: Awaited<ReturnType<typeof load>>) {
         title={archive.name}
         description={`这里收录所有属于“${archive.name}”分类的公开档案。`}
       />
-      <MotionReveal variant="fadeUp" duration={0.28} delay={0.02}>
+      <MotionReveal variant="fadeUp">
         <section className="grid gap-5">
           {archive.articles.map((article) => (
             <ArticleCard key={article.slug} article={article} />

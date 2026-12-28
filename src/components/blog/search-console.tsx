@@ -1,10 +1,5 @@
 import { useEffect, useState } from "react"
 import Link from "@/lib/navigation"
-import {
-  AnimatePresence,
-  motion as Motion,
-  useReducedMotion,
-} from "motion/react"
 import { ArrowRight, Cpu, DatabaseZap, Terminal, X } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
@@ -33,7 +28,6 @@ const searchResultClass =
   "group flex flex-col gap-2 rounded-[var(--radius)] border border-primary/15 bg-[#12140f]/60 p-4 text-[#d9d1ad] transition duration-200 hover:border-primary/45 hover:bg-primary/10"
 
 function SearchConsole({ initialQuery = "" }: SearchConsoleProps) {
-  const reducedMotion = useReducedMotion()
   const normalizedInitialQuery = initialQuery.trim()
   const [query, setQuery] = useState(initialQuery)
   const [isSearching, setIsSearching] = useState(
@@ -109,15 +103,7 @@ function SearchConsole({ initialQuery = "" }: SearchConsoleProps) {
 
   return (
     <div className="mx-auto w-full max-w-[840px] px-0 py-6 font-mono text-[#d9d1ad] sm:px-4 sm:py-10">
-      <Motion.div
-        initial={reducedMotion ? false : { opacity: 0, y: 8, scale: 0.992 }}
-        animate={{ opacity: 1, y: 0, scale: 1 }}
-        transition={{
-          duration: reducedMotion ? 0 : 0.28,
-          ease: [0.22, 1, 0.36, 1],
-        }}
-        className={searchConsoleClass}
-      >
+      <div className={`entry-reveal ${searchConsoleClass}`}>
         <div className="pointer-events-none absolute inset-0 bg-[linear-gradient(rgba(255,255,255,0)_50%,rgba(0,0,0,1)_50%)] bg-[length:100%_4px] opacity-[0.05]" />
         <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_center,transparent_30%,rgba(0,0,0,0.4)_100%)]" />
 
@@ -220,33 +206,18 @@ function SearchConsole({ initialQuery = "" }: SearchConsoleProps) {
           className="relative z-10 mt-10 min-h-[180px] text-sm"
           aria-live="polite"
         >
-          <AnimatePresence mode="wait" initial={false}>
             {!isSearching && !results ? (
-              <Motion.div
+              <div
                 key="idle"
-                initial={reducedMotion ? false : { opacity: 0, y: 4 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={reducedMotion ? undefined : { opacity: 0, y: -2 }}
-                transition={{
-                  duration: reducedMotion ? 0 : 0.16,
-                  ease: [0.22, 1, 0.36, 1],
-                }}
-                className="flex flex-col gap-2 border-t border-primary/20 pt-6 text-xs text-[#9aa79a]"
+                className="entry-reveal entry-reveal-fade flex flex-col gap-2 border-t border-primary/20 pt-6 text-xs text-[#9aa79a]"
               >
                 <div>&gt; AWAITING INPUT // 等待检索指令</div>
                 <div>&gt; SYSTEM READY // 已连接公开档案索引</div>
-              </Motion.div>
+              </div>
             ) : isSearching ? (
-              <Motion.div
+              <div
                 key="searching"
-                initial={reducedMotion ? false : { opacity: 0, y: 4 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={reducedMotion ? undefined : { opacity: 0, y: -2 }}
-                transition={{
-                  duration: reducedMotion ? 0 : 0.16,
-                  ease: [0.22, 1, 0.36, 1],
-                }}
-                className="flex flex-col gap-2 border-t border-primary/20 pt-6 text-xs"
+                className="entry-reveal entry-reveal-fade flex flex-col gap-2 border-t border-primary/20 pt-6 text-xs"
               >
                 <div className="text-[var(--warning-amber)]">
                   &gt; PROCESSING QUERY: {activeQuery}
@@ -254,18 +225,11 @@ function SearchConsole({ initialQuery = "" }: SearchConsoleProps) {
                 <div className="text-primary">
                   &gt; ACCESSING ARCHIVE STORAGE...
                 </div>
-              </Motion.div>
+              </div>
             ) : results ? (
-              <Motion.div
-                key={`results-${searchRun}`}
-                initial={reducedMotion ? false : { opacity: 0, y: 6 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={reducedMotion ? undefined : { opacity: 0, y: -2 }}
-                transition={{
-                  duration: reducedMotion ? 0 : 0.2,
-                  ease: [0.22, 1, 0.36, 1],
-                }}
-                className="flex flex-col gap-3 border-t border-primary/25 pt-6"
+              <div
+                key={`results-${searchRun}-${activeQuery}`}
+                className="entry-reveal entry-reveal-fade flex flex-col gap-3 border-t border-primary/25 pt-6"
               >
                 {error ? (
                   <div className="text-xs text-[#f08b81]">
@@ -290,17 +254,9 @@ function SearchConsole({ initialQuery = "" }: SearchConsoleProps) {
                       const signal = getArchiveSignal(article)
 
                       return (
-                        <Motion.div
+                        <div
                           key={article.slug}
-                          initial={reducedMotion ? false : { opacity: 0, y: 6 }}
-                          animate={{ opacity: 1, y: 0 }}
-                          transition={{
-                            duration: reducedMotion ? 0 : 0.22,
-                            delay: reducedMotion
-                              ? 0
-                              : Math.min(index, 7) * 0.03,
-                            ease: [0.22, 1, 0.36, 1],
-                          }}
+                          className="entry-reveal entry-reveal-fade"
                         >
                           <Link
                             href={`/articles/${article.slug}`}
@@ -335,15 +291,14 @@ function SearchConsole({ initialQuery = "" }: SearchConsoleProps) {
                               </p>
                             ) : null}
                           </Link>
-                        </Motion.div>
+                        </div>
                       )
                     })
                   : null}
-              </Motion.div>
+              </div>
             ) : null}
-          </AnimatePresence>
         </div>
-      </Motion.div>
+      </div>
     </div>
   )
 }

@@ -12,7 +12,7 @@ function View({ categories }: Awaited<ReturnType<typeof load>>) {
       <PageIntro eyebrow="Categories" title="分类归档" />
 
       {categories.length > 0 ? (
-        <MotionReveal variant="fadeUp" duration={0.28} delay={0.02}>
+        <MotionReveal variant="fadeUp">
           <ArchiveSection
             items={categories}
             title="全部分类"
