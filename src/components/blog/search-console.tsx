@@ -142,7 +142,15 @@ function SearchConsole({
           onSubmit={(event) => {
             event.preventDefault()
 
-            const nextQuery = query.trim()
+            // Read from FormData rather than state alone so edits made before
+            // hydration completes (or before React re-render) are not lost.
+            const submitted = String(
+              new FormData(event.currentTarget).get("q") ?? ""
+            )
+            if (submitted !== query) {
+              setQuery(submitted)
+            }
+            const nextQuery = submitted.trim()
             if (!nextQuery) {
               handleClear()
               return

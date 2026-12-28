@@ -44,6 +44,8 @@ describe("search SSR loader and API consistency", () => {
     })
     expect(response.status).toBe(200)
     expect(await response.json()).toEqual({ results: [{ slug: "a", title: "A" }] })
+    expect(mocks.searchArticles).toHaveBeenLastCalledWith("水")
+    expect(mocks.searchArticles).toHaveBeenCalledTimes(2)
   })
 
   it("skips searchArticles for blank q in both SSR and API", async () => {
