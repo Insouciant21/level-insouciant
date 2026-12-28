@@ -34,6 +34,12 @@ describe("http-cache validators", () => {
     expect(isNotModified(headersFor(`W/${etag.slice(2)}`), etag)).toBe(true)
   })
 
+  it("only honors wildcard * when it is the sole field value (never inside a list)", () => {
+    expect(isNotModified(headersFor(" * "), '"anything"')).toBe(true)
+    expect(isNotModified(headersFor('"old", *'), '"current"')).toBe(false)
+    expect(isNotModified(headersFor('*, "other"'), '"current"')).toBe(false)
+  })
+
   it("handles opaque tags containing commas and ignores malformed entries", () => {
     expect(isNotModified(headersFor('"a,b", "c"'), '"a,b"')).toBe(true)
     expect(isNotModified(headersFor('"unterminated'), '"unterminated')).toBe(

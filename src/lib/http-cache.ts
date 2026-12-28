@@ -74,8 +74,9 @@ export function isNotModified(requestHeaders: Headers, etag: string): boolean {
   if (header === null) return false
 
   const opaqueTag = etag.startsWith("W/") ? etag.slice(2) : etag
+  if (header.trim() === "*") return true
   for (const candidate of parseIfNoneMatch(header)) {
-    if (candidate === "*" || candidate === opaqueTag) return true
+    if (candidate !== "*" && candidate === opaqueTag) return true
   }
   return false
 }
