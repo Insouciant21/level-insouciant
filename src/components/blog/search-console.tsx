@@ -11,6 +11,8 @@ import type { ArticleSummary } from "@/types/blog"
 
 type SearchConsoleProps = {
   initialQuery?: string
+  initialResults?: ArticleSummary[] | null
+  initialError?: string | null
 }
 
 type SearchResponse = {
@@ -27,16 +29,20 @@ const searchActionClass =
 const searchResultClass =
   "group flex flex-col gap-2 rounded-[var(--radius)] border border-primary/15 bg-[#12140f]/60 p-4 text-[#d9d1ad] transition duration-200 hover:border-primary/45 hover:bg-primary/10"
 
-function SearchConsole({ initialQuery = "" }: SearchConsoleProps) {
+function SearchConsole({
+  initialQuery = "",
+  initialResults = null,
+  initialError = null,
+}: SearchConsoleProps) {
   const normalizedInitialQuery = initialQuery.trim()
   const [query, setQuery] = useState(initialQuery)
-  const [isSearching, setIsSearching] = useState(
-    Boolean(normalizedInitialQuery)
+  const [isSearching, setIsSearching] = useState(false)
+  const [results, setResults] = useState<ArticleSummary[] | null>(
+    initialResults ?? (initialError ? [] : null)
   )
-  const [results, setResults] = useState<ArticleSummary[] | null>(null)
   const [activeQuery, setActiveQuery] = useState(normalizedInitialQuery)
-  const [searchRun, setSearchRun] = useState(normalizedInitialQuery ? 1 : 0)
-  const [error, setError] = useState<string | null>(null)
+  const [searchRun, setSearchRun] = useState(0)
+  const [error, setError] = useState<string | null>(initialError)
 
   useEffect(() => {
     if (!searchRun || !activeQuery) {
@@ -98,12 +104,23 @@ function SearchConsole({ initialQuery = "" }: SearchConsoleProps) {
     setResults(null)
     setError(null)
     setIsSearching(false)
-    window.history.replaceState(null, "", "/search")
+    window.history.replaceState(history.state, "", "/search")
+  }
+
+  function handleQueryChange(nextValue: string) {
+    setQuery(nextValue)
+    if (!nextValue.trim()) {
+      setActiveQuery("")
+      setResults(null)
+      setError(null)
+      setIsSearching(false)
+      window.history.replaceState(history.state, "", "/search")
+    }
   }
 
   return (
     <div className="mx-auto w-full max-w-[840px] px-0 py-6 font-mono text-[#d9d1ad] sm:px-4 sm:py-10">
-      <div className={`entry-reveal ${searchConsoleClass}`}>
+      <div className={`entry-reveal entry-reveal-up ${searchConsoleClass}`}>
         <div className="pointer-events-none absolute inset-0 bg-[linear-gradient(rgba(255,255,255,0)_50%,rgba(0,0,0,1)_50%)] bg-[length:100%_4px] opacity-[0.05]" />
         <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_center,transparent_30%,rgba(0,0,0,0.4)_100%)]" />
 
@@ -120,7 +137,8 @@ function SearchConsole({ initialQuery = "" }: SearchConsoleProps) {
         </header>
 
         <form
-          method="post"
+          method="get"
+          action="/search"
           onSubmit={(event) => {
             event.preventDefault()
 
@@ -130,10 +148,11 @@ function SearchConsole({ initialQuery = "" }: SearchConsoleProps) {
               return
             }
 
+            setIsSearching(true)
             setActiveQuery(nextQuery)
             setSearchRun((current) => current + 1)
             window.history.replaceState(
-              null,
+              history.state,
               "",
               `/search?q=${encodeURIComponent(nextQuery)}`
             )
@@ -159,6 +178,7 @@ function SearchConsole({ initialQuery = "" }: SearchConsoleProps) {
             />
             <Input
               id="archive-search-query"
+              name="q"
               autoFocus
               type="text"
               value={query}
@@ -168,14 +188,7 @@ function SearchConsole({ initialQuery = "" }: SearchConsoleProps) {
                 }
               }}
               onChange={(event) => {
-                const nextValue = event.target.value
-                setQuery(nextValue)
-
-                if (!nextValue.trim()) {
-                  setResults(null)
-                  setError(null)
-                  window.history.replaceState(null, "", "/search")
-                }
+                handleQueryChange(event.target.value)
               }}
               className="h-auto w-full rounded-none border-0 bg-transparent px-0 text-lg text-[#edf3e9] caret-primary shadow-none ring-0 outline-none placeholder:text-[#748073] focus-visible:border-0 focus-visible:ring-0 sm:text-2xl"
               placeholder="输入关键词以查询 M.E.G. 公开档案..."
