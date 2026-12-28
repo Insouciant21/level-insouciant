@@ -40,6 +40,7 @@ function View({ tags }: Awaited<ReturnType<typeof load>>) {
                 <div className="grid gap-3 xl:min-w-[24rem]">
                   <form
                     method="post"
+                    data-astro-reload=""
                     action={renameTagAction}
                     className="flex flex-col gap-3 sm:flex-row"
                   >
@@ -57,7 +58,11 @@ function View({ tags }: Awaited<ReturnType<typeof load>>) {
                     </Button>
                   </form>
 
-                  <form method="post" action={removeTagAction}>
+                  <form
+                    method="post"
+                    data-astro-reload=""
+                    action={removeTagAction}
+                  >
                     <input type="hidden" name="sourceTag" value={tag.name} />
                     <Button type="submit" variant="destructive" size="sm">
                       <Trash2 className="size-3.5" aria-hidden="true" />

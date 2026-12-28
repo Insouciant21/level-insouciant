@@ -72,7 +72,11 @@ function View({ comments }: Awaited<ReturnType<typeof load>>) {
 
                 <div className="flex flex-wrap gap-2 xl:max-w-xs xl:justify-end">
                   {comment.status === "HIDDEN" ? (
-                    <form method="post" action={approveCommentAction}>
+                    <form
+                      method="post"
+                      data-astro-reload=""
+                      action={approveCommentAction}
+                    >
                       <input
                         type="hidden"
                         name="commentId"
@@ -89,7 +93,11 @@ function View({ comments }: Awaited<ReturnType<typeof load>>) {
                       </Button>
                     </form>
                   ) : (
-                    <form method="post" action={hideCommentAction}>
+                    <form
+                      method="post"
+                      data-astro-reload=""
+                      action={hideCommentAction}
+                    >
                       <input
                         type="hidden"
                         name="commentId"
@@ -107,7 +115,11 @@ function View({ comments }: Awaited<ReturnType<typeof load>>) {
                     </form>
                   )}
 
-                  <form method="post" action={deleteCommentAction}>
+                  <form
+                    method="post"
+                    data-astro-reload=""
+                    action={deleteCommentAction}
+                  >
                     <input type="hidden" name="commentId" value={comment.id} />
                     <input
                       type="hidden"

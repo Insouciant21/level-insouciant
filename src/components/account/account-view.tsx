@@ -96,9 +96,11 @@ export function UserAccountView({
 
               <form
                 method="post"
+                data-astro-reload=""
                 action={updateProfileAction}
                 className="grid gap-4"
               >
+                <input type="hidden" name="accountRole" value="USER" />
                 <div className="grid gap-2">
                   <Label htmlFor="profile-name">昵称</Label>
                   <Input
@@ -154,9 +156,11 @@ export function UserAccountView({
 
               <form
                 method="post"
+                data-astro-reload=""
                 action={changePasswordAction}
                 className="grid gap-4"
               >
+                <input type="hidden" name="accountRole" value="USER" />
                 <div className="grid gap-2">
                   <Label htmlFor="current-password">原密码</Label>
                   <Input
@@ -263,9 +267,11 @@ export function UserAccountView({
 
                     <form
                       method="post"
+                      data-astro-reload=""
                       action={deleteOwnCommentAction}
                       className="mt-4"
                     >
+                      <input type="hidden" name="accountRole" value="USER" />
                       <input
                         type="hidden"
                         name="commentId"
@@ -381,9 +387,11 @@ export function AdminAccountView({
 
             <form
               method="post"
+              data-astro-reload=""
               action={updateProfileAction}
               className="grid gap-4"
             >
+              <input type="hidden" name="accountRole" value="ADMIN" />
               <div className="grid gap-2">
                 <Label htmlFor="admin-profile-name" className="text-[#dce6d8]">
                   昵称
@@ -452,9 +460,11 @@ export function AdminAccountView({
 
             <form
               method="post"
+              data-astro-reload=""
               action={changePasswordAction}
               className="grid gap-4"
             >
+              <input type="hidden" name="accountRole" value="ADMIN" />
               <div className="grid gap-2">
                 <Label
                   htmlFor="admin-current-password"
@@ -585,7 +595,12 @@ export function AdminAccountView({
                         </Link>
                       </Button>
 
-                      <form method="post" action={deleteOwnCommentAction}>
+                      <form
+                        method="post"
+                        data-astro-reload=""
+                        action={deleteOwnCommentAction}
+                      >
+                        <input type="hidden" name="accountRole" value="ADMIN" />
                         <input
                           type="hidden"
                           name="commentId"

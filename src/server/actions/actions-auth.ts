@@ -1,5 +1,6 @@
+import { ActionError } from "astro:actions"
 import { AuthError } from "@auth/core/errors"
-import { safeRedirect, redirect } from "@/server/request-context"
+import { safeRedirect } from "@/server/request-context"
 import { ZodError } from "zod"
 
 import { signIn, signOut } from "@/auth"
@@ -7,6 +8,7 @@ import {
   isAuthStorageEnabled,
   registerPasswordUser,
 } from "@/lib/auth-credentials"
+import { toFormErrorKey } from "@/lib/form-error-keys"
 import {
   parseLoginFormData,
   parseRegistrationFormData,
@@ -16,33 +18,45 @@ function getString(formData: FormData, key: string) {
   return String(formData.get(key) ?? "").trim()
 }
 
-function getRedirectTarget(formData: FormData, fallback: string) {
+export function getSafeRedirectTarget(
+  formData: FormData,
+  fallback: string
+): string {
   const value = getString(formData, "redirectTo")
-
   if (!value || !value.startsWith("/")) {
     return fallback
   }
-
   return safeRedirect(value, fallback)
+}
+
+export function throwFormError(
+  key: string,
+  code:
+    | "BAD_REQUEST"
+    | "UNAUTHORIZED"
+    | "FORBIDDEN"
+    | "NOT_FOUND"
+    | "CONFLICT"
+    | "UNPROCESSABLE_CONTENT"
+    | "INTERNAL_SERVER_ERROR" = "BAD_REQUEST"
+): never {
+  throw new ActionError({ code, message: key })
 }
 
 export async function userLoginAction(formData: FormData) {
   if (!isAuthStorageEnabled()) {
-    redirect("/login?error=DATABASE_NOT_CONFIGURED")
+    throwFormError("DATABASE_NOT_CONFIGURED")
   }
 
-  const redirectTo = getRedirectTarget(formData, "/")
+  const redirectTo = getSafeRedirectTarget(formData, "/")
   let credentials
 
   try {
     credentials = parseLoginFormData(formData)
   } catch (error) {
     if (error instanceof ZodError) {
-      redirect(
-        `/login?error=INVALID_CREDENTIALS&next=${encodeURIComponent(redirectTo)}`
-      )
+      throwFormError("INVALID_CREDENTIALS", "UNAUTHORIZED")
     }
-
     throw error
   }
 
@@ -54,18 +68,17 @@ export async function userLoginAction(formData: FormData) {
     })
   } catch (error) {
     if (error instanceof AuthError) {
-      redirect(
-        `/login?error=INVALID_CREDENTIALS&next=${encodeURIComponent(redirectTo)}`
-      )
+      throwFormError("INVALID_CREDENTIALS", "UNAUTHORIZED")
     }
-
     throw error
   }
+
+  return { redirectTo }
 }
 
 export async function adminLoginAction(formData: FormData) {
   if (!isAuthStorageEnabled()) {
-    redirect("/admin/login?error=DATABASE_NOT_CONFIGURED")
+    throwFormError("DATABASE_NOT_CONFIGURED")
   }
 
   let credentials
@@ -74,9 +87,8 @@ export async function adminLoginAction(formData: FormData) {
     credentials = parseLoginFormData(formData)
   } catch (error) {
     if (error instanceof ZodError) {
-      redirect("/admin/login?error=INVALID_CREDENTIALS")
+      throwFormError("INVALID_CREDENTIALS", "UNAUTHORIZED")
     }
-
     throw error
   }
 
@@ -88,43 +100,35 @@ export async function adminLoginAction(formData: FormData) {
     })
   } catch (error) {
     if (error instanceof AuthError) {
-      redirect("/admin/login?error=INVALID_CREDENTIALS")
+      throwFormError("INVALID_CREDENTIALS", "UNAUTHORIZED")
     }
-
     throw error
   }
+
+  return { redirectTo: "/admin/dashboard" }
 }
 
 export async function userRegisterAction(formData: FormData) {
   if (!isAuthStorageEnabled()) {
-    redirect("/register?error=DATABASE_NOT_CONFIGURED")
+    throwFormError("DATABASE_NOT_CONFIGURED")
   }
 
-  const redirectTo = getRedirectTarget(formData, "/")
+  const redirectTo = getSafeRedirectTarget(formData, "/")
   let registration
 
   try {
     registration = parseRegistrationFormData(formData)
   } catch (error) {
     if (error instanceof ZodError) {
-      redirect(
-        `/register?error=INVALID_REGISTRATION_INPUT&next=${encodeURIComponent(redirectTo)}`
-      )
+      throwFormError("INVALID_REGISTRATION_INPUT", "UNPROCESSABLE_CONTENT")
     }
-
     throw error
   }
 
   try {
     await registerPasswordUser(registration)
   } catch (error) {
-    if (error instanceof Error) {
-      redirect(
-        `/register?error=${encodeURIComponent(error.message)}&next=${encodeURIComponent(redirectTo)}`
-      )
-    }
-
-    throw error
+    throwFormError(toFormErrorKey(error))
   }
 
   try {
@@ -135,18 +139,16 @@ export async function userRegisterAction(formData: FormData) {
     })
   } catch (error) {
     if (error instanceof AuthError) {
-      redirect(
-        `/login?error=INVALID_CREDENTIALS&next=${encodeURIComponent(redirectTo)}`
-      )
+      throwFormError("INVALID_CREDENTIALS", "UNAUTHORIZED")
     }
-
     throw error
   }
+
+  return { redirectTo }
 }
 
 export async function logoutAction(formData: FormData) {
-  const redirectTo = getRedirectTarget(formData, "/")
-  await signOut({
-    redirectTo,
-  })
+  const redirectTo = getSafeRedirectTarget(formData, "/")
+  const { redirectTo: target } = await signOut({ redirectTo })
+  return { redirectTo: target }
 }

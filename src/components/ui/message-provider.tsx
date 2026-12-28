@@ -150,6 +150,8 @@ const errorMessages: Record<string, string> = {
   REVISION_NOT_FOUND: "这条修订记录不存在，可能已经被删除。",
   SITE_SETTINGS_SAVE_FAILED: "站点设置保存失败，请稍后再试。",
   USER_NOT_FOUND: "没有找到当前账号。",
+  UNAUTHORIZED: "请先登录后再执行此操作。",
+  VERSION_CONFLICT: "内容已被其他操作修改，请刷新后重试。",
 }
 
 function isAdminNoticeKey(

@@ -1,4 +1,4 @@
-import { redirect } from "@/server/request-context"
+import { ActionError } from "astro:actions"
 import { ZodError } from "zod"
 
 import {
@@ -6,7 +6,6 @@ import {
   deleteCommentForAdmin,
   setCommentStatus,
 } from "@/lib/admin"
-import { requireAdmin } from "@/lib/auth"
 import {
   createManagedArticle,
   deleteArticleBySlug,
@@ -16,8 +15,11 @@ import {
   setArticleDraftState,
   updateManagedArticle,
 } from "@/lib/content-admin"
+import { toFormErrorKey } from "@/lib/form-error-keys"
 import { hasMissingImageAlt } from "@/lib/media/references"
 import { parseManagedArticleFormData } from "@/lib/validation/form-data"
+import { requireActionAdmin } from "@/server/actions/action-guards"
+import { throwFormError } from "@/server/actions/actions-auth"
 
 function getString(formData: FormData, key: string) {
   return String(formData.get(key) ?? "").trim()
@@ -34,50 +36,39 @@ function getArticlePayload(formData: FormData) {
     return payload
   } catch (error) {
     if (error instanceof ZodError) {
-      throw new Error("INVALID_ARTICLE_INPUT")
+      throwFormError("INVALID_ARTICLE_INPUT", "UNPROCESSABLE_CONTENT")
     }
-
     throw error
   }
 }
 
-function redirectWithQuery(path: string, params: Record<string, string>) {
-  const searchParams = new URLSearchParams(params)
-
-  redirect(`${path}?${searchParams.toString()}`)
+function buildRedirectQuery(params: Record<string, string>) {
+  return `?${new URLSearchParams(params).toString()}`
 }
 
-function redirectWithError(path: string, error: string) {
-  redirectWithQuery(path, { error })
-}
-
-function redirectWithNotice(path: string, notice: string) {
-  redirectWithQuery(path, { notice })
+function throwDomainError(error: unknown): never {
+  if (error instanceof ActionError) throw error
+  throwFormError(toFormErrorKey(error))
 }
 
 export async function createArticleAction(formData: FormData) {
-  const admin = await requireAdmin()
+  const admin = await requireActionAdmin()
   let article
 
   try {
     const payload = getArticlePayload(formData)
     article = await createManagedArticle(payload, admin.id)
   } catch (error) {
-    if (error instanceof Error) {
-      redirectWithError("/admin/articles/new", error.message)
-    }
-
-    throw error
+    throwDomainError(error)
   }
 
-  redirectWithQuery(`/admin/articles/${article.slug}/edit`, {
-    created: "1",
-    notice: article.draft ? "article-draft-created" : "article-created",
-  })
+  return {
+    redirectTo: `/admin/articles/${encodeURIComponent(article.slug)}/edit${buildRedirectQuery({ created: "1", notice: article.draft ? "article-draft-created" : "article-created" })}`,
+  }
 }
 
 export async function updateArticleAction(formData: FormData) {
-  const admin = await requireAdmin()
+  const admin = await requireActionAdmin()
   const slug = getString(formData, "slug")
   let draft = true
 
@@ -86,173 +77,147 @@ export async function updateArticleAction(formData: FormData) {
     draft = payload.draft
     await updateManagedArticle(slug, payload, admin.id)
   } catch (error) {
-    if (error instanceof Error) {
-      redirectWithError(`/admin/articles/${slug}/edit`, error.message)
-    }
-
-    throw error
+    throwDomainError(error)
   }
 
-  redirectWithQuery(`/admin/articles/${slug}/edit`, {
-    saved: "1",
-    notice: draft ? "article-draft-saved" : "article-published",
-  })
+  return {
+    redirectTo: `/admin/articles/${encodeURIComponent(slug)}/edit${buildRedirectQuery({ saved: "1", notice: draft ? "article-draft-saved" : "article-published" })}`,
+  }
 }
 
 export async function restoreArticleRevisionAction(formData: FormData) {
-  const admin = await requireAdmin()
+  const admin = await requireActionAdmin()
   const slug = getString(formData, "slug")
   const revisionId = getString(formData, "revisionId")
 
   try {
     await restoreArticleRevision(slug, revisionId, admin.id)
   } catch (error) {
-    if (error instanceof Error) {
-      redirectWithError(`/admin/articles/${slug}/history`, error.message)
-    }
-
-    throw error
+    throwDomainError(error)
   }
 
-  redirectWithQuery(`/admin/articles/${slug}/history`, {
-    restored: "1",
-    notice: "revision-restored",
-  })
+  return {
+    redirectTo: `/admin/articles/${encodeURIComponent(slug)}/history${buildRedirectQuery({ restored: "1", notice: "revision-restored" })}`,
+  }
 }
 
 export async function publishArticleAction(formData: FormData) {
-  const admin = await requireAdmin()
+  const admin = await requireActionAdmin()
   const slug = getString(formData, "slug")
 
   try {
     await setArticleDraftState(slug, false, admin.id)
   } catch (error) {
-    if (error instanceof Error) {
-      redirectWithError("/admin/articles", error.message)
-    }
-
-    throw error
+    throwDomainError(error)
   }
 
-  redirectWithNotice("/admin/articles", "article-published")
+  return {
+    redirectTo: `/admin/articles${buildRedirectQuery({ notice: "article-published" })}`,
+  }
 }
 
 export async function hideArticleAction(formData: FormData) {
-  const admin = await requireAdmin()
+  const admin = await requireActionAdmin()
   const slug = getString(formData, "slug")
 
   try {
     await setArticleDraftState(slug, true, admin.id)
   } catch (error) {
-    if (error instanceof Error) {
-      redirectWithError("/admin/articles", error.message)
-    }
-
-    throw error
+    throwDomainError(error)
   }
 
-  redirectWithNotice("/admin/articles", "article-hidden")
+  return {
+    redirectTo: `/admin/articles${buildRedirectQuery({ notice: "article-hidden" })}`,
+  }
 }
 
 export async function deleteArticleAction(formData: FormData) {
-  await requireAdmin()
+  await requireActionAdmin()
   const slug = getString(formData, "slug")
 
   try {
     await deleteArticleBySlug(slug)
   } catch (error) {
-    if (error instanceof Error) {
-      redirectWithError("/admin/articles", error.message)
-    }
-
-    throw error
+    throwDomainError(error)
   }
 
-  redirectWithNotice("/admin/articles", "article-deleted")
+  return {
+    redirectTo: `/admin/articles${buildRedirectQuery({ notice: "article-deleted" })}`,
+  }
 }
 
 export async function hideCommentAction(formData: FormData) {
-  await requireAdmin()
+  await requireActionAdmin()
   const commentId = getString(formData, "commentId")
 
   try {
     await setCommentStatus(commentId, COMMENT_STATUS.HIDDEN)
   } catch (error) {
-    if (error instanceof Error) {
-      redirectWithError("/admin/comments", error.message)
-    }
-
-    throw error
+    throwDomainError(error)
   }
 
-  redirectWithNotice("/admin/comments", "comment-hidden")
+  return {
+    redirectTo: `/admin/comments${buildRedirectQuery({ notice: "comment-hidden" })}`,
+  }
 }
 
 export async function approveCommentAction(formData: FormData) {
-  await requireAdmin()
+  await requireActionAdmin()
   const commentId = getString(formData, "commentId")
 
   try {
     await setCommentStatus(commentId, COMMENT_STATUS.APPROVED)
   } catch (error) {
-    if (error instanceof Error) {
-      redirectWithError("/admin/comments", error.message)
-    }
-
-    throw error
+    throwDomainError(error)
   }
 
-  redirectWithNotice("/admin/comments", "comment-approved")
+  return {
+    redirectTo: `/admin/comments${buildRedirectQuery({ notice: "comment-approved" })}`,
+  }
 }
 
 export async function deleteCommentAction(formData: FormData) {
-  await requireAdmin()
+  await requireActionAdmin()
   const commentId = getString(formData, "commentId")
 
   try {
     await deleteCommentForAdmin(commentId)
   } catch (error) {
-    if (error instanceof Error) {
-      redirectWithError("/admin/comments", error.message)
-    }
-
-    throw error
+    throwDomainError(error)
   }
 
-  redirectWithNotice("/admin/comments", "comment-deleted")
+  return {
+    redirectTo: `/admin/comments${buildRedirectQuery({ notice: "comment-deleted" })}`,
+  }
 }
 
 export async function renameTagAction(formData: FormData) {
-  const admin = await requireAdmin()
+  const admin = await requireActionAdmin()
   const sourceTag = getString(formData, "sourceTag")
   const targetTag = getString(formData, "targetTag")
 
   try {
     await renameTagAcrossArticles(sourceTag, targetTag, admin.id)
   } catch (error) {
-    if (error instanceof Error) {
-      redirectWithError("/admin/tags", error.message)
-    }
-
-    throw error
+    throwDomainError(error)
   }
 
-  redirectWithNotice("/admin/tags", "tag-renamed")
+  return {
+    redirectTo: `/admin/tags${buildRedirectQuery({ notice: "tag-renamed" })}`,
+  }
 }
 
 export async function removeTagAction(formData: FormData) {
-  const admin = await requireAdmin()
+  const admin = await requireActionAdmin()
   const sourceTag = getString(formData, "sourceTag")
 
   try {
     await removeTagAcrossArticles(sourceTag, admin.id)
   } catch (error) {
-    if (error instanceof Error) {
-      redirectWithError("/admin/tags", error.message)
-    }
-
-    throw error
+    throwDomainError(error)
   }
 
-  redirectWithNotice("/admin/tags", "tag-removed")
+  return {
+    redirectTo: `/admin/tags${buildRedirectQuery({ notice: "tag-removed" })}`,
+  }
 }

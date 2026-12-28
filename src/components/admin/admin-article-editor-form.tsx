@@ -165,7 +165,12 @@ function AdminArticleEditorForm({
         {message ? <p className="admin-copy">{message}</p> : null}
       </div>
 
-      <form method="post" action={action} onSubmit={handleSubmit}>
+      <form
+        method="post"
+        data-astro-reload=""
+        action={action}
+        onSubmit={handleSubmit}
+      >
         <section
           data-editor-section="metadata"
           className="border-b border-white/10 py-6"
