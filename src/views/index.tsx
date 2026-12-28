@@ -8,8 +8,7 @@ import { PageShell } from "@/components/blog/page-shell"
 import { MotionReveal } from "@/components/motion/page-transition"
 
 import type { load } from "@/server/pages/index"
-import { IslandProvider } from "@/components/providers/island-provider"
-function View({
+export function View({
   heroTitle,
   profile,
   email,
@@ -58,12 +57,4 @@ function View({
     </PageShell>
   )
 }
-export default function Page(
-  props: Awaited<ReturnType<typeof load>> & { location: string }
-) {
-  return (
-    <IslandProvider location={props.location}>
-      <View {...props} />
-    </IslandProvider>
-  )
-}
+export default View

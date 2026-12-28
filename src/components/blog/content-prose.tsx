@@ -60,15 +60,19 @@ function createHeadingRenderer(
 
 // Literal JSX tags bypass MDX's Markdown component map. Route both through
 // the same renderer so spreads and expressions resolve before defaults apply.
-function remarkBodyImages() {
+function remarkBodyElements() {
   return (tree: ReturnType<typeof parseMdxTree>) => {
     visit(tree, (node) => {
       if (
-        (node.type === "mdxJsxFlowElement" ||
-          node.type === "mdxJsxTextElement") &&
-        node.name === "img"
+        node.type !== "mdxJsxFlowElement" &&
+        node.type !== "mdxJsxTextElement"
       ) {
+        return
+      }
+      if (node.name === "img") {
         node.name = "MdxBodyImage"
+      } else if (node.name === "a") {
+        node.name = "MdxLink"
       }
     })
   }
@@ -90,7 +94,7 @@ function sourceKey(source: string) {
 
 async function compileSource(source: string) {
   const key = createHash("sha256")
-    .update("mdx3-gfm-math-pretty-v2\0" + source)
+    .update("mdx3-gfm-math-pretty-v3\0" + source)
     .digest("hex")
   const cached = compiled.get(key)
   if (cached !== undefined) return cached
@@ -98,7 +102,7 @@ async function compileSource(source: string) {
     await compile(normalizeMdxSource(source), {
       outputFormat: "function-body",
       remarkPlugins: [
-        remarkBodyImages,
+        remarkBodyElements,
         remarkGfm,
         [remarkMath, { singleDollarTextMath: true }],
       ],
@@ -185,6 +189,7 @@ async function renderSource(source: string, key: string) {
       <Content
         components={{
           a: Link,
+          MdxLink: Link,
           figure: CodeBlockFigure,
           img: BodyImage,
           MdxBodyImage: BodyImage,

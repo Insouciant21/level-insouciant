@@ -1,4 +1,3 @@
-import * as React from "react"
 import { Search, X } from "lucide-react"
 import Link from "@/lib/navigation"
 import { EmptyState } from "@/components/blog/empty-state"
@@ -8,36 +7,23 @@ import { TagAggregateSection } from "@/components/blog/tag-aggregate-section"
 import { MotionReveal } from "@/components/motion/page-transition"
 import { Input } from "@/components/ui/input"
 
+import type { load } from "@/server/pages/tags-index"
+
 const tagOverviewPanelClass = "public-summary-panel"
 const tagOverviewLinkClass =
   "public-summary-card-muted inline-flex items-center gap-2 px-3 py-1.5 text-sm font-medium transition duration-200 hover:border-foreground/30 hover:bg-[#d9d1ad]/58 hover:text-foreground"
 
-import type { load } from "@/server/pages/tags-index"
-import { IslandProvider } from "@/components/providers/island-provider"
-
-function View({ tags, articlesBySlug }: Awaited<ReturnType<typeof load>>) {
-  const [filterText, setFilterText] = React.useState("")
-
-  const visibleTags = React.useMemo(() => {
-    const query = filterText.trim().toLowerCase()
-    if (!query) {
-      return tags
-    }
-
-    return tags.filter(
-      (tag) =>
-        tag.name.toLowerCase().includes(query) ||
-        tag.slug.toLowerCase().includes(query)
-    )
-  }, [filterText, tags])
-
+function View({
+  tags,
+  articlesBySlug,
+}: Awaited<ReturnType<typeof load>> & { location?: string }) {
   return (
     <PageShell className="gap-8">
       <PageIntro eyebrow="Tags" title="标签归档" />
 
       {tags.length > 0 ? (
         <MotionReveal variant="fadeUp">
-          <div className="grid gap-6">
+          <div className="grid gap-6" data-tags-filter>
             <section className={`${tagOverviewPanelClass} px-6 py-6`}>
               <header className="site-section-header">
                 <div>
@@ -55,35 +41,36 @@ function View({ tags, articlesBySlug }: Awaited<ReturnType<typeof load>>) {
                     />
                     <Input
                       type="search"
-                      value={filterText}
-                      onChange={(event) => setFilterText(event.target.value)}
+                      data-tag-query
                       placeholder="过滤标签..."
                       aria-label="过滤标签"
                       className="field-input h-8 pr-7 pl-8 text-xs"
                     />
-                    {filterText ? (
-                      <button
-                        type="button"
-                        aria-label="清空标签过滤"
-                        onClick={() => setFilterText("")}
-                        className="absolute right-2 text-muted-foreground hover:text-foreground"
-                      >
-                        <X className="size-3.5" aria-hidden="true" />
-                      </button>
-                    ) : null}
+                    <button
+                      type="button"
+                      data-tag-clear
+                      aria-label="清空标签过滤"
+                      style={{ display: "none" }}
+                      className="absolute right-2 text-muted-foreground hover:text-foreground"
+                    >
+                      <X className="size-3.5" aria-hidden="true" />
+                    </button>
                   </div>
 
-                  <span className="chrome-pill">
-                    {visibleTags.length} 个主题
+                  <span className="chrome-pill" data-tag-count>
+                    {`${tags.length} 个主题`}
                   </span>
                 </div>
               </header>
 
-              <div className="mt-6 flex flex-wrap gap-2.5">
-                {visibleTags.map((tag) => (
+              <div className="mt-6 flex flex-wrap gap-2.5" data-tag-links>
+                {tags.map((tag) => (
                   <Link
                     key={tag.slug}
                     href={`#${tag.slug}`}
+                    data-tag-link
+                    data-tag-name={tag.name.toLowerCase()}
+                    data-tag-slug={tag.slug.toLowerCase()}
                     className={tagOverviewLinkClass}
                   >
                     <span>{tag.name}</span>
@@ -95,22 +82,28 @@ function View({ tags, articlesBySlug }: Awaited<ReturnType<typeof load>>) {
               </div>
             </section>
 
-            {visibleTags.length > 0 ? (
-              <div className="grid gap-6">
-                {visibleTags.map((tag) => (
+            <div className="grid gap-6" data-tag-sections>
+              {tags.map((tag) => (
+                <div
+                  key={tag.slug}
+                  data-tag-section
+                  data-tag-name={tag.name.toLowerCase()}
+                  data-tag-slug={tag.slug.toLowerCase()}
+                >
                   <TagAggregateSection
-                    key={tag.slug}
                     tag={tag}
                     articlesBySlug={articlesBySlug}
                   />
-                ))}
-              </div>
-            ) : (
+                </div>
+              ))}
+            </div>
+
+            <div data-tag-empty style={{ display: "none" }}>
               <EmptyState
                 title="没有匹配的标签"
                 description="当前过滤条件没有匹配到标签主题，可以清空关键词重新查看。"
               />
-            )}
+            </div>
           </div>
         </MotionReveal>
       ) : (
@@ -123,12 +116,4 @@ function View({ tags, articlesBySlug }: Awaited<ReturnType<typeof load>>) {
   )
 }
 
-export default function Page(
-  props: Awaited<ReturnType<typeof load>> & { location: string }
-) {
-  return (
-    <IslandProvider location={props.location}>
-      <View {...props} />
-    </IslandProvider>
-  )
-}
+export default View

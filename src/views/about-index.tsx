@@ -11,7 +11,6 @@ import { MotionReveal } from "@/components/motion/page-transition"
 import { PageShell } from "@/components/blog/page-shell"
 import { contactIconByKind } from "@/lib/contact-kinds"
 import type { load } from "@/server/pages/about-index"
-import { IslandProvider } from "@/components/providers/island-provider"
 
 const aboutArticleClass =
   "public-summary-panel-document px-6 py-7 sm:px-10 sm:py-9"
@@ -31,7 +30,10 @@ function isExternalHttpHref(href: string) {
   }
 }
 
-function View({ siteConfig, contactItems }: Awaited<ReturnType<typeof load>>) {
+export function View({
+  siteConfig,
+  contactItems,
+}: Awaited<ReturnType<typeof load>>) {
   return (
     <PageShell>
       <section className="grid gap-10 lg:grid-cols-[320px_minmax(0,1fr)] lg:items-start">
@@ -163,12 +165,4 @@ function View({ siteConfig, contactItems }: Awaited<ReturnType<typeof load>>) {
   )
 }
 
-export default function Page(
-  props: Awaited<ReturnType<typeof load>> & { location: string }
-) {
-  return (
-    <IslandProvider location={props.location}>
-      <View {...props} />
-    </IslandProvider>
-  )
-}
+export default View

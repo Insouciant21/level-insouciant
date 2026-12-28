@@ -7,9 +7,12 @@ const metadata = await generateMetadata()
 ---
 
 <BaseLayout metadata={metadata} protectedAdmin={false}>
-  <Page
-    {...data}
-    location={Astro.url.pathname + Astro.url.search}
-    client:idle
-  />
+  <Page {...data} />
 </BaseLayout>
+
+<script>
+  import { initTagFilters } from "@/lib/archive-filters"
+
+  initTagFilters()
+  document.addEventListener("astro:page-load", () => initTagFilters())
+</script>

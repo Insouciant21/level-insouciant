@@ -4,8 +4,7 @@ import { PageShell } from "@/components/blog/page-shell"
 import { MotionReveal } from "@/components/motion/page-transition"
 
 import type { load } from "@/server/pages/categories-category-index"
-import { IslandProvider } from "@/components/providers/island-provider"
-function View({ archive }: Awaited<ReturnType<typeof load>>) {
+export function View({ archive }: Awaited<ReturnType<typeof load>>) {
   return (
     <PageShell>
       <PageIntro
@@ -23,12 +22,4 @@ function View({ archive }: Awaited<ReturnType<typeof load>>) {
     </PageShell>
   )
 }
-export default function Page(
-  props: Awaited<ReturnType<typeof load>> & { location: string }
-) {
-  return (
-    <IslandProvider location={props.location}>
-      <View {...props} />
-    </IslandProvider>
-  )
-}
+export default View
