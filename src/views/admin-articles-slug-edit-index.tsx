@@ -33,6 +33,8 @@ const errorMessages: Record<string, string> = {
   INVALID_ARTICLE_INPUT: "文章信息不完整，请把必填内容补全后再保存。",
   MEDIA_REQUEST_FAILED: "媒体操作失败，请稍后重试。",
   MEDIA_STORAGE_NOT_CONFIGURED: "图片存储尚未配置，请联系管理员。",
+  ARTICLE_SLUG_TAKEN: "这个 slug 已经存在了，请换一个新的。",
+  VERSION_CONFLICT: "文章已被其他操作修改，请刷新后重试。",
 }
 import type { load } from "@/server/pages/admin-articles-slug-edit-index"
 import { IslandProvider } from "@/components/providers/island-provider"

@@ -110,7 +110,11 @@ function View({ articles }: Awaited<ReturnType<typeof load>>) {
 
               <div className="flex flex-wrap gap-2 xl:max-w-xs xl:justify-end">
                 {article.draft ? (
-                  <form method="post" action={publishArticleAction}>
+                  <form
+                    method="post"
+                    data-astro-reload=""
+                    action={publishArticleAction}
+                  >
                     <input type="hidden" name="slug" value={article.slug} />
                     <Button type="submit" size="sm">
                       <Send className="size-3.5" aria-hidden="true" />
@@ -118,7 +122,11 @@ function View({ articles }: Awaited<ReturnType<typeof load>>) {
                     </Button>
                   </form>
                 ) : (
-                  <form method="post" action={hideArticleAction}>
+                  <form
+                    method="post"
+                    data-astro-reload=""
+                    action={hideArticleAction}
+                  >
                     <input type="hidden" name="slug" value={article.slug} />
                     <Button type="submit" variant="outline" size="sm">
                       <EyeOff className="size-3.5" aria-hidden="true" />
@@ -127,7 +135,11 @@ function View({ articles }: Awaited<ReturnType<typeof load>>) {
                   </form>
                 )}
 
-                <form method="post" action={deleteArticleAction}>
+                <form
+                  method="post"
+                  data-astro-reload=""
+                  action={deleteArticleAction}
+                >
                   <input type="hidden" name="slug" value={article.slug} />
                   <Button type="submit" variant="destructive" size="sm">
                     <Trash2 className="size-3.5" aria-hidden="true" />

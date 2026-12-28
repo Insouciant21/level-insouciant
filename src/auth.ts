@@ -1,11 +1,7 @@
 import type { UserRole } from "@prisma/client"
 import { Auth, type AuthConfig } from "@auth/core"
 import { CredentialsSignin } from "@auth/core/errors"
-import {
-  requestContext,
-  redirect,
-  safeRedirect,
-} from "@/server/request-context"
+import { requestContext, safeRedirect } from "@/server/request-context"
 import Credentials from "@auth/core/providers/credentials"
 
 import {
@@ -162,18 +158,20 @@ async function submitAuth(action: string, fields: Record<string, string>) {
     (location && new URL(location, context.url).searchParams.has("error"))
   )
     throw new CredentialsSignin()
-  redirect(safeRedirect(fields.callbackUrl))
+  return { redirectTo: safeRedirect(fields.callbackUrl) }
 }
 export async function signIn(
   provider: string,
   input: { email: string; password: string; redirectTo: string }
-) {
+): Promise<{ redirectTo: string }> {
   return submitAuth(`callback/${provider}`, {
     email: input.email,
     password: input.password,
     callbackUrl: safeRedirect(input.redirectTo),
   })
 }
-export async function signOut(input: { redirectTo: string }) {
+export async function signOut(input: {
+  redirectTo: string
+}): Promise<{ redirectTo: string }> {
   return submitAuth("signout", { callbackUrl: safeRedirect(input.redirectTo) })
 }

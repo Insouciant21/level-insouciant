@@ -3,6 +3,10 @@ import { defineMiddleware } from "astro:middleware"
 import { getActionContext } from "astro:actions"
 import { publicPageCache } from "./server/public-page-cache"
 import {
+  resolveActionResultForForm,
+  toFormResponse,
+} from "./server/form-submission"
+import {
   HttpSignal,
   requestStorage,
   safeRedirect,
@@ -31,22 +35,31 @@ export const onRequest = defineMiddleware(async (context, next) => {
       async () => {
         let response: Response
         try {
-          const { action, setActionResult, serializeActionResult } =
-            getActionContext(context)
-          if (!agentRequest && action?.calledFrom === "form") {
+          const { action } = getActionContext(context)
+          if (
+            !agentRequest &&
+            action?.calledFrom === "form" &&
+            url.pathname !== "/forms"
+          ) {
+            // Legacy tab compatibility: forms rendered before this release POST
+            // to their own page URL with ?_action=<name>. Run the action once via
+            // Astro's dispatcher and terminate with PRG/error — never render the
+            // page (which could re-issue an old session cookie after logout).
+            const formData = await request
+              .clone()
+              .formData()
+              .catch(() => new FormData())
             const result = await action.handler()
-            if (result.error)
-              return new Response("表单提交失败", {
-                status: result.error.status,
+            response = toFormResponse(
+              resolveActionResultForForm({
+                actionName: action.name,
+                result,
+                formData,
               })
-            const data = result.data as { redirectTo?: string } | undefined
-            if (data?.redirectTo)
-              response = context.redirect(safeRedirect(data.redirectTo), 303)
-            else {
-              setActionResult(action.name, serializeActionResult(result))
-              response = await next()
-            }
-          } else response = await next()
+            )
+          } else {
+            response = await next()
+          }
         } catch (error) {
           if (!(error instanceof HttpSignal)) throw error
           response = error.location

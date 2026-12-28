@@ -121,6 +121,7 @@ function View({
 
                 <form
                   method="post"
+                  data-astro-reload=""
                   action={restoreArticleRevisionAction}
                   className="xl:shrink-0"
                 >

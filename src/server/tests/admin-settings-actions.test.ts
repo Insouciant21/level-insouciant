@@ -1,19 +1,13 @@
+import { ActionError } from "astro:actions"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 const mocks = vi.hoisted(() => ({
-  redirect: vi.fn((path: string): never => {
-    throw new Error(`REDIRECT:${path}`)
-  }),
-  requireAdmin: vi.fn(),
+  getCurrentUser: vi.fn(),
   saveSiteConfig: vi.fn(),
 }))
 
-vi.mock("@/server/request-context", () => ({
-  redirect: mocks.redirect,
-}))
-
 vi.mock("@/lib/auth", () => ({
-  requireAdmin: mocks.requireAdmin,
+  getCurrentUser: mocks.getCurrentUser,
 }))
 
 vi.mock("@/lib/site-config", () => ({
@@ -41,7 +35,7 @@ function createSettingsForm(value: unknown) {
 describe("admin site settings actions", () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    mocks.requireAdmin.mockResolvedValue({ id: "admin-1", role: "ADMIN" })
+    mocks.getCurrentUser.mockResolvedValue({ id: "admin-1", role: "ADMIN" })
     mocks.saveSiteConfig.mockResolvedValue(undefined)
   })
 
@@ -51,41 +45,53 @@ describe("admin site settings actions", () => {
     ).toEqual(siteSettingsData)
   })
 
-  it("redirects malformed JSON as invalid site settings", async () => {
+  it("throws INVALID_SITE_SETTINGS ActionError for malformed JSON", async () => {
     const formData = new FormData()
     formData.set("settings", "{")
 
-    await expect(updateSiteSettingsAction(formData)).rejects.toThrow(
-      "REDIRECT:/admin/settings?error=INVALID_SITE_SETTINGS"
-    )
+    await expect(updateSiteSettingsAction(formData)).rejects.toMatchObject({
+      code: "UNPROCESSABLE_CONTENT",
+      message: "INVALID_SITE_SETTINGS",
+    })
     expect(mocks.saveSiteConfig).not.toHaveBeenCalled()
   })
 
-  it("redirects schema failures as invalid site settings", async () => {
+  it("throws INVALID_SITE_SETTINGS ActionError for schema failures", async () => {
     await expect(
       updateSiteSettingsAction(createSettingsForm({ name: "" }))
-    ).rejects.toThrow("REDIRECT:/admin/settings?error=INVALID_SITE_SETTINGS")
+    ).rejects.toBeInstanceOf(ActionError)
+    await expect(
+      updateSiteSettingsAction(createSettingsForm({ name: "" }))
+    ).rejects.toMatchObject({ message: "INVALID_SITE_SETTINGS" })
     expect(mocks.saveSiteConfig).not.toHaveBeenCalled()
   })
 
-  it("does not save when authorization redirects an unauthenticated request", async () => {
-    mocks.requireAdmin.mockRejectedValue(new Error("REDIRECT:/admin/login"))
+  it("rejects unauthenticated requests with UNAUTHORIZED without saving", async () => {
+    mocks.getCurrentUser.mockResolvedValue(null)
 
     await expect(
       updateSiteSettingsAction(createSettingsForm(defaultSiteConfig))
-    ).rejects.toThrow("REDIRECT:/admin/login")
+    ).rejects.toMatchObject({ code: "UNAUTHORIZED", message: "UNAUTHORIZED" })
     expect(mocks.saveSiteConfig).not.toHaveBeenCalled()
   })
 
-  it("saves before redirecting", async () => {
+  it("rejects non-admin users with FORBIDDEN without saving", async () => {
+    mocks.getCurrentUser.mockResolvedValue({ id: "user-1", role: "USER" })
+
     await expect(
       updateSiteSettingsAction(createSettingsForm(defaultSiteConfig))
-    ).rejects.toThrow("REDIRECT:/admin/settings?notice=site-settings-saved")
+    ).rejects.toMatchObject({ code: "FORBIDDEN", message: "FORBIDDEN" })
+    expect(mocks.saveSiteConfig).not.toHaveBeenCalled()
+  })
+
+  it("saves and returns the PRG target on success", async () => {
+    await expect(
+      updateSiteSettingsAction(createSettingsForm(defaultSiteConfig))
+    ).resolves.toEqual({
+      redirectTo: "/admin/settings?notice=site-settings-saved",
+    })
 
     expect(mocks.saveSiteConfig).toHaveBeenCalledWith(siteSettingsData)
-    expect(mocks.saveSiteConfig.mock.invocationCallOrder[0]).toBeLessThan(
-      mocks.redirect.mock.invocationCallOrder[0]
-    )
   })
 
   it("preserves known storage error keys", async () => {
@@ -93,16 +99,20 @@ describe("admin site settings actions", () => {
 
     await expect(
       updateSiteSettingsAction(createSettingsForm(defaultSiteConfig))
-    ).rejects.toThrow("REDIRECT:/admin/settings?error=DATABASE_NOT_CONFIGURED")
+    ).rejects.toMatchObject({
+      code: "INTERNAL_SERVER_ERROR",
+      message: "DATABASE_NOT_CONFIGURED",
+    })
   })
 
-  it("maps unknown storage failures to the stable save error", async () => {
+  it("maps unknown storage failures to the stable save error key", async () => {
     mocks.saveSiteConfig.mockRejectedValue(new Error("database unavailable"))
 
     await expect(
       updateSiteSettingsAction(createSettingsForm(defaultSiteConfig))
-    ).rejects.toThrow(
-      "REDIRECT:/admin/settings?error=SITE_SETTINGS_SAVE_FAILED"
-    )
+    ).rejects.toMatchObject({
+      code: "INTERNAL_SERVER_ERROR",
+      message: "SITE_SETTINGS_SAVE_FAILED",
+    })
   })
 })

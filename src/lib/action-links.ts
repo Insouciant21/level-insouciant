@@ -1,22 +1,47 @@
 import { actions } from "astro:actions"
-export const userLoginAction = actions.userLoginAction.toString()
-export const adminLoginAction = actions.adminLoginAction.toString()
-export const userRegisterAction = actions.userRegisterAction.toString()
-export const logoutAction = actions.logoutAction.toString()
-export const updateProfileAction = actions.updateProfileAction.toString()
-export const changePasswordAction = actions.changePasswordAction.toString()
-export const deleteOwnCommentAction = actions.deleteOwnCommentAction.toString()
-export const createArticleAction = actions.createArticleAction.toString()
-export const updateArticleAction = actions.updateArticleAction.toString()
-export const restoreArticleRevisionAction =
-  actions.restoreArticleRevisionAction.toString()
-export const publishArticleAction = actions.publishArticleAction.toString()
-export const hideArticleAction = actions.hideArticleAction.toString()
-export const deleteArticleAction = actions.deleteArticleAction.toString()
-export const hideCommentAction = actions.hideCommentAction.toString()
-export const approveCommentAction = actions.approveCommentAction.toString()
-export const deleteCommentAction = actions.deleteCommentAction.toString()
-export const renameTagAction = actions.renameTagAction.toString()
-export const removeTagAction = actions.removeTagAction.toString()
-export const updateSiteSettingsAction =
-  actions.updateSiteSettingsAction.toString()
+
+function toFormEndpointUrl(action: { toString(): string }): string {
+  return `/forms${action.toString()}`
+}
+
+export const userLoginAction = toFormEndpointUrl(actions.userLoginAction)
+export const adminLoginAction = toFormEndpointUrl(actions.adminLoginAction)
+export const userRegisterAction = toFormEndpointUrl(actions.userRegisterAction)
+export const logoutAction = toFormEndpointUrl(actions.logoutAction)
+export const updateProfileAction = toFormEndpointUrl(
+  actions.updateProfileAction
+)
+export const changePasswordAction = toFormEndpointUrl(
+  actions.changePasswordAction
+)
+export const deleteOwnCommentAction = toFormEndpointUrl(
+  actions.deleteOwnCommentAction
+)
+export const createArticleAction = toFormEndpointUrl(
+  actions.createArticleAction
+)
+export const updateArticleAction = toFormEndpointUrl(
+  actions.updateArticleAction
+)
+export const restoreArticleRevisionAction = toFormEndpointUrl(
+  actions.restoreArticleRevisionAction
+)
+export const publishArticleAction = toFormEndpointUrl(
+  actions.publishArticleAction
+)
+export const hideArticleAction = toFormEndpointUrl(actions.hideArticleAction)
+export const deleteArticleAction = toFormEndpointUrl(
+  actions.deleteArticleAction
+)
+export const hideCommentAction = toFormEndpointUrl(actions.hideCommentAction)
+export const approveCommentAction = toFormEndpointUrl(
+  actions.approveCommentAction
+)
+export const deleteCommentAction = toFormEndpointUrl(
+  actions.deleteCommentAction
+)
+export const renameTagAction = toFormEndpointUrl(actions.renameTagAction)
+export const removeTagAction = toFormEndpointUrl(actions.removeTagAction)
+export const updateSiteSettingsAction = toFormEndpointUrl(
+  actions.updateSiteSettingsAction
+)

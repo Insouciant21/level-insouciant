@@ -1,5 +1,6 @@
-import { defineAction } from "astro:actions"
-import { HttpSignal } from "@/server/request-context"
+import { ActionError, defineAction } from "astro:actions"
+import { HttpSignal, safeRedirect } from "@/server/request-context"
+import { isFormErrorKey } from "@/lib/form-error-keys"
 import {
   userLoginAction,
   adminLoginAction,
@@ -25,21 +26,57 @@ import {
   removeTagAction,
 } from "@/server/actions/admin-actions"
 import { updateSiteSettingsAction } from "@/server/actions/admin-settings-actions"
-function formAction(handler: (data: FormData) => Promise<void>) {
+
+function toSafeActionError(error: ActionError): ActionError {
+  if (isFormErrorKey(error.message)) return error
+  if (
+    error.code === "CONTENT_TOO_LARGE" ||
+    error.code === "UNSUPPORTED_MEDIA_TYPE"
+  ) {
+    return error
+  }
+  if (error.code === "UNAUTHORIZED") {
+    return new ActionError({ code: "UNAUTHORIZED", message: "UNAUTHORIZED" })
+  }
+  return new ActionError({
+    code: "INTERNAL_SERVER_ERROR",
+    message: "INTERNAL_ERROR",
+  })
+}
+
+function formAction(
+  handler: (data: FormData) => Promise<{ redirectTo: string } | void>
+) {
   return defineAction({
     accept: "form",
-    async handler(data) {
+    async handler(data: FormData) {
       try {
-        await handler(data)
-        return {}
+        const result = await handler(data)
+        return result ?? {}
       } catch (error) {
-        if (error instanceof HttpSignal && error.location)
-          return { redirectTo: error.location }
-        throw error
+        if (error instanceof ActionError) throw toSafeActionError(error)
+        if (error instanceof HttpSignal) {
+          if (error.location) {
+            return { redirectTo: safeRedirect(error.location) }
+          }
+          throw new ActionError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "INTERNAL_ERROR",
+          })
+        }
+        console.error(
+          "[action] unexpected failure:",
+          error instanceof Error ? error.message : "unknown error"
+        )
+        throw new ActionError({
+          code: "INTERNAL_SERVER_ERROR",
+          message: "INTERNAL_ERROR",
+        })
       }
     },
   })
 }
+
 export const server = {
   userLoginAction: formAction(userLoginAction),
   adminLoginAction: formAction(adminLoginAction),

@@ -408,6 +408,7 @@ export function SiteSettingsForm({ siteConfig }: { siteConfig: SiteConfig }) {
   return (
     <form
       method="post"
+      data-astro-reload=""
       action={updateSiteSettingsAction}
       className="site-settings-form admin-surface grid gap-7 p-4 sm:p-6 lg:p-7"
     >
