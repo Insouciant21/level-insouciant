@@ -4,6 +4,9 @@ import type {
   MediaAssetDto,
   MediaAssetListResponse,
   MediaAssetSort,
+  MediaBatchUnlinkResult,
+  MediaGcRunResult,
+  MediaGcStatus,
   MediaPoolDto,
   MediaPoolManagedBy,
   MediaScope,
@@ -296,6 +299,51 @@ export function unlinkAdminAsset(
       body: JSON.stringify({ expectedVersion }),
     }
   )
+}
+
+export function batchUnlinkAdminAssets(
+  pool: string,
+  items: Array<{ id: string; expectedVersion: number }>
+): Promise<MediaBatchUnlinkResult> {
+  return apiJson<MediaBatchUnlinkResult>(
+    `/admin-api/pools/${encodeURIComponent(pool)}/assets/batch-unlink`,
+    {
+      method: "POST",
+      body: JSON.stringify({ items }),
+    }
+  )
+}
+
+export async function fetchGcStatus(): Promise<MediaGcStatus> {
+  const { data } = await apiJson<{ data: MediaGcStatus }>(
+    "/admin-api/gc/status"
+  )
+  return data
+}
+
+export async function triggerGcRun(): Promise<MediaGcRunResult> {
+  const { data } = await apiJson<{ data: MediaGcRunResult }>(
+    "/admin-api/gc/run",
+    { method: "POST" }
+  )
+  return data
+}
+
+export async function attachAdminObjectToPool(
+  objectId: string,
+  input: { pool: string; displayName?: string }
+): Promise<{ asset: MediaAssetDto; alreadyAttached: boolean }> {
+  const res = await apiJson<{
+    data: MediaAssetDto
+    alreadyAttached?: boolean
+  }>(`/admin-api/objects/${encodeURIComponent(objectId)}/attach`, {
+    method: "POST",
+    body: JSON.stringify(input),
+  })
+  return {
+    asset: res.data,
+    alreadyAttached: Boolean(res.alreadyAttached),
+  }
 }
 
 export async function fetchTokens(

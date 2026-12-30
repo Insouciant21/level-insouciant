@@ -1,13 +1,17 @@
 import { Dialog } from "@base-ui/react/dialog"
 import type {
   MediaAssetDto,
+  MediaGcStatus,
   MediaStorageStats,
 } from "@level-insouciant/media-client"
 import {
   ArrowUpRight,
   HardDrive,
   Layers,
+  LoaderCircle,
   Lock,
+  Play,
+  Recycle,
   RefreshCw,
   Trash2,
   X,
@@ -15,6 +19,7 @@ import {
 
 import {
   formatBytes,
+  formatFullDateTime,
   formatShortMime,
   resolveMediaPreviewUrl,
   type DeliveryConfig,
@@ -33,8 +38,13 @@ export function StorageOverviewDialog({
   stats,
   loading,
   error,
+  gcStatus,
+  gcLoading = false,
+  gcRunning = false,
+  gcError,
   delivery,
   onRefresh,
+  onRunGc,
   onOpenTrash,
   onSelectAsset,
   onSelectPool,
@@ -44,8 +54,13 @@ export function StorageOverviewDialog({
   stats: MediaStorageStats | null
   loading: boolean
   error?: string | null
+  gcStatus?: MediaGcStatus | null
+  gcLoading?: boolean
+  gcRunning?: boolean
+  gcError?: string | null
   delivery?: DeliveryConfig
   onRefresh: () => void
+  onRunGc?: () => void
   onOpenTrash: () => void
   onSelectAsset: (asset: MediaAssetDto) => void
   onSelectPool?: (poolName: string) => void
@@ -252,6 +267,150 @@ export function StorageOverviewDialog({
                       </div>
                     </div>
                   ) : null}
+
+                  {/* Background GC & CDN purge queue observability */}
+                  <div className="rounded-xl border border-border bg-surface-subtle/40 p-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="flex items-center gap-1.5 text-xs font-semibold text-fg">
+                          <Recycle className="size-3.5 text-accent" />
+                          后台回收（GC）与 CDN 清理队列
+                        </h3>
+                        <p className="mt-0.5 text-[11px] text-muted">
+                          {gcStatus
+                            ? gcStatus.gcEnabled
+                              ? `后台 GC 已开启 · 零引用宽限期 ${gcStatus.gcGraceSeconds} 秒`
+                              : `后台 GC 已关闭（GC_ENABLED=false）· 宽限期 ${gcStatus.gcGraceSeconds} 秒`
+                            : gcLoading
+                              ? "正在加载 GC 队列状态…"
+                              : gcError || "暂无 GC 状态"}
+                        </p>
+                      </div>
+
+                      {onRunGc ? (
+                        <button
+                          type="button"
+                          disabled={gcRunning || gcLoading}
+                          onClick={onRunGc}
+                          className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-border-strong bg-surface px-2.5 text-[11px] font-medium text-fg transition hover:border-accent hover:text-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:opacity-50"
+                        >
+                          {gcRunning ? (
+                            <LoaderCircle className="size-3 animate-spin" />
+                          ) : (
+                            <Play className="size-3" />
+                          )}
+                          {gcRunning ? "执行中…" : "立即执行回收"}
+                        </button>
+                      ) : null}
+                    </div>
+
+                    {gcStatus ? (
+                      <div className="mt-3 space-y-2.5">
+                        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                          <div className="rounded-lg border border-border bg-surface px-2.5 py-2">
+                            <p className="text-[10px] text-subtle">待回收对象</p>
+                            <p className="mt-0.5 font-mono text-xs font-semibold text-fg tabular-nums">
+                              {gcStatus.pendingCount} ·{" "}
+                              {formatBytes(gcStatus.pendingBytes)}
+                            </p>
+                          </div>
+                          <div className="rounded-lg border border-border bg-surface px-2.5 py-2">
+                            <p className="text-[10px] text-subtle">已过宽限期</p>
+                            <p className="mt-0.5 font-mono text-xs font-semibold text-fg tabular-nums">
+                              {gcStatus.eligibleCount} 张
+                            </p>
+                          </div>
+                          <div className="rounded-lg border border-border bg-surface px-2.5 py-2">
+                            <p className="text-[10px] text-subtle">
+                              清理中 / 失败重试
+                            </p>
+                            <p className="mt-0.5 font-mono text-xs font-semibold text-fg tabular-nums">
+                              {gcStatus.purgingCount} /{" "}
+                              <span
+                                className={
+                                  gcStatus.failedCount > 0 ? "text-danger" : ""
+                                }
+                              >
+                                {gcStatus.failedCount}
+                              </span>
+                            </p>
+                          </div>
+                          <div className="rounded-lg border border-border bg-surface px-2.5 py-2">
+                            <p className="text-[10px] text-subtle">
+                              CDN 清理重试
+                            </p>
+                            <p className="mt-0.5 font-mono text-xs font-semibold text-fg tabular-nums">
+                              {gcStatus.cdnPurgeQueueCount} 条
+                            </p>
+                          </div>
+                        </div>
+
+                        {gcStatus.objects.length > 0 ? (
+                          <div className="max-h-40 divide-y divide-border overflow-y-auto rounded-lg border border-border bg-surface text-[11px]">
+                            {gcStatus.objects.map((obj) => (
+                              <div
+                                key={obj.id}
+                                className="flex items-center justify-between gap-2 px-2.5 py-1.5"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <p
+                                    className="truncate font-mono text-fg"
+                                    title={obj.objectKey}
+                                  >
+                                    {obj.objectKey}
+                                  </p>
+                                  <p className="font-mono text-[10px] text-subtle">
+                                    {formatShortMime(obj.mimeType)} ·{" "}
+                                    {formatBytes(obj.sizeBytes)}
+                                    {obj.eligibleAt
+                                      ? ` · 可回收时间 ${formatFullDateTime(obj.eligibleAt)}`
+                                      : ""}
+                                  </p>
+                                </div>
+                                <span
+                                  className={`shrink-0 rounded-full px-1.5 py-0.5 font-mono text-[10px] font-medium ${
+                                    obj.gcState === "PURGE_FAILED"
+                                      ? "bg-danger-soft text-danger"
+                                      : obj.gcState === "PURGING"
+                                        ? "bg-warning-soft text-warning"
+                                        : "bg-surface-subtle text-muted"
+                                  }`}
+                                >
+                                  {obj.gcState === "PURGE_FAILED"
+                                    ? "待重试"
+                                    : obj.gcState === "PURGING"
+                                      ? "清理中"
+                                      : "宽限等待"}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        ) : null}
+
+                        {gcStatus.cdnPurgeQueue.length > 0 ? (
+                          <div className="max-h-28 divide-y divide-border overflow-y-auto rounded-lg border border-border bg-surface text-[11px]">
+                            {gcStatus.cdnPurgeQueue.map((entry) => (
+                              <div
+                                key={entry.url}
+                                className="flex items-center justify-between gap-2 px-2.5 py-1.5"
+                              >
+                                <span
+                                  className="min-w-0 truncate font-mono text-muted"
+                                  title={entry.url}
+                                >
+                                  {entry.url}
+                                </span>
+                                <span className="shrink-0 font-mono text-[10px] text-warning">
+                                  第 {entry.attempts} 次 ·{" "}
+                                  {formatFullDateTime(entry.nextRetryAt)}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
 
                   {/* Per-format breakdown */}
                   <div>

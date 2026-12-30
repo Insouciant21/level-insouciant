@@ -13,6 +13,7 @@ export function BatchActionBar({
   onBatchCopy,
   onBatchTrash,
   onBatchRestore,
+  onBatchUnlink,
 }: {
   mode: "library" | "trash"
   selectedCount: number
@@ -26,6 +27,7 @@ export function BatchActionBar({
   onBatchCopy: () => void
   onBatchTrash: () => void
   onBatchRestore: () => void
+  onBatchUnlink?: () => void
 }) {
   if (selectedCount === 0) return null
 
@@ -84,19 +86,36 @@ export function BatchActionBar({
             ) : null}
           </>
         ) : (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={onBatchRestore}
-            className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-primary-bg px-2.5 text-[11px] font-medium text-primary-fg transition hover:bg-primary-hover focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:opacity-50"
-          >
-            {busy ? (
-              <LoaderCircle className="size-3.5 animate-spin" />
-            ) : (
-              <RotateCcw className="size-3.5" />
-            )}
-            批量恢复
-          </button>
+          <>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={onBatchRestore}
+              className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-primary-bg px-2.5 text-[11px] font-medium text-primary-fg transition hover:bg-primary-hover focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:opacity-50"
+            >
+              {busy ? (
+                <LoaderCircle className="size-3.5 animate-spin" />
+              ) : (
+                <RotateCcw className="size-3.5" />
+              )}
+              批量恢复
+            </button>
+            {onBatchUnlink ? (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={onBatchUnlink}
+                className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-danger/40 bg-danger-soft px-2.5 text-[11px] font-medium text-danger transition hover:bg-danger hover:text-danger-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:opacity-50"
+              >
+                {busy ? (
+                  <LoaderCircle className="size-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="size-3.5" />
+                )}
+                批量移除引用
+              </button>
+            ) : null}
+          </>
         )}
 
         <button
