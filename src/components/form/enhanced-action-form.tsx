@@ -22,7 +22,8 @@ type EnhancedActionFormProps = {
   validate?: (formData: FormData) => string | null
   errorClassName?: string
   formRef?: React.Ref<HTMLFormElement>
-  onSuccess?: () => void
+  onBeforeSubmit?: (formData: FormData) => void
+  onSuccess?: (result: { redirectTo?: string }) => boolean | void
   onNativeSubmit?: () => void
   /** Test / override hook; defaults to a full-document navigation. */
   navigate?: (url: string) => void
@@ -46,6 +47,7 @@ export function EnhancedActionForm({
   validate,
   errorClassName,
   formRef,
+  onBeforeSubmit,
   onSuccess,
   onNativeSubmit,
   navigate = defaultNavigate,
@@ -78,6 +80,7 @@ export function EnhancedActionForm({
     pendingRef.current = true
     setPending(true)
     setError(null)
+    onBeforeSubmit?.(formData)
 
     try {
       const result = await runClientFormAction(action, formData)
@@ -88,10 +91,14 @@ export function EnhancedActionForm({
         return
       }
 
-      onSuccess?.()
+      const redirectTo =
+        typeof result.data?.redirectTo === "string" && result.data.redirectTo
+          ? result.data.redirectTo
+          : undefined
 
-      const redirectTo = result.data?.redirectTo
-      if (typeof redirectTo === "string" && redirectTo) {
+      const shouldContinueNavigation = onSuccess?.({ redirectTo }) !== false
+
+      if (shouldContinueNavigation && redirectTo) {
         navigate(safeRedirect(redirectTo))
         // Keep pending=true until the browser unloads the page.
         return

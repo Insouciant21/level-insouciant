@@ -82,11 +82,17 @@ function AdminArticleEditorForm({
   const [recoveredDraft, setRecoveredDraft] =
     React.useState<StoredArticleDraft | null>(null)
   const [autosavedAt, setAutosavedAt] = React.useState<string | null>(null)
+  const [inFlightEditNotice, setInFlightEditNotice] = React.useState<
+    string | null
+  >(null)
   const formRef = React.useRef<HTMLFormElement | null>(null)
   const draftSubmitRef = React.useRef<HTMLButtonElement | null>(null)
   const publishSubmitRef = React.useRef<HTMLButtonElement | null>(null)
   const submittedRef = React.useRef(false)
   const hasEditedRef = React.useRef(false)
+  const draftRef = React.useRef(draft)
+  draftRef.current = draft
+  const submittedSnapshotRef = React.useRef<typeof values | null>(null)
 
   const storageKey = React.useMemo(
     () => getEditorDraftStorageKey(mode, values.slug),
@@ -108,11 +114,13 @@ function AdminArticleEditorForm({
     setRecoveredDraft(stored)
   }, [storageKey])
 
-  // Debounced localStorage autosave whenever draft differs from server values
+  // Debounced localStorage autosave whenever draft differs from server values.
+  // While an unresolved recovery banner is shown, pause autosave so typing into
+  // another field does not silently overwrite the pending local draft.
   React.useEffect(() => {
-    if (submittedRef.current) return
+    if (submittedRef.current || recoveredDraft) return
     if (!isDirty) {
-      if (hasEditedRef.current && !recoveredDraft) {
+      if (hasEditedRef.current) {
         clearLocalArticleDraft(storageKey)
       }
       setAutosavedAt(null)
@@ -124,7 +132,6 @@ function AdminArticleEditorForm({
       const stored = writeLocalArticleDraft(storageKey, draft, values)
       if (stored) {
         setAutosavedAt(stored.savedAt)
-        setRecoveredDraft(null)
       }
     }, 800)
     return () => window.clearTimeout(timer)
@@ -168,7 +175,58 @@ function AdminArticleEditorForm({
     return () => window.removeEventListener("keydown", handleKeyDown)
   }, [defaultIntent])
 
-  function handleFormCommitted() {
+  function handleBeforeSubmit() {
+    submittedSnapshotRef.current = { ...draftRef.current }
+    setInFlightEditNotice(null)
+  }
+
+  function handleFormCommitted(result: { redirectTo?: string }): boolean | void {
+    const submittedSnapshot = submittedSnapshotRef.current
+    const latestDraft = draftRef.current
+    const changedDuringFlight =
+      submittedSnapshot !== null &&
+      !areArticleDraftsEqual(latestDraft, submittedSnapshot)
+
+    if (changedDuringFlight && submittedSnapshot) {
+      if (mode === "create" && result.redirectTo) {
+        const match = /^\/admin\/articles\/([^/?#]+)\/edit(?:[?#]|$)/.exec(
+          result.redirectTo
+        )
+        if (match) {
+          let createdSlug: string
+          try {
+            createdSlug = decodeURIComponent(match[1])
+          } catch {
+            createdSlug = match[1]
+          }
+          const targetKey = getEditorDraftStorageKey("edit", createdSlug)
+          writeLocalArticleDraft(
+            targetKey,
+            { ...latestDraft, slug: createdSlug },
+            { ...submittedSnapshot, slug: createdSlug }
+          )
+          clearLocalArticleDraft(storageKey)
+          submittedRef.current = true
+          return
+        }
+      }
+
+      // Preserve post-submit edits in localStorage and stay on the page instead
+      // of navigating away and discarding keystrokes entered during the request.
+      const stored = writeLocalArticleDraft(
+        storageKey,
+        latestDraft,
+        submittedSnapshot
+      )
+      if (stored) {
+        setAutosavedAt(stored.savedAt)
+      }
+      setInFlightEditNotice(
+        "上一版内容已保存，你在保存期间继续修改的内容已保留，请再次点击保存。"
+      )
+      return false
+    }
+
     submittedRef.current = true
     clearLocalArticleDraft(storageKey)
     setRecoveredDraft(null)
@@ -323,10 +381,19 @@ function AdminArticleEditorForm({
         formRef={formRef}
         action={action}
         validate={validateArticleForm}
+        onBeforeSubmit={handleBeforeSubmit}
         onSuccess={handleFormCommitted}
         onNativeSubmit={handleNativeSubmit}
         errorClassName="mt-4 border-t border-[var(--admin-danger)]/20 pt-4 text-sm text-[var(--admin-danger)]"
       >
+        {inFlightEditNotice ? (
+          <div
+            role="status"
+            className="mt-4 border border-[var(--safety-exit-green)]/35 bg-[var(--safety-exit-green)]/10 px-4 py-3 text-sm text-[#edf3e9]"
+          >
+            {inFlightEditNotice}
+          </div>
+        ) : null}
         <section
           data-editor-section="metadata"
           className="border-b border-white/10 py-6"

@@ -38,13 +38,48 @@ function createMemoryStorage(): Storage {
 }
 
 describe("article editor local autosave", () => {
-  it("builds distinct keys for create and edit modes", () => {
+  it("builds distinct case-sensitive keys for create and edit modes", () => {
     expect(getEditorDraftStorageKey("create", "")).toBe(
       "level-insouciant:editor-draft:v1:new"
     )
     expect(getEditorDraftStorageKey("edit", "My-Post")).toBe(
+      "level-insouciant:editor-draft:v1:edit:My-Post"
+    )
+    expect(getEditorDraftStorageKey("edit", "my-post")).toBe(
       "level-insouciant:editor-draft:v1:edit:my-post"
     )
+    expect(getEditorDraftStorageKey("edit", "My-Post")).not.toBe(
+      getEditorDraftStorageKey("edit", "my-post")
+    )
+  })
+
+  it("handles browser storage getter throwing SecurityError without crashing", () => {
+    const originalWindow = globalThis.window
+    const mockWindow = {}
+    Object.defineProperty(mockWindow, "localStorage", {
+      get() {
+        throw new Error("SecurityError: access denied")
+      },
+      configurable: true,
+    })
+    Object.defineProperty(globalThis, "window", {
+      value: mockWindow,
+      configurable: true,
+      writable: true,
+    })
+    try {
+      expect(readLocalArticleDraft("k", baseline)).toBeNull()
+      expect(
+        writeLocalArticleDraft("k", { ...baseline, title: "X" }, baseline)
+      ).toBeNull()
+      expect(() => clearLocalArticleDraft("k")).not.toThrow()
+    } finally {
+      Object.defineProperty(globalThis, "window", {
+        value: originalWindow,
+        configurable: true,
+        writable: true,
+      })
+    }
   })
 
   it("writes only dirty drafts, reads them back, and clears when matching baseline or expired", () => {

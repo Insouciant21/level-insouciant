@@ -36,7 +36,15 @@ export function getEditorDraftStorageKey(
   if (mode === "create") {
     return `${STORAGE_PREFIX}new`
   }
-  return `${STORAGE_PREFIX}edit:${slug.trim().toLowerCase()}`
+  return `${STORAGE_PREFIX}edit:${slug.trim()}`
+}
+
+function getBrowserLocalStorage(): Storage | null {
+  try {
+    return typeof window !== "undefined" ? window.localStorage : null
+  } catch {
+    return null
+  }
 }
 
 export function areArticleDraftsEqual(
@@ -58,14 +66,14 @@ function isValidDraftValues(value: unknown): value is ArticleEditorDraftValues {
 export function readLocalArticleDraft(
   storageKey: string,
   baseline: ArticleEditorDraftValues,
-  storage: Storage | null = typeof window !== "undefined"
-    ? window.localStorage
-    : null,
+  storage?: Storage | null,
   nowMs: number = Date.now()
 ): StoredArticleDraft | null {
-  if (!storage) return null
+  const targetStorage =
+    storage === undefined ? getBrowserLocalStorage() : storage
+  if (!targetStorage) return null
   try {
-    const raw = storage.getItem(storageKey)
+    const raw = targetStorage.getItem(storageKey)
     if (!raw) return null
     const parsed = JSON.parse(raw) as Partial<StoredArticleDraft>
     if (
@@ -77,7 +85,7 @@ export function readLocalArticleDraft(
     }
     const savedAtMs = Date.parse(parsed.savedAt)
     if (Number.isNaN(savedAtMs) || nowMs - savedAtMs > MAX_DRAFT_AGE_MS) {
-      storage.removeItem(storageKey)
+      targetStorage.removeItem(storageKey)
       return null
     }
     if (areArticleDraftsEqual(parsed.values, baseline)) {
@@ -97,15 +105,15 @@ export function writeLocalArticleDraft(
   storageKey: string,
   values: ArticleEditorDraftValues,
   baseline: ArticleEditorDraftValues,
-  storage: Storage | null = typeof window !== "undefined"
-    ? window.localStorage
-    : null,
+  storage?: Storage | null,
   now: Date = new Date()
 ): StoredArticleDraft | null {
-  if (!storage) return null
+  const targetStorage =
+    storage === undefined ? getBrowserLocalStorage() : storage
+  if (!targetStorage) return null
   try {
     if (areArticleDraftsEqual(values, baseline)) {
-      storage.removeItem(storageKey)
+      targetStorage.removeItem(storageKey)
       return null
     }
     const entry: StoredArticleDraft = {
@@ -113,7 +121,7 @@ export function writeLocalArticleDraft(
       savedAt: now.toISOString(),
       values,
     }
-    storage.setItem(storageKey, JSON.stringify(entry))
+    targetStorage.setItem(storageKey, JSON.stringify(entry))
     return entry
   } catch {
     return null
@@ -122,13 +130,13 @@ export function writeLocalArticleDraft(
 
 export function clearLocalArticleDraft(
   storageKey: string,
-  storage: Storage | null = typeof window !== "undefined"
-    ? window.localStorage
-    : null
+  storage?: Storage | null
 ): void {
-  if (!storage) return
+  const targetStorage =
+    storage === undefined ? getBrowserLocalStorage() : storage
+  if (!targetStorage) return
   try {
-    storage.removeItem(storageKey)
+    targetStorage.removeItem(storageKey)
   } catch {
     // Ignore storage failures in private browsing / restricted environments
   }
