@@ -6,6 +6,9 @@ import {
   type CreateMediaTokenResponse,
   type MediaAssetDto,
   type MediaAssetListResponse,
+  type MediaBatchUnlinkResult,
+  type MediaGcRunResult,
+  type MediaGcStatus,
   type MediaPoolDto,
   type MediaStorageStats,
   type MediaTokenDto,
@@ -83,8 +86,9 @@ beforeAll(async () => {
   await applyD1Migrations(env.DB, env.TEST_MIGRATIONS)
 })
 
-beforeEach(async () => {
+  beforeEach(async () => {
   await env.DB.batch([
+    env.DB.prepare("DELETE FROM cdn_purge_queue"),
     env.DB.prepare("DELETE FROM asset_events"),
     env.DB.prepare("DELETE FROM upload_sessions"),
     env.DB.prepare("DELETE FROM pool_assets"),
@@ -965,5 +969,253 @@ describe("MCP Streamable HTTP endpoint", () => {
     }
     expect(forbiddenJson.result.isError).toBe(true)
     expect(forbiddenJson.result.content[0]?.text).toBe("FORBIDDEN")
+  })
+
+  it("supports admin batch-unlink, GC status/manual run, and cross-pool object attach", async () => {
+    const app = createMediaApp({
+      adminIdentityProvider: createStaticIdentityProvider({
+        email: "admin@example.com",
+      }),
+    })
+    const origin = "https://media.moeblue.top"
+    const csrfHeaders = {
+      Origin: origin,
+      "Content-Type": "application/json",
+    }
+
+    // Upload two distinct images into default pool (pad 2nd with a trailing comment byte)
+    const uploadImage = async (
+      pool: string,
+      filename: string,
+      extraByte: number
+    ): Promise<MediaAssetDto> => {
+      const bytes = new Uint8Array(VALID_PNG_BYTES.length + 1)
+      bytes.set(VALID_PNG_BYTES, 0)
+      bytes[VALID_PNG_BYTES.length] = extraByte
+
+      const createRes = await app.fetch(
+        new Request(`${origin}/admin-api/uploads`, {
+          method: "POST",
+          headers: csrfHeaders,
+          body: JSON.stringify({
+            pool,
+            filename,
+            mimeType: "image/png",
+            sizeBytes: bytes.byteLength,
+          }),
+        }),
+        env
+      )
+      expect(createRes.status).toBe(201)
+      const { data: session } = (await createRes.json()) as {
+        data: { uploadUrl: string; uploadToken: string }
+      }
+      const putRes = await app.fetch(
+        new Request(session.uploadUrl, {
+          method: "PUT",
+          headers: {
+            "X-Upload-Token": session.uploadToken,
+            "Content-Type": "image/png",
+            "Content-Length": String(bytes.byteLength),
+          },
+          body: bytes,
+        }),
+        env
+      )
+      expect(putRes.status).toBe(201)
+      const putJson = (await putRes.json()) as { data: MediaAssetDto }
+      return putJson.data
+    }
+
+    const imgA = await uploadImage("default", "batch-a.png", 0x01)
+    const imgB = await uploadImage("default", "batch-b.png", 0x02)
+
+    // Cross-pool attach: attach imgA to picgo pool without re-uploading
+    const attachRes = await app.fetch(
+      new Request(`${origin}/admin-api/objects/${imgA.id}/attach`, {
+        method: "POST",
+        headers: csrfHeaders,
+        body: JSON.stringify({ pool: "picgo", displayName: "Cross Pool A" }),
+      }),
+      env
+    )
+    expect(attachRes.status).toBe(201)
+    const attachJson = (await attachRes.json()) as {
+      data: MediaAssetDto
+      alreadyAttached: boolean
+    }
+    expect(attachJson.alreadyAttached).toBe(false)
+    expect(attachJson.data.pool).toBe("picgo")
+    expect(attachJson.data.displayName).toBe("Cross Pool A")
+    expect(attachJson.data.refCount).toBe(2)
+
+    // Repeat attach is idempotent (200, alreadyAttached: true)
+    const repeatAttachRes = await app.fetch(
+      new Request(`${origin}/admin-api/objects/${imgA.id}/attach`, {
+        method: "POST",
+        headers: csrfHeaders,
+        body: JSON.stringify({ pool: "picgo" }),
+      }),
+      env
+    )
+    expect(repeatAttachRes.status).toBe(200)
+    const repeatAttachJson = (await repeatAttachRes.json()) as {
+      alreadyAttached: boolean
+    }
+    expect(repeatAttachJson.alreadyAttached).toBe(true)
+
+    // Attaching into an externally-managed pool (blog) is forbidden (403)
+    const externalAttachRes = await app.fetch(
+      new Request(`${origin}/admin-api/objects/${imgA.id}/attach`, {
+        method: "POST",
+        headers: csrfHeaders,
+        body: JSON.stringify({ pool: "blog" }),
+      }),
+      env
+    )
+    expect(externalAttachRes.status).toBe(403)
+
+    // Trash imgA in default (leaving imgB active) to test mixed batch-unlink results
+    const trashRes = await app.fetch(
+      new Request(`${origin}/admin-api/pools/default/assets/${imgA.id}/trash`, {
+        method: "POST",
+        headers: csrfHeaders,
+      }),
+      env
+    )
+    expect(trashRes.status).toBe(200)
+    const trashedA = ((await trashRes.json()) as { data: MediaAssetDto }).data
+
+    // batch-unlink rejects external blog pool
+    const extBatchRes = await app.fetch(
+      new Request(`${origin}/admin-api/pools/blog/assets/batch-unlink`, {
+        method: "POST",
+        headers: csrfHeaders,
+        body: JSON.stringify({
+          items: [{ id: imgA.id, expectedVersion: trashedA.version }],
+        }),
+      }),
+      env
+    )
+    expect(extBatchRes.status).toBe(403)
+
+    // batch-unlink rejects duplicate IDs
+    const dupBatchRes = await app.fetch(
+      new Request(`${origin}/admin-api/pools/default/assets/batch-unlink`, {
+        method: "POST",
+        headers: csrfHeaders,
+        body: JSON.stringify({
+          items: [
+            { id: imgA.id, expectedVersion: trashedA.version },
+            { id: imgA.id, expectedVersion: trashedA.version },
+          ],
+        }),
+      }),
+      env
+    )
+    expect(dupBatchRes.status).toBe(400)
+
+    // Mixed batch-unlink: trashedA succeeds, active imgB fails with MEDIA_ASSET_NOT_AVAILABLE
+    const batchUnlinkRes = await app.fetch(
+      new Request(`${origin}/admin-api/pools/default/assets/batch-unlink`, {
+        method: "POST",
+        headers: csrfHeaders,
+        body: JSON.stringify({
+          items: [
+            { id: imgA.id, expectedVersion: trashedA.version },
+            { id: imgB.id, expectedVersion: imgB.version },
+          ],
+        }),
+      }),
+      env
+    )
+    expect(batchUnlinkRes.status).toBe(200)
+    const batchUnlinkJson = (await batchUnlinkRes.json()) as MediaBatchUnlinkResult
+    expect(batchUnlinkJson.succeeded).toHaveLength(1)
+    expect(batchUnlinkJson.succeeded[0]?.assetId).toBe(imgA.id)
+    expect(batchUnlinkJson.failed).toEqual([
+      { id: imgB.id, error: "MEDIA_ASSET_NOT_AVAILABLE" },
+    ])
+
+    // Trash + unlink imgB so its refCount drops to 0 and enters GC queue
+    const trashB = await app.fetch(
+      new Request(`${origin}/admin-api/pools/default/assets/${imgB.id}/trash`, {
+        method: "POST",
+        headers: csrfHeaders,
+      }),
+      env
+    )
+    const trashedB = ((await trashB.json()) as { data: MediaAssetDto }).data
+    const unlinkB = await app.fetch(
+      new Request(`${origin}/admin-api/pools/default/assets/batch-unlink`, {
+        method: "POST",
+        headers: csrfHeaders,
+        body: JSON.stringify({
+          items: [{ id: imgB.id, expectedVersion: trashedB.version }],
+        }),
+      }),
+      env
+    )
+    expect(unlinkB.status).toBe(200)
+
+    // Seed a queued CDN purge entry and verify GET /admin-api/gc/status
+    await env.DB.prepare(
+      `INSERT INTO cdn_purge_queue (url, attempts, next_retry_at, created_at, updated_at)
+       VALUES (?, 2, ?, ?, ?)`
+    )
+      .bind(
+        "https://pic-staging.moeblue.top/images/stale.png",
+        new Date(Date.now() + 60_000).toISOString(),
+        new Date().toISOString(),
+        new Date().toISOString()
+      )
+      .run()
+
+    const statusRes = await app.fetch(
+      new Request(`${origin}/admin-api/gc/status`, { method: "GET" }),
+      env
+    )
+    expect(statusRes.status).toBe(200)
+    const { data: gcStatus } = (await statusRes.json()) as {
+      data: MediaGcStatus
+    }
+    expect(gcStatus.pendingCount).toBe(1)
+    expect(gcStatus.objects[0]?.id).toBe(imgB.id)
+    expect(gcStatus.objects[0]?.eligibleAt).not.toBeNull()
+    expect(gcStatus.cdnPurgeQueueCount).toBe(1)
+    expect(gcStatus.cdnPurgeQueue[0]?.attempts).toBe(2)
+
+    // Backdate unreferenced_at past grace window and trigger POST /admin-api/gc/run
+    const pastIso = new Date(Date.now() - 10 * 60 * 1000).toISOString()
+    await env.DB.prepare(
+      `UPDATE media_objects SET unreferenced_at = ? WHERE id = ?`
+    )
+      .bind(pastIso, imgB.id)
+      .run()
+
+    const runRes = await app.fetch(
+      new Request(`${origin}/admin-api/gc/run`, {
+        method: "POST",
+        headers: { Origin: origin },
+      }),
+      env
+    )
+    expect(runRes.status).toBe(200)
+    const { data: gcRun } = (await runRes.json()) as {
+      data: MediaGcRunResult
+    }
+    expect(gcRun.purged).toBe(1)
+    expect(gcRun.status.pendingCount).toBe(0)
+
+    // Re-attaching a PURGED object must return 404 MEDIA_ASSET_NOT_FOUND
+    const purgedAttachRes = await app.fetch(
+      new Request(`${origin}/admin-api/objects/${imgB.id}/attach`, {
+        method: "POST",
+        headers: csrfHeaders,
+        body: JSON.stringify({ pool: "default" }),
+      }),
+      env
+    )
+    expect(purgedAttachRes.status).toBe(404)
   })
 })
