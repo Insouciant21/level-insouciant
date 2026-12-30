@@ -144,6 +144,157 @@ describe("AdminArticleEditorForm autosave & recovery safety", () => {
     expect(screen.getByText(/你在保存期间继续修改的内容已保留/)).toBeTruthy()
   })
 
+  it("keeps an unresolved recovered draft intact when the user manually saves without dismissing the banner", async () => {
+    runClientFormActionMock.mockResolvedValue({
+      data: { redirectTo: "/admin/articles/My-Post/edit?saved=1" },
+    })
+
+    const key = getEditorDraftStorageKey("edit", baseValues.slug)
+    writeLocalArticleDraft(
+      key,
+      { ...baseValues, content: "Unresolved recovered body" },
+      baseValues
+    )
+
+    render(
+      <AdminArticleEditorForm
+        mode="edit"
+        action="/forms?_action=updateArticleAction"
+        statusLabel="草稿"
+        values={baseValues}
+      />
+    )
+
+    const form = screen.getByLabelText("标题").closest("form")!
+    await act(async () => {
+      fireEvent.submit(form)
+      await Promise.resolve()
+    })
+
+    const raw = window.localStorage.getItem(key)
+    expect(raw).not.toBeNull()
+    expect(JSON.parse(raw!).values.content).toBe("Unresolved recovered body")
+  })
+
+  it("stays on page and preserves create draft when migrating in-flight edits to target edit key fails", async () => {
+    let resolveRpc!: (value: { data: { redirectTo: string } }) => void
+    runClientFormActionMock.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveRpc = resolve
+        })
+    )
+
+    const createKey = getEditorDraftStorageKey("create", "")
+    writeLocalArticleDraft(
+      createKey,
+      { ...baseValues, slug: "new-slug", title: "Initial Create" },
+      { ...baseValues, slug: "" }
+    )
+
+    render(
+      <AdminArticleEditorForm
+        mode="create"
+        action="/forms?_action=createArticleAction"
+        statusLabel="新建"
+        values={{ ...baseValues, slug: "" }}
+      />
+    )
+
+    // Dismiss banner first so autosave is active
+    fireEvent.click(screen.getByRole("button", { name: "丢弃" }))
+
+    const titleInput = screen.getByLabelText("标题") as HTMLInputElement
+    fireEvent.change(titleInput, { target: { value: "Submitted Create" } })
+
+    const form = titleInput.closest("form")!
+    fireEvent.submit(form)
+
+    // Edit while in-flight, and simulate localStorage quota failure during migration
+    fireEvent.change(titleInput, { target: { value: "Post-Submit Create Edit" } })
+    const setItemSpy = vi
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementation(() => {
+        throw new Error("QuotaExceededError")
+      })
+
+    try {
+      await act(async () => {
+        resolveRpc({
+          data: { redirectTo: "/admin/articles/new-slug/edit?created=1" },
+        })
+        await Promise.resolve()
+      })
+
+      expect(screen.getByText(/未能自动迁移到本地存储/)).toBeTruthy()
+      expect(titleInput.value).toBe("Post-Submit Create Edit")
+    } finally {
+      setItemSpy.mockRestore()
+    }
+  })
+
+  it("updates Ctrl+S default intent and dirty baseline after saving a published article as draft during in-flight edits", async () => {
+    let resolveFirstRpc!: (value: { data: { redirectTo: string } }) => void
+    runClientFormActionMock
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirstRpc = resolve
+          })
+      )
+      .mockResolvedValueOnce({
+        data: { redirectTo: "/admin/articles/My-Post/edit?saved=1" },
+      })
+
+    const key = getEditorDraftStorageKey("edit", baseValues.slug)
+    render(
+      <AdminArticleEditorForm
+        mode="edit"
+        action="/forms?_action=updateArticleAction"
+        defaultIntent="publish"
+        statusLabel="已发布"
+        values={baseValues}
+      />
+    )
+
+    const titleInput = screen.getByLabelText("标题") as HTMLInputElement
+    fireEvent.change(titleInput, { target: { value: "Drafted Title" } })
+
+    // Submit via the "保存草稿" button (intent="draft")
+    const draftButton = screen.getByRole("button", { name: "保存草稿" })
+    fireEvent.click(draftButton)
+
+    // Keep editing during flight
+    fireEvent.change(titleInput, { target: { value: "Edited While Saving" } })
+
+    await act(async () => {
+      resolveFirstRpc({
+        data: { redirectTo: "/admin/articles/My-Post/edit?saved=1" },
+      })
+      await Promise.resolve()
+    })
+
+    // Reverting back to the pre-save title ("Original Title") is still dirty vs
+    // the newly committed server baseline ("Drafted Title"), so localStorage is NOT cleared.
+    fireEvent.change(titleInput, { target: { value: baseValues.title } })
+    act(() => {
+      vi.advanceTimersByTime(1000)
+    })
+    const rawAfterRevert = window.localStorage.getItem(key)
+    expect(rawAfterRevert).not.toBeNull()
+    expect(JSON.parse(rawAfterRevert!).values.title).toBe(baseValues.title)
+
+    // Pressing Ctrl+S must now submit intent="draft", NOT re-publish!
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "s", ctrlKey: true })
+      await Promise.resolve()
+    })
+
+    expect(runClientFormActionMock).toHaveBeenCalledTimes(2)
+    const secondFormData = runClientFormActionMock.mock.calls[1][1] as FormData
+    expect(secondFormData.get("intent")).toBe("draft")
+  })
+
   it("mounts safely when accessing window.localStorage throws SecurityError", () => {
     const descriptor = Object.getOwnPropertyDescriptor(window, "localStorage")
     Object.defineProperty(window, "localStorage", {

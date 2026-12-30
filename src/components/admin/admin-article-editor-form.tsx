@@ -71,6 +71,10 @@ function AdminArticleEditorForm({
   previewHref,
   message,
 }: AdminArticleEditorFormProps) {
+  const [baselineValues, setBaselineValues] = React.useState(values)
+  const [activeDefaultIntent, setActiveDefaultIntent] = React.useState<
+    "draft" | "publish"
+  >(defaultIntent)
   const [draft, setDraft] = React.useState(values)
   const [isCoverUploading, setIsCoverUploading] = React.useState(false)
   const [coverUploadError, setCoverUploadError] = React.useState<string | null>(
@@ -92,15 +96,18 @@ function AdminArticleEditorForm({
   const hasEditedRef = React.useRef(false)
   const draftRef = React.useRef(draft)
   draftRef.current = draft
+  const recoveredDraftRef = React.useRef(recoveredDraft)
+  recoveredDraftRef.current = recoveredDraft
   const submittedSnapshotRef = React.useRef<typeof values | null>(null)
+  const submittedIntentRef = React.useRef<"draft" | "publish">(defaultIntent)
 
   const storageKey = React.useMemo(
     () => getEditorDraftStorageKey(mode, values.slug),
     [mode, values.slug]
   )
   const isDirty = React.useMemo(
-    () => !areArticleDraftsEqual(draft, values),
-    [draft, values]
+    () => !areArticleDraftsEqual(draft, baselineValues),
+    [draft, baselineValues]
   )
   const visualEditorAvailable = canUseVisualEditor(draft.content)
 
@@ -110,6 +117,7 @@ function AdminArticleEditorForm({
   // Detect recoverable local draft once per article key on mount
   React.useEffect(() => {
     hasEditedRef.current = false
+    setBaselineValues(initialValuesRef.current)
     const stored = readLocalArticleDraft(storageKey, initialValuesRef.current)
     setRecoveredDraft(stored)
   }, [storageKey])
@@ -129,13 +137,13 @@ function AdminArticleEditorForm({
     hasEditedRef.current = true
     const timer = window.setTimeout(() => {
       if (submittedRef.current) return
-      const stored = writeLocalArticleDraft(storageKey, draft, values)
+      const stored = writeLocalArticleDraft(storageKey, draft, baselineValues)
       if (stored) {
         setAutosavedAt(stored.savedAt)
       }
     }, 800)
     return () => window.clearTimeout(timer)
-  }, [draft, isDirty, recoveredDraft, storageKey, values])
+  }, [baselineValues, draft, isDirty, recoveredDraft, storageKey])
 
   // Warn before unloading tab/window when there are unsaved changes
   React.useEffect(() => {
@@ -162,7 +170,7 @@ function AdminArticleEditorForm({
       const form = formRef.current
       if (!form) return
       const submitter =
-        defaultIntent === "publish"
+        activeDefaultIntent === "publish"
           ? publishSubmitRef.current
           : draftSubmitRef.current
       if (typeof form.requestSubmit === "function") {
@@ -173,22 +181,27 @@ function AdminArticleEditorForm({
     }
     window.addEventListener("keydown", handleKeyDown)
     return () => window.removeEventListener("keydown", handleKeyDown)
-  }, [defaultIntent])
+  }, [activeDefaultIntent])
 
-  function handleBeforeSubmit() {
+  function handleBeforeSubmit(formData: FormData) {
     submittedSnapshotRef.current = { ...draftRef.current }
+    submittedIntentRef.current =
+      String(formData.get("intent") ?? "").trim() === "publish"
+        ? "publish"
+        : "draft"
     setInFlightEditNotice(null)
   }
 
   function handleFormCommitted(result: { redirectTo?: string }): boolean | void {
     const submittedSnapshot = submittedSnapshotRef.current
     const latestDraft = draftRef.current
+    const hasPendingRecovery = recoveredDraftRef.current !== null
     const changedDuringFlight =
       submittedSnapshot !== null &&
       !areArticleDraftsEqual(latestDraft, submittedSnapshot)
 
     if (changedDuringFlight && submittedSnapshot) {
-      if (mode === "create" && result.redirectTo) {
+      if (mode === "create" && result.redirectTo && !hasPendingRecovery) {
         const match = /^\/admin\/articles\/([^/?#]+)\/edit(?:[?#]|$)/.exec(
           result.redirectTo
         )
@@ -200,37 +213,47 @@ function AdminArticleEditorForm({
             createdSlug = match[1]
           }
           const targetKey = getEditorDraftStorageKey("edit", createdSlug)
-          writeLocalArticleDraft(
+          const migrated = writeLocalArticleDraft(
             targetKey,
             { ...latestDraft, slug: createdSlug },
             { ...submittedSnapshot, slug: createdSlug }
           )
-          clearLocalArticleDraft(storageKey)
-          submittedRef.current = true
-          return
+          if (migrated) {
+            clearLocalArticleDraft(storageKey)
+            submittedRef.current = true
+            return
+          }
         }
       }
 
-      // Preserve post-submit edits in localStorage and stay on the page instead
-      // of navigating away and discarding keystrokes entered during the request.
-      const stored = writeLocalArticleDraft(
-        storageKey,
-        latestDraft,
-        submittedSnapshot
-      )
-      if (stored) {
-        setAutosavedAt(stored.savedAt)
+      // Advance server baseline and default save intent to match the committed
+      // request, preserve post-submit edits (without clobbering an unresolved
+      // recovery draft), and stay on the page instead of discarding keystrokes.
+      setBaselineValues(submittedSnapshot)
+      setActiveDefaultIntent(submittedIntentRef.current)
+      if (!hasPendingRecovery) {
+        const stored = writeLocalArticleDraft(
+          storageKey,
+          latestDraft,
+          submittedSnapshot
+        )
+        if (stored) {
+          setAutosavedAt(stored.savedAt)
+        }
       }
       setInFlightEditNotice(
-        "上一版内容已保存，你在保存期间继续修改的内容已保留，请再次点击保存。"
+        mode === "create"
+          ? "文章已创建，但你在保存期间继续修改的内容未能自动迁移到本地存储，请先复制保留后再前往编辑页。"
+          : "上一版内容已保存，你在保存期间继续修改的内容已保留，请再次点击保存。"
       )
       return false
     }
 
     submittedRef.current = true
-    clearLocalArticleDraft(storageKey)
-    setRecoveredDraft(null)
-    setAutosavedAt(null)
+    if (!hasPendingRecovery) {
+      clearLocalArticleDraft(storageKey)
+      setAutosavedAt(null)
+    }
   }
 
   function handleNativeSubmit() {
