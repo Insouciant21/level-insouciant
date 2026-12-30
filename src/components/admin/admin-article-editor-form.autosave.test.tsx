@@ -176,14 +176,18 @@ describe("AdminArticleEditorForm autosave & recovery safety", () => {
     expect(JSON.parse(raw!).values.content).toBe("Unresolved recovered body")
   })
 
-  it("stays on page and preserves create draft when migrating in-flight edits to target edit key fails", async () => {
+  it("transitions to edit mode and uses updateArticleAction when create-mode draft migration fails", async () => {
     let resolveRpc!: (value: { data: { redirectTo: string } }) => void
-    runClientFormActionMock.mockImplementation(
-      () =>
-        new Promise((resolve) => {
-          resolveRpc = resolve
-        })
-    )
+    runClientFormActionMock
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRpc = resolve
+          })
+      )
+      .mockResolvedValueOnce({
+        data: { redirectTo: "/admin/articles/new-slug/edit?saved=1" },
+      })
 
     const createKey = getEditorDraftStorageKey("create", "")
     writeLocalArticleDraft(
@@ -226,8 +230,25 @@ describe("AdminArticleEditorForm autosave & recovery safety", () => {
         await Promise.resolve()
       })
 
-      expect(screen.getByText(/未能自动迁移到本地存储/)).toBeTruthy()
+      expect(screen.getByText(/文章已创建并切换为编辑模式/)).toBeTruthy()
       expect(titleInput.value).toBe("Post-Submit Create Edit")
+      expect((screen.getByLabelText("Slug") as HTMLInputElement).value).toBe(
+        "new-slug"
+      )
+
+      // Next Ctrl+S must call updateArticleAction (not createArticleAction)
+      await act(async () => {
+        fireEvent.keyDown(window, { key: "s", ctrlKey: true })
+        await Promise.resolve()
+      })
+
+      expect(runClientFormActionMock).toHaveBeenCalledTimes(2)
+      expect(runClientFormActionMock.mock.calls[1][0]).toBe(
+        "/forms?_action=updateArticleAction"
+      )
+      const secondFormData = runClientFormActionMock.mock.calls[1][1] as FormData
+      expect(secondFormData.get("slug")).toBe("new-slug")
+      expect(secondFormData.get("title")).toBe("Post-Submit Create Edit")
     } finally {
       setItemSpy.mockRestore()
     }
@@ -273,6 +294,10 @@ describe("AdminArticleEditorForm autosave & recovery safety", () => {
       })
       await Promise.resolve()
     })
+
+    // Status badge updates immediately from "已发布" to "草稿"
+    expect(screen.queryByText("已发布")).toBeNull()
+    expect(screen.getByText("草稿")).toBeTruthy()
 
     // Reverting back to the pre-save title ("Original Title") is still dirty vs
     // the newly committed server baseline ("Drafted Title"), so localStorage is NOT cleared.

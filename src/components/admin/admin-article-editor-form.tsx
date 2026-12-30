@@ -25,6 +25,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Textarea } from "@/components/ui/textarea"
 import { uploadMediaFile } from "@/components/admin/media/media-api"
+import { updateArticleAction } from "@/lib/action-links"
 import {
   areArticleDraftsEqual,
   clearLocalArticleDraft,
@@ -71,6 +72,10 @@ function AdminArticleEditorForm({
   previewHref,
   message,
 }: AdminArticleEditorFormProps) {
+  const [activeMode, setActiveMode] = React.useState<"create" | "edit">(mode)
+  const [activeAction, setActiveAction] = React.useState(action)
+  const [activeSlug, setActiveSlug] = React.useState(values.slug)
+  const [activeStatusLabel, setActiveStatusLabel] = React.useState(statusLabel)
   const [baselineValues, setBaselineValues] = React.useState(values)
   const [activeDefaultIntent, setActiveDefaultIntent] = React.useState<
     "draft" | "publish"
@@ -101,9 +106,13 @@ function AdminArticleEditorForm({
   const submittedSnapshotRef = React.useRef<typeof values | null>(null)
   const submittedIntentRef = React.useRef<"draft" | "publish">(defaultIntent)
 
-  const storageKey = React.useMemo(
+  const propStorageKey = React.useMemo(
     () => getEditorDraftStorageKey(mode, values.slug),
     [mode, values.slug]
+  )
+  const storageKey = React.useMemo(
+    () => getEditorDraftStorageKey(activeMode, activeSlug),
+    [activeMode, activeSlug]
   )
   const isDirty = React.useMemo(
     () => !areArticleDraftsEqual(draft, baselineValues),
@@ -114,13 +123,16 @@ function AdminArticleEditorForm({
   const initialValuesRef = React.useRef(values)
   initialValuesRef.current = values
 
-  // Detect recoverable local draft once per article key on mount
+  // Detect recoverable local draft once per mounted article route
   React.useEffect(() => {
     hasEditedRef.current = false
     setBaselineValues(initialValuesRef.current)
-    const stored = readLocalArticleDraft(storageKey, initialValuesRef.current)
+    const stored = readLocalArticleDraft(
+      propStorageKey,
+      initialValuesRef.current
+    )
     setRecoveredDraft(stored)
-  }, [storageKey])
+  }, [propStorageKey])
 
   // Debounced localStorage autosave whenever draft differs from server values.
   // While an unresolved recovery banner is shown, pause autosave so typing into
@@ -201,49 +213,74 @@ function AdminArticleEditorForm({
       !areArticleDraftsEqual(latestDraft, submittedSnapshot)
 
     if (changedDuringFlight && submittedSnapshot) {
-      if (mode === "create" && result.redirectTo && !hasPendingRecovery) {
+      let createdSlug: string | null = null
+      if (activeMode === "create" && result.redirectTo) {
         const match = /^\/admin\/articles\/([^/?#]+)\/edit(?:[?#]|$)/.exec(
           result.redirectTo
         )
         if (match) {
-          let createdSlug: string
           try {
             createdSlug = decodeURIComponent(match[1])
           } catch {
             createdSlug = match[1]
           }
-          const targetKey = getEditorDraftStorageKey("edit", createdSlug)
-          const migrated = writeLocalArticleDraft(
-            targetKey,
-            { ...latestDraft, slug: createdSlug },
-            { ...submittedSnapshot, slug: createdSlug }
-          )
-          if (migrated) {
-            clearLocalArticleDraft(storageKey)
-            submittedRef.current = true
-            return
-          }
         }
       }
 
-      // Advance server baseline and default save intent to match the committed
-      // request, preserve post-submit edits (without clobbering an unresolved
-      // recovery draft), and stay on the page instead of discarding keystrokes.
-      setBaselineValues(submittedSnapshot)
+      if (activeMode === "create" && createdSlug && !hasPendingRecovery) {
+        const targetKey = getEditorDraftStorageKey("edit", createdSlug)
+        const migrated = writeLocalArticleDraft(
+          targetKey,
+          { ...latestDraft, slug: createdSlug },
+          { ...submittedSnapshot, slug: createdSlug }
+        )
+        if (migrated) {
+          clearLocalArticleDraft(storageKey)
+          submittedRef.current = true
+          return
+        }
+      }
+
+      // Advance server baseline, status badge, and default save intent to match
+      // the committed request, preserve post-submit edits (without clobbering
+      // an unresolved recovery draft), and stay on the page instead of losing
+      // keystrokes. If a create request already created the article on the
+      // server, transition the form to edit mode so the next save updates it
+      // instead of failing with ARTICLE_SLUG_TAKEN.
+      const nextBaseline = createdSlug
+        ? { ...submittedSnapshot, slug: createdSlug }
+        : submittedSnapshot
+      const nextLatest = createdSlug
+        ? { ...latestDraft, slug: createdSlug }
+        : latestDraft
+      const nextStorageKey = createdSlug
+        ? getEditorDraftStorageKey("edit", createdSlug)
+        : storageKey
+
+      if (createdSlug) {
+        setActiveMode("edit")
+        setActiveAction(updateArticleAction)
+        setActiveSlug(createdSlug)
+        setDraft((current) => ({ ...current, slug: createdSlug }))
+      }
+      setBaselineValues(nextBaseline)
       setActiveDefaultIntent(submittedIntentRef.current)
+      setActiveStatusLabel(
+        submittedIntentRef.current === "publish" ? "已发布" : "草稿"
+      )
       if (!hasPendingRecovery) {
         const stored = writeLocalArticleDraft(
-          storageKey,
-          latestDraft,
-          submittedSnapshot
+          nextStorageKey,
+          nextLatest,
+          nextBaseline
         )
         if (stored) {
           setAutosavedAt(stored.savedAt)
         }
       }
       setInFlightEditNotice(
-        mode === "create"
-          ? "文章已创建，但你在保存期间继续修改的内容未能自动迁移到本地存储，请先复制保留后再前往编辑页。"
+        createdSlug
+          ? "文章已创建并切换为编辑模式，你在保存期间继续修改的内容已保留，请再次点击保存。"
           : "上一版内容已保存，你在保存期间继续修改的内容已保留，请再次点击保存。"
       )
       return false
@@ -252,6 +289,9 @@ function AdminArticleEditorForm({
     submittedRef.current = true
     if (!hasPendingRecovery) {
       clearLocalArticleDraft(storageKey)
+      if (propStorageKey !== storageKey) {
+        clearLocalArticleDraft(propStorageKey)
+      }
       setAutosavedAt(null)
     }
   }
@@ -317,16 +357,16 @@ function AdminArticleEditorForm({
       <div className="flex flex-col gap-3 border-b border-white/10 pb-5">
         <div className="flex flex-wrap items-center gap-3">
           <p className="admin-kicker-accent">
-            {mode === "create" ? "New Article" : "Edit Article"}
+            {activeMode === "create" ? "New Article" : "Edit Article"}
           </p>
           <span className="admin-status-pill admin-status-muted">
-            {statusLabel}
+            {activeStatusLabel}
           </span>
         </div>
         <div className="flex flex-col gap-2 lg:flex-row lg:items-end lg:justify-between">
           <div>
             <h1 className="admin-title">
-              {mode === "create" ? "新建文章" : "在线编辑文章"}
+              {activeMode === "create" ? "新建文章" : "在线编辑文章"}
             </h1>
           </div>
 
@@ -343,7 +383,7 @@ function AdminArticleEditorForm({
                 查看修订历史
               </Link>
             ) : null}
-            {previewHref ? (
+            {previewHref && activeDefaultIntent === "publish" ? (
               <Link
                 href={previewHref}
                 className="admin-link inline-flex items-center gap-1.5"
@@ -402,7 +442,7 @@ function AdminArticleEditorForm({
 
       <EnhancedActionForm
         formRef={formRef}
-        action={action}
+        action={activeAction}
         validate={validateArticleForm}
         onBeforeSubmit={handleBeforeSubmit}
         onSuccess={handleFormCommitted}
@@ -429,7 +469,7 @@ function AdminArticleEditorForm({
           </div>
 
           <div className="mt-5 grid gap-5">
-            {mode === "edit" ? (
+            {activeMode === "edit" ? (
               <input type="hidden" name="slug" value={draft.slug} />
             ) : null}
 
@@ -458,7 +498,7 @@ function AdminArticleEditorForm({
                   type="text"
                   name="slug"
                   required
-                  readOnly={mode === "edit"}
+                  readOnly={activeMode === "edit"}
                   value={draft.slug}
                   onChange={handleFieldChange("slug")}
                   className="admin-input read-only:bg-[#10130f] read-only:text-[#748073]"
