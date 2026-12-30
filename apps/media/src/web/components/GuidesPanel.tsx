@@ -77,7 +77,7 @@ export function GuidesPanel() {
   const picgoPluginSteps = [
     "在仓库根目录运行 pnpm --filter picgo-plugin-moeblue-media build 构建插件产物（生成 dist/index.js）。",
     "Windows（WSL2）请将 package.json、dist/ 与 README.md 复制到持久目录后，在 PicGo 桌面版（≥ 2.3.1）→ 插件设置标题栏右侧点击「导入本地插件」选择该目录并重启（宿主机需有 npm）。",
-    `在「API Tokens」签发 Token（仅上传选 PicGo 预设；如需删图同步回收站再勾选 assets:trash），在「图床设置 → Moeblue Media」填入服务地址 ${origin} 并设为默认图床。`,
+    `在「API Tokens」选择绑定 picgo 池并签发 Token（仅上传选 PicGo 预设；如需删图同步回收站再勾选 assets:trash），在「图床设置 → Moeblue Media」填入服务地址 ${origin} 并设为默认图床。不同池之间完全隔离，不会误删博客池正在引用的图片。`,
   ]
 
   const picgoPluginBuildCmd = `# 1. 构建专属插件（支持 50 MiB 上传会话直传、服务端流式写入 R2）
@@ -155,7 +155,7 @@ picgo install /path/to/packages/picgo-plugin-moeblue-media`
       icon: FileTerminal,
       limitNote: "支持最高 50 MB 流式上传与多图按原序输出直链，不经内存缓冲。",
       steps: [
-        "签发包含 assets:upload（或 uploads:delegate）权限的 Token。",
+        "签发绑定目标资产池、包含 assets:upload（或 uploads:delegate）权限的 Token。",
         "在 Typora → 偏好设置 → 图像 → 图像上传器中选择「Custom Command」，填入下方命令。",
         "点击「验证图片上传选项」，确认 stdout 正常输出公网图片 URL。",
       ],
@@ -169,9 +169,9 @@ picgo install /path/to/packages/picgo-plugin-moeblue-media`
       icon: Bot,
       limitNote: "端点 /mcp 已在 Cloudflare Access 配置 Bypass，由 Bearer Token 鉴权。",
       steps: [
-        "在「API Tokens」使用「AI Agent / MCP」预设签发 Token。",
+        "在「API Tokens」使用「AI Agent / MCP」预设并绑定所需资产池（如 default 或自定义池）签发 Token。",
         "将下方 MCP Server 配置写入客户端配置文件并替换 <YOUR_AGENT_TOKEN>。",
-        "在对话中调用媒体库检索、上传或委托直传工具验证连通性。",
+        "在对话中调用媒体库检索、上传或委托直传工具验证连通性；所有操作均严格限定在 Token 所属资产池内。",
       ],
       codeLabel: "mcp-servers.json",
       code: mcpConfig,

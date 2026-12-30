@@ -3,7 +3,15 @@ import type {
   MediaAssetDto,
   MediaStorageStats,
 } from "@level-insouciant/media-client"
-import { ArrowUpRight, HardDrive, RefreshCw, Trash2, X } from "lucide-react"
+import {
+  ArrowUpRight,
+  HardDrive,
+  Layers,
+  Lock,
+  RefreshCw,
+  Trash2,
+  X,
+} from "lucide-react"
 
 import {
   formatBytes,
@@ -29,6 +37,7 @@ export function StorageOverviewDialog({
   onRefresh,
   onOpenTrash,
   onSelectAsset,
+  onSelectPool,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -39,8 +48,13 @@ export function StorageOverviewDialog({
   onRefresh: () => void
   onOpenTrash: () => void
   onSelectAsset: (asset: MediaAssetDto) => void
+  onSelectPool?: (poolName: string) => void
 }) {
-  const totalUsedBytes = stats ? stats.activeBytes + stats.trashedBytes : 0
+  const gcPendingCount = stats?.gcPendingCount ?? 0
+  const gcPendingBytes = stats?.gcPendingBytes ?? 0
+  const totalUsedBytes = stats
+    ? stats.activeBytes + stats.trashedBytes + gcPendingBytes
+    : 0
   const quotaBytes = stats?.quotaBytes || 10 * 1024 * 1024 * 1024
   const usedPercent = Math.min(100, (totalUsedBytes / quotaBytes) * 100)
 
@@ -57,10 +71,10 @@ export function StorageOverviewDialog({
                 </span>
                 <div>
                   <Dialog.Title className="text-sm font-semibold text-fg">
-                    R2 存储概览
+                    R2 存储概览（按物理原图去重统计）
                   </Dialog.Title>
                   <Dialog.Description className="text-xs text-muted">
-                    对照 Cloudflare R2 免费 10 GB 存储额度与最大原图排行
+                    对照 Cloudflare R2 免费 10 GB 存储额度、各资产池引用分布与最大原图排行
                   </Dialog.Description>
                 </div>
               </div>
@@ -112,7 +126,7 @@ export function StorageOverviewDialog({
                   {/* Summary cards */}
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                     <div className="rounded-xl border border-border bg-surface-subtle/60 p-3.5">
-                      <p className="text-[11px] text-subtle">有效图片</p>
+                      <p className="text-[11px] text-subtle">有效物理原图</p>
                       <p className="mt-1 font-mono text-lg font-semibold text-fg tabular-nums">
                         {stats.activeCount} 张
                       </p>
@@ -123,7 +137,9 @@ export function StorageOverviewDialog({
 
                     <div className="rounded-xl border border-border bg-surface-subtle/60 p-3.5">
                       <div className="flex items-center justify-between gap-2">
-                        <p className="text-[11px] text-subtle">回收站待释放</p>
+                        <p className="text-[11px] text-subtle">
+                          仅在回收站 / 待 GC
+                        </p>
                         {stats.trashedCount > 0 ? (
                           <button
                             type="button"
@@ -140,9 +156,14 @@ export function StorageOverviewDialog({
                       </div>
                       <p className="mt-1 font-mono text-lg font-semibold text-fg tabular-nums">
                         {stats.trashedCount} 张
+                        {gcPendingCount > 0 ? (
+                          <span className="ml-1.5 text-xs font-normal text-warning">
+                            + {gcPendingCount} 待 GC
+                          </span>
+                        ) : null}
                       </p>
                       <p className="mt-0.5 font-mono text-xs text-muted tabular-nums">
-                        {formatBytes(stats.trashedBytes)}
+                        {formatBytes(stats.trashedBytes + gcPendingBytes)}
                       </p>
                     </div>
 
@@ -167,10 +188,75 @@ export function StorageOverviewDialog({
                     </div>
                   </div>
 
+                  {/* Per-pool reference distribution */}
+                  {stats.byPool && stats.byPool.length > 0 ? (
+                    <div>
+                      <h3 className="flex items-center gap-1.5 text-xs font-semibold text-fg">
+                        <Layers className="size-3.5 text-accent" />
+                        各资产池引用分布
+                      </h3>
+                      <p className="mt-0.5 text-[11px] text-muted">
+                        多池共享同一物理原图时，下方按各池持有引用分别统计，R2 实际存储仅计一次。
+                      </p>
+                      <div className="mt-2 divide-y divide-border overflow-hidden rounded-xl border border-border bg-surface">
+                        {stats.byPool.map((entry) => {
+                          const isExternal = entry.managedBy === "external"
+                          return (
+                            <button
+                              key={entry.pool}
+                              type="button"
+                              disabled={!onSelectPool}
+                              onClick={() => {
+                                if (!onSelectPool) return
+                                onOpenChange(false)
+                                onSelectPool(entry.pool)
+                              }}
+                              className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left text-xs transition hover:bg-surface-subtle focus-visible:bg-surface-subtle focus-visible:outline-none disabled:cursor-default"
+                            >
+                              <div className="flex min-w-0 items-center gap-2">
+                                {isExternal ? (
+                                  <Lock className="size-3.5 shrink-0 text-warning" />
+                                ) : (
+                                  <Layers className="size-3.5 shrink-0 text-muted" />
+                                )}
+                                <span className="truncate font-medium text-fg">
+                                  {entry.displayName}
+                                </span>
+                                <span className="rounded bg-surface-subtle px-1.5 py-0.5 font-mono text-[10px] text-subtle ring-1 ring-border">
+                                  {entry.pool}
+                                </span>
+                                {isExternal ? (
+                                  <span className="rounded-full bg-warning-soft px-1.5 py-0.5 text-[10px] font-medium text-warning">
+                                    外部托管
+                                  </span>
+                                ) : null}
+                              </div>
+
+                              <div className="flex shrink-0 items-center gap-3 font-mono text-[11px] text-muted tabular-nums">
+                                <span>
+                                  有效 {entry.activeCount}（
+                                  {formatBytes(entry.activeBytes)}）
+                                </span>
+                                {entry.trashedCount > 0 ? (
+                                  <span className="text-warning">
+                                    回收站 {entry.trashedCount}
+                                  </span>
+                                ) : null}
+                                {onSelectPool ? (
+                                  <ArrowUpRight className="size-3.5 text-subtle" />
+                                ) : null}
+                              </div>
+                            </button>
+                          )
+                        })}
+                      </div>
+                    </div>
+                  ) : null}
+
                   {/* Per-format breakdown */}
                   <div>
                     <h3 className="text-xs font-semibold text-fg">
-                      格式分布（有效图片）
+                      格式分布（有效物理原图）
                     </h3>
                     {stats.byFormat.length === 0 ? (
                       <p className="mt-2 text-xs text-muted">暂无有效图片</p>
@@ -263,6 +349,9 @@ export function StorageOverviewDialog({
                                 {formatShortMime(asset.mimeType)}
                                 {asset.width && asset.height
                                   ? ` · ${asset.width}×${asset.height}`
+                                  : ""}
+                                {asset.refCount && asset.refCount > 1
+                                  ? ` · ${asset.refCount} 池共享`
                                   : ""}
                               </p>
                             </div>

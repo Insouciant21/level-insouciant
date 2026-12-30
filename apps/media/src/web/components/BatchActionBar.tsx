@@ -6,6 +6,7 @@ export function BatchActionBar({
   selectablePageCount,
   copyPresetLabel,
   busy,
+  allowBatchTrash = true,
   inspectorOffset = false,
   onSelectAllPage,
   onClearSelection,
@@ -18,6 +19,7 @@ export function BatchActionBar({
   selectablePageCount: number
   copyPresetLabel: string
   busy: boolean
+  allowBatchTrash?: boolean
   inspectorOffset?: boolean
   onSelectAllPage: () => void
   onClearSelection: () => void
@@ -65,19 +67,21 @@ export function BatchActionBar({
               <Copy className="size-3.5" />
               批量复制 ({copyPresetLabel})
             </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={onBatchTrash}
-              className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-danger/40 bg-danger-soft px-2.5 text-[11px] font-medium text-danger transition hover:bg-danger hover:text-danger-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:opacity-50"
-            >
-              {busy ? (
-                <LoaderCircle className="size-3.5 animate-spin" />
-              ) : (
-                <Trash2 className="size-3.5" />
-              )}
-              移入回收站
-            </button>
+            {allowBatchTrash ? (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={onBatchTrash}
+                className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-danger/40 bg-danger-soft px-2.5 text-[11px] font-medium text-danger transition hover:bg-danger hover:text-danger-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:opacity-50"
+              >
+                {busy ? (
+                  <LoaderCircle className="size-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="size-3.5" />
+                )}
+                移入回收站
+              </button>
+            ) : null}
           </>
         ) : (
           <button

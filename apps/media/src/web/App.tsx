@@ -15,6 +15,7 @@ import {
   type AcceptedImageMime,
   type MediaAssetDto,
   type MediaAssetSort,
+  type MediaPoolDto,
   type MediaStorageStats,
 } from "@level-insouciant/media-client"
 import {
@@ -29,18 +30,22 @@ import {
   HardDrive,
   Images,
   KeyRound,
+  Layers,
   LayoutGrid,
   Link2,
   List,
   LoaderCircle,
+  Lock,
   Menu as MenuIcon,
   Monitor,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
   PanelRight,
+  Plus,
   RefreshCw,
   Search,
+  Settings2,
   Sun,
   Trash2,
   Upload,
@@ -52,11 +57,12 @@ import {
   batchTrashAdminAssets,
   fetchAdminAssets,
   fetchMe,
+  fetchPools,
   fetchStorageStats,
-  purgeAdminAsset,
   renameAdminAsset,
   restoreAdminAsset,
   trashAdminAsset,
+  unlinkAdminAsset,
   uploadAdminFile,
   type AdminMeResponse,
 } from "./api"
@@ -75,6 +81,7 @@ import { ConfirmDialog } from "./components/ConfirmDialog"
 import { CopyPresetPopover } from "./components/CopyPresetPopover"
 import { FilmstripBar } from "./components/FilmstripBar"
 import { ImportUrlDialog } from "./components/ImportUrlDialog"
+import { PoolManageDialog } from "./components/PoolManageDialog"
 import {
   pushStudioToast,
   StudioToastProvider,
@@ -96,6 +103,7 @@ import {
   copyToClipboard,
   formatBytes,
   formatMediaError,
+  getAssetSelectionKey,
   hasActiveModalOrMenu,
   isEditableElement,
   useMediaQuery,
@@ -158,14 +166,15 @@ const NAV_ITEMS: Array<{
 function applyAssetUpdateToQueue(
   queue: UploadQueueItem[],
   incoming: MediaAssetDto,
-  nextRemoved: "trashed" | "purged" | undefined
+  nextRemoved: "trashed" | "unlinked" | undefined
 ): UploadQueueItem[] {
+  const incomingPool = incoming.pool ?? "default"
   return queue.map((row) => {
-    if (row.asset?.id !== incoming.id) return row
-    if (row.assetRemoved === "purged") return row
+    if (row.asset?.id !== incoming.id || row.pool !== incomingPool) return row
+    if (row.assetRemoved === "unlinked") return row
     if (incoming.version < row.asset.version) return row
-    if (nextRemoved === "purged") {
-      return { ...row, asset: undefined, assetRemoved: "purged" }
+    if (nextRemoved === "unlinked") {
+      return { ...row, asset: undefined, assetRemoved: "unlinked" }
     }
     return { ...row, asset: incoming, assetRemoved: nextRemoved }
   })
@@ -293,6 +302,15 @@ function StudioApp() {
   const [authError, setAuthError] = useState<string | null>(null)
   const [tab, setTab] = useState<TabKey>("library")
 
+  // Dynamic pools state (null = "全部原图" global deduplicated view)
+  const [pools, setPools] = useState<MediaPoolDto[]>([])
+  const [activePool, setActivePool] = useState<string | null>(null)
+  const [poolDialogState, setPoolDialogState] = useState<{
+    open: boolean
+    mode: "create" | "edit"
+    pool: MediaPoolDto | null
+  }>({ open: false, mode: "create", pool: null })
+
   // Chrome & layout state
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
@@ -315,6 +333,7 @@ function StudioApp() {
   const [total, setTotal] = useState(0)
   const [totalPages, setTotalPages] = useState(1)
   const [loading, setLoading] = useState(false)
+  const [inspectorRefreshNonce, setInspectorRefreshNonce] = useState(0)
 
   // Storage overview & URL import modal
   const [stats, setStats] = useState<MediaStorageStats | null>(null)
@@ -323,17 +342,17 @@ function StudioApp() {
   const [storageDialogOpen, setStorageDialogOpen] = useState(false)
   const [importDialogOpen, setImportDialogOpen] = useState(false)
 
-  // Selection, multi-select batch state, pinned uploaded asset fallback, lightbox & purge confirm
-  const [selectedId, setSelectedId] = useState<string | null>(null)
-  const selectedIdRef = useRef<string | null>(selectedId)
-  selectedIdRef.current = selectedId
-  const [checkedIds, setCheckedIds] = useState<Set<string>>(() => new Set())
-  const lastCheckedIdRef = useRef<string | null>(null)
+  // Selection, multi-select batch state, pinned uploaded asset fallback, lightbox & unlink confirm
+  const [selectedKey, setSelectedKey] = useState<string | null>(null)
+  const selectedKeyRef = useRef<string | null>(selectedKey)
+  selectedKeyRef.current = selectedKey
+  const [checkedKeys, setCheckedKeys] = useState<Set<string>>(() => new Set())
+  const lastCheckedKeyRef = useRef<string | null>(null)
   const [batchBusy, setBatchBusy] = useState(false)
   const [pinnedAsset, setPinnedAsset] = useState<MediaAssetDto | null>(null)
   const [lightboxId, setLightboxId] = useState<string | null>(null)
-  const [purgeTarget, setPurgeTarget] = useState<MediaAssetDto | null>(null)
-  const [purging, setPurging] = useState(false)
+  const [unlinkTarget, setUnlinkTarget] = useState<MediaAssetDto | null>(null)
+  const [unlinking, setUnlinking] = useState(false)
 
   // Persistent upload queue + global drag-and-drop
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -350,18 +369,48 @@ function StudioApp() {
   const [draggingFiles, setDraggingFiles] = useState(false)
   const dragDepthRef = useRef(0)
 
+  const activePoolObj = useMemo(
+    () => (activePool ? (pools.find((p) => p.name === activePool) ?? null) : null),
+    [activePool, pools]
+  )
+  const isExternalPool = activePoolObj?.managedBy === "external"
+  const isExternalPoolRef = useRef(isExternalPool)
+  isExternalPoolRef.current = isExternalPool
+
+  const writablePools = useMemo(
+    () => pools.filter((p) => p.managedBy === "admin"),
+    [pools]
+  )
+  const defaultUploadPool = useMemo(() => {
+    if (activePoolObj && activePoolObj.managedBy === "admin") {
+      return activePoolObj.name
+    }
+    return (
+      writablePools.find((p) => p.name === "default")?.name ??
+      writablePools[0]?.name ??
+      "default"
+    )
+  }, [activePoolObj, writablePools])
+  const defaultUploadPoolRef = useRef(defaultUploadPool)
+  defaultUploadPoolRef.current = defaultUploadPool
+
+  const defaultUploadPoolLabel = useMemo(() => {
+    const found = pools.find((p) => p.name === defaultUploadPool)
+    return found ? `${found.displayName} (${found.name})` : defaultUploadPool
+  }, [defaultUploadPool, pools])
+
   const effectiveQuery =
     tab === "library" || tab === "trash" ? debouncedQuery : ""
-  const currentViewKey = `${tab}|${effectiveQuery}|${mimeFilter}|${sort}|${page}`
+  const currentViewKey = `${tab}|${activePool ?? "*"}|${effectiveQuery}|${mimeFilter}|${sort}|${page}`
   const currentViewKeyRef = useRef(currentViewKey)
   currentViewKeyRef.current = currentViewKey
   const requestIdRef = useRef(0)
   const statsReqIdRef = useRef(0)
+  const poolsReqIdRef = useRef(0)
   const abortControllerRef = useRef<AbortController | null>(null)
   const activeTabRef = useRef<TabKey>(tab)
   activeTabRef.current = tab
 
-  // Automatically release mobile modal drawers when crossing desktop breakpoints
   useEffect(() => {
     if (isMdUp) setMobileNavOpen(false)
   }, [isMdUp])
@@ -372,7 +421,10 @@ function StudioApp() {
 
   useEffect(() => {
     void fetchMe()
-      .then(setMe)
+      .then((res) => {
+        setMe(res)
+        setPools(res.pools)
+      })
       .catch((err) =>
         setAuthError(formatMediaError(err, "需要通过 Cloudflare Access 登录"))
       )
@@ -405,6 +457,20 @@ function StudioApp() {
     return () => window.clearTimeout(timer)
   }, [debouncedQuery, searchInput])
 
+  const loadPools = useCallback(async () => {
+    const reqId = ++poolsReqIdRef.current
+    try {
+      const next = await fetchPools()
+      if (reqId !== poolsReqIdRef.current) return
+      setPools(next)
+    } catch {
+      // Keep previous pool metadata on transient refresh error
+    }
+  }, [])
+
+  const loadPoolsRef = useRef(loadPools)
+  loadPoolsRef.current = loadPools
+
   const loadStats = useCallback(async () => {
     const reqId = ++statsReqIdRef.current
     setStatsLoading(true)
@@ -432,10 +498,9 @@ function StudioApp() {
     }
   }, [loadStats, me])
 
-  // Clear multi-selection whenever view parameters change
   useEffect(() => {
-    setCheckedIds(new Set())
-    lastCheckedIdRef.current = null
+    setCheckedKeys(new Set())
+    lastCheckedKeyRef.current = null
   }, [currentViewKey])
 
   const loadAssets = useCallback(
@@ -451,13 +516,14 @@ function StudioApp() {
       const controller = new AbortController()
       abortControllerRef.current = controller
       const reqId = ++requestIdRef.current
-      const viewKey = `${tab}|${effectiveQuery}|${mimeFilter}|${sort}|${page}`
+      const viewKey = `${tab}|${activePool ?? "*"}|${effectiveQuery}|${mimeFilter}|${sort}|${page}`
 
       setLoading(true)
       setLoadError(null)
       try {
         const res = await fetchAdminAssets(
           {
+            pool: activePool,
             query: effectiveQuery,
             status: tab === "trash" ? "trashed" : "active",
             mimeType: mimeFilter,
@@ -469,7 +535,6 @@ function StudioApp() {
         )
         if (reqId !== requestIdRef.current) return
 
-        // If current page became out-of-range after deletions, step back to last valid page
         const clampedTotalPages = Math.max(1, res.totalPages)
         if (page > clampedTotalPages) {
           setTotal(res.total)
@@ -497,7 +562,7 @@ function StudioApp() {
         }
       }
     },
-    [effectiveQuery, mimeFilter, page, sort, tab]
+    [activePool, effectiveQuery, mimeFilter, page, sort, tab]
   )
 
   const loadAssetsRef = useRef(loadAssets)
@@ -520,76 +585,99 @@ function StudioApp() {
   const visibleTotal = viewMatchesLoaded ? total : 0
   const visibleTotalPages = viewMatchesLoaded ? totalPages : 1
 
-  const selectableVisibleIds = useMemo(
-    () =>
-      new Set(
-        visibleItems
-          .filter((item) => tab !== "trash" || item.status !== "PURGE_FAILED")
-          .map((item) => item.id)
-      ),
-    [tab, visibleItems]
-  )
+  const selectableVisibleKeys = useMemo(() => {
+    if (isExternalPool) return new Set<string>()
+    return new Set(
+      visibleItems
+        .filter((item) => tab !== "trash" || item.poolManagedBy !== "external")
+        .map((item) => getAssetSelectionKey(item))
+    )
+  }, [isExternalPool, tab, visibleItems])
 
-  const effectiveCheckedIds = useMemo(() => {
-    if (checkedIds.size === 0) return checkedIds
+  const effectiveCheckedKeys = useMemo(() => {
+    if (checkedKeys.size === 0) return checkedKeys
     const next = new Set<string>()
-    for (const id of checkedIds) {
-      if (selectableVisibleIds.has(id)) next.add(id)
+    for (const key of checkedKeys) {
+      if (selectableVisibleKeys.has(key)) next.add(key)
     }
-    return next.size === checkedIds.size ? checkedIds : next
-  }, [checkedIds, selectableVisibleIds])
+    return next.size === checkedKeys.size ? checkedKeys : next
+  }, [checkedKeys, selectableVisibleKeys])
 
-  // Prune stale checked IDs and shift anchor when same-page list updates drop items
   useEffect(() => {
-    setCheckedIds((curr) => {
+    setCheckedKeys((curr) => {
       if (curr.size === 0) return curr
       const next = new Set<string>()
-      for (const id of curr) {
-        if (selectableVisibleIds.has(id)) next.add(id)
+      for (const key of curr) {
+        if (selectableVisibleKeys.has(key)) next.add(key)
       }
       return next.size === curr.size ? curr : next
     })
     if (
-      lastCheckedIdRef.current &&
-      !selectableVisibleIds.has(lastCheckedIdRef.current)
+      lastCheckedKeyRef.current &&
+      !selectableVisibleKeys.has(lastCheckedKeyRef.current)
     ) {
-      lastCheckedIdRef.current = null
+      lastCheckedKeyRef.current = null
     }
-  }, [selectableVisibleIds])
+  }, [selectableVisibleKeys])
 
-  // Keep selectedAsset resolved from current visible list, falling back to pinned uploaded asset
   const selectedFromList = useMemo(
     () =>
-      selectedId
-        ? (visibleItems.find((item) => item.id === selectedId) ?? null)
+      selectedKey
+        ? (visibleItems.find(
+            (item) => getAssetSelectionKey(item) === selectedKey
+          ) ?? null)
         : null,
-    [selectedId, visibleItems]
+    [selectedKey, visibleItems]
   )
   const selectedAsset =
     selectedFromList ??
-    (pinnedAsset && pinnedAsset.id === selectedId && tab === "library"
+    (pinnedAsset &&
+    getAssetSelectionKey(pinnedAsset) === selectedKey &&
+    tab === "library"
       ? pinnedAsset
       : null)
 
   useEffect(() => {
-    if (selectedFromList && pinnedAsset && selectedFromList.id === pinnedAsset.id) {
+    if (
+      selectedFromList &&
+      pinnedAsset &&
+      getAssetSelectionKey(selectedFromList) ===
+        getAssetSelectionKey(pinnedAsset)
+    ) {
       setPinnedAsset(null)
     }
   }, [pinnedAsset, selectedFromList])
 
   useEffect(() => {
-    if (selectedId && viewMatchesLoaded && !selectedAsset) {
-      setSelectedId(null)
+    if (selectedKey && viewMatchesLoaded && !selectedAsset) {
+      setSelectedKey(null)
       setMobileInspectorOpen(false)
     }
-  }, [selectedAsset, selectedId, viewMatchesLoaded])
+  }, [selectedAsset, selectedKey, viewMatchesLoaded])
 
-  // Upload queue execution with synchronous deduplication & batched refresh
+  const lightboxItems = useMemo(() => {
+    if (
+      pinnedAsset &&
+      pinnedAsset.id === lightboxId &&
+      !visibleItems.some((item) => item.id === pinnedAsset.id)
+    ) {
+      return [pinnedAsset]
+    }
+    const seen = new Set<string>()
+    const deduped: MediaAssetDto[] = []
+    for (const item of visibleItems) {
+      if (seen.has(item.id)) continue
+      seen.add(item.id)
+      deduped.push(item)
+    }
+    return deduped
+  }, [lightboxId, pinnedAsset, visibleItems])
+
+  // Upload queue execution with synchronous deduplication & pool binding
   const startUploadItem = useCallback((item: UploadQueueItem) => {
     if (activeUploadIdsRef.current.has(item.id)) return
     activeUploadIdsRef.current.add(item.id)
 
-    // Immediately transition out of error state before waiting on concurrency slot
     setUploadQueue((curr) =>
       curr.map((row) =>
         row.id === item.id
@@ -607,7 +695,10 @@ function StudioApp() {
         )
       )
       try {
-        const { asset, deduplicated } = await uploadAdminFile(item.file)
+        const { asset, deduplicated } = await uploadAdminFile(
+          item.file,
+          item.pool
+        )
         batchOutcomeRef.current.set(item.id, deduplicated ? "dedup" : "success")
         setUploadQueue((curr) =>
           curr.map((row) =>
@@ -674,6 +765,8 @@ function StudioApp() {
 
           if (success > 0) {
             void loadStatsRef.current()
+            void loadPoolsRef.current()
+            setInspectorRefreshNonce((n) => n + 1)
             if (activeTabRef.current === "library") {
               void loadAssetsRef.current()
             }
@@ -686,6 +779,15 @@ function StudioApp() {
   const enqueueFiles = useCallback(
     (rawFiles: File[]) => {
       if (rawFiles.length === 0) return
+      if (isExternalPoolRef.current) {
+        pushStudioToast({
+          title: "外部托管池仅支持只读浏览",
+          description: "请切换到其他可写资产池后再上传图片。",
+          tone: "error",
+        })
+        return
+      }
+
       const valid = rawFiles.filter((file) => ACCEPTED_SET.has(file.type))
       const skipped = rawFiles.length - valid.length
 
@@ -698,8 +800,10 @@ function StudioApp() {
       }
       if (valid.length === 0) return
 
+      const targetPool = defaultUploadPoolRef.current
       const nextItems: UploadQueueItem[] = valid.map((file) => ({
         id: `${file.name}-${file.lastModified}-${crypto.randomUUID()}`,
+        pool: targetPool,
         file,
         previewUrl: URL.createObjectURL(file),
         status: "pending",
@@ -741,7 +845,7 @@ function StudioApp() {
     function onDragEnter(e: DragEvent) {
       if (!hasFiles(e.dataTransfer)) return
       e.preventDefault()
-      if (hasActiveModalOrMenu()) return
+      if (hasActiveModalOrMenu() || isExternalPoolRef.current) return
       dragDepthRef.current += 1
       setDraggingFiles(true)
     }
@@ -791,8 +895,8 @@ function StudioApp() {
         !hasActiveModalOrMenu() &&
         !isEditableElement(e.target)
       ) {
-        setCheckedIds((curr) => (curr.size > 0 ? new Set() : curr))
-        lastCheckedIdRef.current = null
+        setCheckedKeys((curr) => (curr.size > 0 ? new Set() : curr))
+        lastCheckedKeyRef.current = null
         return
       }
       if (
@@ -843,7 +947,7 @@ function StudioApp() {
     options?: { openInspector?: boolean }
   ) {
     setPinnedAsset(null)
-    setSelectedId(asset.id)
+    setSelectedKey(getAssetSelectionKey(asset))
     if (options?.openInspector) {
       if (!isXlUp) {
         setMobileInspectorOpen(true)
@@ -853,21 +957,47 @@ function StudioApp() {
     }
   }
 
+  function selectPool(
+    nextPool: string | null,
+    options?: { targetTab?: TabKey }
+  ) {
+    setActivePool(nextPool)
+    if (options?.targetTab) {
+      setTab(options.targetTab)
+    } else if (tab !== "library" && tab !== "trash") {
+      setTab("library")
+    }
+    setPage(1)
+    setSelectedKey(null)
+    setCheckedKeys(new Set())
+    lastCheckedKeyRef.current = null
+    setPinnedAsset(null)
+    setLightboxId(null)
+    setMobileInspectorOpen(false)
+    setMobileNavOpen(false)
+  }
+
   async function handleRename(
     asset: MediaAssetDto,
     nextName: string
   ): Promise<boolean> {
+    const poolName = asset.pool ?? activePool
+    if (!poolName) return false
     try {
-      const updated = await renameAdminAsset(asset.id, nextName)
+      const updated = await renameAdminAsset(poolName, asset.id, nextName)
+      const updatedKey = getAssetSelectionKey(updated)
       setItems((curr) =>
         curr.map((row) =>
-          row.id === updated.id && updated.version >= row.version
+          getAssetSelectionKey(row) === updatedKey &&
+          updated.version >= row.version
             ? updated
             : row
         )
       )
       setPinnedAsset((curr) =>
-        curr && curr.id === updated.id && updated.version >= curr.version
+        curr &&
+        getAssetSelectionKey(curr) === updatedKey &&
+        updated.version >= curr.version
           ? updated
           : curr
       )
@@ -878,6 +1008,7 @@ function StudioApp() {
           updated.status === "TRASHED" ? "trashed" : undefined
         )
       )
+      setInspectorRefreshNonce((n) => n + 1)
       pushStudioToast({ title: "已更新显示名称", tone: "success" })
       if (activeTabRef.current === "library" || activeTabRef.current === "trash") {
         void loadAssetsRef.current({ invalidateOnError: true })
@@ -894,15 +1025,21 @@ function StudioApp() {
   }
 
   async function handleRestore(asset: MediaAssetDto): Promise<boolean> {
+    const poolName = asset.pool ?? activePool
+    if (!poolName) return false
     try {
-      const restored = await restoreAdminAsset(asset.id)
+      const restored = await restoreAdminAsset(poolName, asset.id)
+      const restoredKey = getAssetSelectionKey({ ...asset, pool: poolName })
       if (activeTabRef.current === "trash") {
-        setItems((curr) => curr.filter((row) => row.id !== asset.id))
+        setItems((curr) =>
+          curr.filter((row) => getAssetSelectionKey(row) !== restoredKey)
+        )
         setTotal((curr) => Math.max(0, curr - 1))
       }
       setUploadQueue((curr) =>
         applyAssetUpdateToQueue(curr, restored, undefined)
       )
+      setInspectorRefreshNonce((n) => n + 1)
       pushStudioToast({
         title: `已恢复「${asset.displayName}」`,
         tone: "success",
@@ -911,6 +1048,7 @@ function StudioApp() {
         void loadAssetsRef.current({ invalidateOnError: true })
       }
       void loadStatsRef.current()
+      void loadPoolsRef.current()
       return true
     } catch (err) {
       pushStudioToast({
@@ -923,16 +1061,24 @@ function StudioApp() {
   }
 
   async function handleTrash(asset: MediaAssetDto): Promise<boolean> {
+    const poolName = asset.pool ?? activePool
+    if (!poolName) return false
     try {
-      const trashed = await trashAdminAsset(asset.id)
-      if (activeTabRef.current === "library") {
-        setItems((curr) => curr.filter((row) => row.id !== asset.id))
+      const trashed = await trashAdminAsset(poolName, asset.id)
+      const trashedKey = getAssetSelectionKey({ ...asset, pool: poolName })
+      if (activeTabRef.current === "library" && activePool !== null) {
+        setItems((curr) =>
+          curr.filter((row) => getAssetSelectionKey(row) !== trashedKey)
+        )
         setTotal((curr) => Math.max(0, curr - 1))
-        setPinnedAsset((curr) => (curr && curr.id === asset.id ? null : curr))
+        setPinnedAsset((curr) =>
+          curr && getAssetSelectionKey(curr) === trashedKey ? null : curr
+        )
       }
       setUploadQueue((curr) =>
         applyAssetUpdateToQueue(curr, trashed, "trashed")
       )
+      setInspectorRefreshNonce((n) => n + 1)
       pushStudioToast({
         title: `已移入回收站「${asset.displayName}」`,
         description: "原图直链仍可访问，可随时撤销或恢复。",
@@ -946,6 +1092,7 @@ function StudioApp() {
         void loadAssetsRef.current({ invalidateOnError: true })
       }
       void loadStatsRef.current()
+      void loadPoolsRef.current()
       return true
     } catch (err) {
       pushStudioToast({
@@ -962,35 +1109,39 @@ function StudioApp() {
     index: number,
     shiftKey: boolean
   ) {
-    // Capture prior anchor synchronously BEFORE updating ref / queuing state updater
-    const prevAnchorId = lastCheckedIdRef.current
-    const anchorIndex = prevAnchorId
-      ? visibleItems.findIndex((item) => item.id === prevAnchorId)
+    if (isExternalPool) return
+    const assetKey = getAssetSelectionKey(asset)
+    const prevAnchorKey = lastCheckedKeyRef.current
+    const anchorIndex = prevAnchorKey
+      ? visibleItems.findIndex(
+          (item) => getAssetSelectionKey(item) === prevAnchorKey
+        )
       : -1
     const snapshotItems = visibleItems
     const currentTab = tab
 
-    lastCheckedIdRef.current = asset.id
+    lastCheckedKeyRef.current = assetKey
 
-    setCheckedIds((curr) => {
+    setCheckedKeys((curr) => {
       const next = new Set(curr)
       if (shiftKey && anchorIndex >= 0 && anchorIndex < snapshotItems.length) {
         const start = Math.min(anchorIndex, index)
         const end = Math.max(anchorIndex, index)
-        const shouldSelect = !curr.has(asset.id)
+        const shouldSelect = !curr.has(assetKey)
         for (let i = start; i <= end; i += 1) {
           const target = snapshotItems[i]
           if (!target) continue
-          if (currentTab === "trash" && target.status === "PURGE_FAILED") {
+          if (currentTab === "trash" && target.poolManagedBy === "external") {
             continue
           }
-          if (shouldSelect) next.add(target.id)
-          else next.delete(target.id)
+          const k = getAssetSelectionKey(target)
+          if (shouldSelect) next.add(k)
+          else next.delete(k)
         }
-      } else if (next.has(asset.id)) {
-        next.delete(asset.id)
+      } else if (next.has(assetKey)) {
+        next.delete(assetKey)
       } else {
-        next.add(asset.id)
+        next.add(assetKey)
       }
       return next
     })
@@ -998,7 +1149,7 @@ function StudioApp() {
 
   async function handleBatchCopy() {
     const selectedAssets = visibleItems.filter((item) =>
-      effectiveCheckedIds.has(item.id)
+      effectiveCheckedKeys.has(getAssetSelectionKey(item))
     )
     if (selectedAssets.length === 0) return
     const text = selectedAssets
@@ -1019,32 +1170,40 @@ function StudioApp() {
   }
 
   async function handleBatchTrash() {
+    if (!activePool || isExternalPool || batchBusy) return
     const ids = visibleItems
-      .filter((item) => effectiveCheckedIds.has(item.id))
+      .filter((item) => effectiveCheckedKeys.has(getAssetSelectionKey(item)))
       .map((item) => item.id)
-    if (ids.length === 0 || batchBusy) return
+    if (ids.length === 0) return
     const snapshotViewKey = currentViewKeyRef.current
     setBatchBusy(true)
     try {
-      const res = await batchTrashAdminAssets(ids)
-      const trashedMap = new Map(res.succeeded.map((a) => [a.id, a]))
+      const res = await batchTrashAdminAssets(activePool, ids)
+      const trashedKeys = new Set(
+        res.succeeded.map((a) => getAssetSelectionKey(a))
+      )
       if (currentViewKeyRef.current === snapshotViewKey) {
-        setItems((curr) => curr.filter((row) => !trashedMap.has(row.id)))
+        setItems((curr) =>
+          curr.filter((row) => !trashedKeys.has(getAssetSelectionKey(row)))
+        )
         setTotal((curr) => Math.max(0, curr - res.succeeded.length))
-        setCheckedIds((curr) => {
-          if (curr.size === 0 || trashedMap.size === 0) return curr
+        setCheckedKeys((curr) => {
+          if (curr.size === 0 || trashedKeys.size === 0) return curr
           const next = new Set(curr)
-          for (const id of trashedMap.keys()) next.delete(id)
+          for (const k of trashedKeys) next.delete(k)
           return next.size === curr.size ? curr : next
         })
         if (
-          lastCheckedIdRef.current &&
-          trashedMap.has(lastCheckedIdRef.current)
+          lastCheckedKeyRef.current &&
+          trashedKeys.has(lastCheckedKeyRef.current)
         ) {
-          lastCheckedIdRef.current = null
+          lastCheckedKeyRef.current = null
         }
-        if (selectedIdRef.current && trashedMap.has(selectedIdRef.current)) {
-          setSelectedId(null)
+        if (
+          selectedKeyRef.current &&
+          trashedKeys.has(selectedKeyRef.current)
+        ) {
+          setSelectedKey(null)
           setPinnedAsset(null)
           setMobileInspectorOpen(false)
         }
@@ -1056,6 +1215,7 @@ function StudioApp() {
         }
         return next
       })
+      setInspectorRefreshNonce((n) => n + 1)
       pushStudioToast({
         title:
           res.failed.length > 0
@@ -1067,6 +1227,7 @@ function StudioApp() {
         void loadAssetsRef.current({ invalidateOnError: true })
       }
       void loadStatsRef.current()
+      void loadPoolsRef.current()
     } catch (err) {
       pushStudioToast({
         title: "批量移入回收站失败",
@@ -1079,52 +1240,75 @@ function StudioApp() {
   }
 
   async function handleBatchRestore() {
-    const ids = visibleItems
-      .filter(
-        (item) =>
-          effectiveCheckedIds.has(item.id) && item.status !== "PURGE_FAILED"
-      )
-      .map((item) => item.id)
-    if (ids.length === 0 || batchBusy) return
+    if (isExternalPool || batchBusy) return
+    const selectedItems = visibleItems.filter(
+      (item) =>
+        effectiveCheckedKeys.has(getAssetSelectionKey(item)) &&
+        item.poolManagedBy !== "external"
+    )
+    if (selectedItems.length === 0) return
+
+    // Group by pool so mixed-pool selections in global Trash restore cleanly
+    const idsByPool = new Map<string, string[]>()
+    for (const item of selectedItems) {
+      const p = item.pool ?? activePool ?? "default"
+      const list = idsByPool.get(p) ?? []
+      list.push(item.id)
+      idsByPool.set(p, list)
+    }
+
     const snapshotViewKey = currentViewKeyRef.current
     setBatchBusy(true)
     try {
-      const res = await batchRestoreAdminAssets(ids)
-      const restoredMap = new Map(res.succeeded.map((a) => [a.id, a]))
+      const allSucceeded: MediaAssetDto[] = []
+      let totalFailed = 0
+      for (const [poolName, ids] of idsByPool) {
+        const res = await batchRestoreAdminAssets(poolName, ids)
+        allSucceeded.push(...res.succeeded)
+        totalFailed += res.failed.length
+      }
+
+      const restoredKeys = new Set(
+        allSucceeded.map((a) => getAssetSelectionKey(a))
+      )
       if (currentViewKeyRef.current === snapshotViewKey) {
-        setItems((curr) => curr.filter((row) => !restoredMap.has(row.id)))
-        setTotal((curr) => Math.max(0, curr - res.succeeded.length))
-        setCheckedIds((curr) => {
-          if (curr.size === 0 || restoredMap.size === 0) return curr
+        setItems((curr) =>
+          curr.filter((row) => !restoredKeys.has(getAssetSelectionKey(row)))
+        )
+        setTotal((curr) => Math.max(0, curr - allSucceeded.length))
+        setCheckedKeys((curr) => {
+          if (curr.size === 0 || restoredKeys.size === 0) return curr
           const next = new Set(curr)
-          for (const id of restoredMap.keys()) next.delete(id)
+          for (const k of restoredKeys) next.delete(k)
           return next.size === curr.size ? curr : next
         })
         if (
-          lastCheckedIdRef.current &&
-          restoredMap.has(lastCheckedIdRef.current)
+          lastCheckedKeyRef.current &&
+          restoredKeys.has(lastCheckedKeyRef.current)
         ) {
-          lastCheckedIdRef.current = null
+          lastCheckedKeyRef.current = null
         }
       }
       setUploadQueue((curr) => {
         let next = curr
-        for (const restored of res.succeeded) {
+        for (const restored of allSucceeded) {
           next = applyAssetUpdateToQueue(next, restored, undefined)
         }
         return next
       })
+      setInspectorRefreshNonce((n) => n + 1)
       pushStudioToast({
         title:
-          res.failed.length > 0
-            ? `批量恢复：${res.succeeded.length} 成功 / ${res.failed.length} 失败`
-            : `已恢复 ${res.succeeded.length} 张图片`,
-        tone: res.failed.length > 0 ? "info" : "success",
+          totalFailed > 0
+            ? `批量恢复：${allSucceeded.length} 成功 / ${totalFailed} 失败`
+            : `已恢复 ${allSucceeded.length} 张图片`,
+        tone: totalFailed > 0 ? "info" : "success",
       })
       if (activeTabRef.current === "library" || activeTabRef.current === "trash") {
         void loadAssetsRef.current({ invalidateOnError: true })
       }
       void loadStatsRef.current()
+      void loadPoolsRef.current()
     } catch (err) {
       pushStudioToast({
         title: "批量恢复失败",
@@ -1136,48 +1320,77 @@ function StudioApp() {
     }
   }
 
-  async function handleConfirmPurge() {
-    if (!purgeTarget) return
-    setPurging(true)
+  async function handleConfirmUnlink() {
+    if (!unlinkTarget) return
+    const poolName = unlinkTarget.pool ?? activePool
+    if (!poolName) return
+    setUnlinking(true)
     try {
-      await purgeAdminAsset(purgeTarget.id, purgeTarget.version)
-      const purgedId = purgeTarget.id
-      const purgedName = purgeTarget.displayName
-      setPurgeTarget(null)
-      setItems((curr) => curr.filter((row) => row.id !== purgedId))
-      setTotal((curr) => Math.max(0, curr - 1))
+      await unlinkAdminAsset(poolName, unlinkTarget.id, unlinkTarget.version)
+      const unlinkedKey = getAssetSelectionKey({
+        ...unlinkTarget,
+        pool: poolName,
+      })
+      const unlinkedName = unlinkTarget.displayName
+      const unlinkedId = unlinkTarget.id
+      const hadOtherRefs = (unlinkTarget.refCount ?? 1) > 1
+      const shouldRemoveFromCurrentList =
+        activeTabRef.current === "trash" ||
+        activePool !== null ||
+        !hadOtherRefs
+      setUnlinkTarget(null)
+      if (shouldRemoveFromCurrentList) {
+        setItems((curr) =>
+          curr.filter((row) =>
+            activePool === null && activeTabRef.current === "library"
+              ? row.id !== unlinkedId
+              : getAssetSelectionKey(row) !== unlinkedKey
+          )
+        )
+        setTotal((curr) => Math.max(0, curr - 1))
+      }
       setUploadQueue((curr) =>
         curr.map((row) =>
-          row.asset?.id === purgedId
-            ? { ...row, asset: undefined, assetRemoved: "purged" }
+          row.asset?.id === unlinkedId && row.pool === poolName
+            ? { ...row, asset: undefined, assetRemoved: "unlinked" }
             : row
         )
       )
-      if (selectedIdRef.current === purgedId) {
-        setSelectedId(null)
+      if (
+        selectedKeyRef.current === unlinkedKey ||
+        (!hadOtherRefs && selectedKeyRef.current === unlinkedId)
+      ) {
+        setSelectedKey(null)
         setPinnedAsset(null)
         setMobileInspectorOpen(false)
       }
+      setInspectorRefreshNonce((n) => n + 1)
       pushStudioToast({
-        title: `已彻底删除「${purgedName}」`,
+        title: `已移除「${unlinkedName}」的池引用`,
+        description: hadOtherRefs
+          ? "该原图仍有其他资产池引用，R2 原图与直链保持可用。"
+          : me?.gcEnabled
+            ? "所有池引用已归零，图床后台 GC 将在宽限期后自动回收 R2 原图。"
+            : "所有池引用已归零，原图将在开启后台 GC 后回收。",
         tone: "success",
       })
       if (activeTabRef.current === "library" || activeTabRef.current === "trash") {
         void loadAssetsRef.current({ invalidateOnError: true })
       }
       void loadStatsRef.current()
+      void loadPoolsRef.current()
     } catch (err) {
       pushStudioToast({
-        title: "彻底删除失败",
+        title: "移除引用失败",
         description: formatMediaError(err),
         tone: "error",
       })
-      setPurgeTarget(null)
+      setUnlinkTarget(null)
       if (activeTabRef.current === "library" || activeTabRef.current === "trash") {
         void loadAssetsRef.current({ invalidateOnError: true })
       }
     } finally {
-      setPurging(false)
+      setUnlinking(false)
     }
   }
 
@@ -1187,9 +1400,9 @@ function StudioApp() {
     setDebouncedQuery("")
     setMimeFilter("")
     setPage(1)
-    setSelectedId(null)
-    setCheckedIds(new Set())
-    lastCheckedIdRef.current = null
+    setSelectedKey(null)
+    setCheckedKeys(new Set())
+    lastCheckedKeyRef.current = null
     setPinnedAsset(null)
     setLightboxId(null)
     setMobileInspectorOpen(false)
@@ -1228,46 +1441,169 @@ function StudioApp() {
   const showAssetWorkbench = tab === "library" || tab === "trash"
   const activeNav = NAV_ITEMS.find((item) => item.key === tab) ?? NAV_ITEMS[0]!
   const inspectorActive = isXlUp ? showInspector : mobileInspectorOpen
+  const totalUsedBytes = stats
+    ? stats.activeBytes + stats.trashedBytes + (stats.gcPendingBytes ?? 0)
+    : 0
+  const allowBatchTrash = tab === "library" && activePool !== null && !isExternalPool
 
   const sidebarNavContent = (compact: boolean) => (
     <div className="flex h-full flex-col">
       <div
-        className={`flex h-14 items-center border-b border-border ${
+        className={`flex h-14 shrink-0 items-center border-b border-border ${
           compact ? "justify-center px-2" : "justify-between px-4"
         }`}
       >
         <StudioBrandMark compact={compact} />
       </div>
 
-      <nav aria-label="主导航" className="flex-1 space-y-1 p-2.5">
-        {NAV_ITEMS.map((item) => {
-          const Icon = item.icon
-          const active = tab === item.key
-          return (
-            <button
-              key={item.key}
-              type="button"
-              onClick={() => switchTab(item.key)}
-              title={compact ? item.label : undefined}
-              aria-current={active ? "page" : undefined}
-              className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px] font-medium transition focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none ${
-                compact ? "justify-center" : ""
-              } ${
-                active
-                  ? "bg-surface text-fg shadow-xs ring-1 ring-border-strong"
-                  : "text-muted hover:bg-surface/60 hover:text-fg"
-              }`}
-            >
-              <Icon
-                className={`size-4 shrink-0 ${active ? "text-accent" : ""}`}
-              />
-              {!compact ? <span className="truncate">{item.label}</span> : null}
-            </button>
-          )
-        })}
-      </nav>
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+        <nav aria-label="主导航" className="space-y-1 p-2.5">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon
+            const active = tab === item.key
+            return (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => switchTab(item.key)}
+                title={compact ? item.label : undefined}
+                aria-current={active ? "page" : undefined}
+                className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px] font-medium transition focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none ${
+                  compact ? "justify-center" : ""
+                } ${
+                  active
+                    ? "bg-surface text-fg shadow-xs ring-1 ring-border-strong"
+                    : "text-muted hover:bg-surface/60 hover:text-fg"
+                }`}
+              >
+                <Icon
+                  className={`size-4 shrink-0 ${active ? "text-accent" : ""}`}
+                />
+                {!compact ? <span className="truncate">{item.label}</span> : null}
+              </button>
+            )
+          })}
+        </nav>
 
-      <div className="space-y-3 border-t border-border p-3">
+        {/* Scrollable Dynamic Pools Section */}
+        {!compact ? (
+          <div className="flex min-h-0 flex-1 flex-col border-t border-border px-2.5 py-3">
+            <div className="flex items-center justify-between px-2 pb-1.5">
+              <span className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wide text-subtle uppercase">
+                <Layers className="size-3" />
+                资产池 ({pools.length})
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  setPoolDialogState({ open: true, mode: "create", pool: null })
+                }
+                title="新建资产池"
+                aria-label="新建资产池"
+                className="inline-flex size-6 items-center justify-center rounded-md text-muted transition hover:bg-surface hover:text-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
+              >
+                <Plus className="size-3.5" />
+              </button>
+            </div>
+
+            <div className="space-y-0.5 overflow-y-auto pr-0.5">
+              <button
+                type="button"
+                onClick={() => selectPool(null)}
+                aria-current={
+                  showAssetWorkbench && activePool === null ? "true" : undefined
+                }
+                className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs transition focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none ${
+                  showAssetWorkbench && activePool === null
+                    ? "bg-surface font-semibold text-fg ring-1 ring-border-strong"
+                    : "text-muted hover:bg-surface/60 hover:text-fg"
+                }`}
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  <Layers
+                    className={`size-3.5 shrink-0 ${
+                      showAssetWorkbench && activePool === null
+                        ? "text-accent"
+                        : ""
+                    }`}
+                  />
+                  <span className="truncate">全部原图</span>
+                </span>
+                <span className="shrink-0 font-mono text-[10px] text-subtle tabular-nums">
+                  {stats
+                    ? tab === "trash"
+                      ? stats.trashedCount
+                      : stats.activeCount
+                    : "—"}
+                </span>
+              </button>
+
+              {pools.map((pool) => {
+                const isSelected = showAssetWorkbench && activePool === pool.name
+                const count =
+                  tab === "trash"
+                    ? (pool.trashedCount ?? 0)
+                    : (pool.activeCount ?? 0)
+                const isExt = pool.managedBy === "external"
+
+                return (
+                  <div
+                    key={pool.name}
+                    className={`group flex items-center gap-1 rounded-lg transition ${
+                      isSelected
+                        ? "bg-surface ring-1 ring-border-strong"
+                        : "hover:bg-surface/60"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => selectPool(pool.name)}
+                      title={`${pool.displayName} (${pool.name})${isExt ? " · 外部托管只读" : ""}`}
+                      aria-current={isSelected ? "true" : undefined}
+                      className={`flex min-w-0 flex-1 items-center justify-between gap-2 py-1.5 pr-1 pl-2.5 text-left text-xs focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none ${
+                        isSelected ? "font-semibold text-fg" : "text-muted group-hover:text-fg"
+                      }`}
+                    >
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        {isExt ? (
+                          <Lock className="size-3 shrink-0 text-warning" />
+                        ) : (
+                          <span
+                            className={`size-1.5 shrink-0 rounded-full ${
+                              isSelected ? "bg-accent" : "bg-border-strong"
+                            }`}
+                          />
+                        )}
+                        <span className="truncate">{pool.displayName}</span>
+                      </span>
+                      <span className="shrink-0 font-mono text-[10px] text-subtle tabular-nums">
+                        {count}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPoolDialogState({
+                          open: true,
+                          mode: "edit",
+                          pool,
+                        })
+                      }
+                      title={`管理池「${pool.displayName}」`}
+                      aria-label={`管理资产池 ${pool.displayName}`}
+                      className="mr-1 inline-flex size-6 shrink-0 items-center justify-center rounded-md text-subtle opacity-0 transition group-focus-within:opacity-100 group-hover:opacity-100 hover:bg-surface-subtle hover:text-fg focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
+                    >
+                      <Settings2 className="size-3" />
+                    </button>
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+        ) : null}
+      </div>
+
+      <div className="shrink-0 space-y-3 border-t border-border p-3">
         {compact ? (
           <button
             type="button"
@@ -1305,10 +1641,10 @@ function StudioApp() {
                 style={{
                   width: stats
                     ? `${Math.max(
-                        stats.activeBytes + stats.trashedBytes > 0 ? 3 : 0,
+                        totalUsedBytes > 0 ? 3 : 0,
                         Math.min(
                           100,
-                          ((stats.activeBytes + stats.trashedBytes) /
+                          (totalUsedBytes /
                             (stats.quotaBytes || 10 * 1024 * 1024 * 1024)) *
                             100
                         )
@@ -1318,11 +1654,7 @@ function StudioApp() {
               />
             </div>
             <p className="mt-1.5 flex items-center justify-between font-mono text-[10px] text-muted tabular-nums">
-              <span>
-                {stats
-                  ? formatBytes(stats.activeBytes + stats.trashedBytes)
-                  : "统计中…"}
-              </span>
+              <span>{stats ? formatBytes(totalUsedBytes) : "统计中…"}</span>
               <span>/ 10 GB</span>
             </p>
           </button>
@@ -1356,7 +1688,6 @@ function StudioApp() {
 
   return (
     <div className="flex h-dvh w-full overflow-hidden bg-canvas text-fg">
-      {/* Hidden shared file picker */}
       <input
         ref={fileInputRef}
         type="file"
@@ -1375,7 +1706,7 @@ function StudioApp() {
         {sidebarNavContent(sidebarCollapsed)}
       </aside>
 
-      {/* Mobile navigation drawer — unmounted on desktop so modal lock never leaks across breakpoints */}
+      {/* Mobile navigation drawer */}
       {!isMdUp ? (
         <Drawer.Root
           open={mobileNavOpen}
@@ -1388,7 +1719,7 @@ function StudioApp() {
               <Drawer.Popup className="studio-dialog h-full w-64 border-r border-border-strong bg-rail">
                 <Drawer.Title className="sr-only">站点导航</Drawer.Title>
                 <Drawer.Description className="sr-only">
-                  切换媒体库、回收站、API Tokens 与接入指南
+                  切换媒体库、资产池、回收站、API Tokens 与接入指南
                 </Drawer.Description>
                 {sidebarNavContent(false)}
               </Drawer.Popup>
@@ -1397,9 +1728,8 @@ function StudioApp() {
         </Drawer.Root>
       ) : null}
 
-      {/* Main studio area: Top bar + Center canvas (+ optional Right Inspector) */}
+      {/* Main studio area */}
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        {/* Top optical control bar */}
         <header className="studio-glass z-30 flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border px-3 sm:px-5">
           <div className="flex min-w-0 items-center gap-2">
             <button
@@ -1429,9 +1759,23 @@ function StudioApp() {
               {activeNav.label}
             </h1>
 
-            {showAssetWorkbench && viewMatchesLoaded ? (
-              <span className="hidden rounded-full bg-surface-subtle px-2 py-0.5 font-mono text-[11px] text-muted ring-1 ring-border tabular-nums sm:inline">
-                {visibleTotal}
+            {showAssetWorkbench ? (
+              <span
+                className={`hidden items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium sm:inline-flex ${
+                  isExternalPool
+                    ? "bg-warning-soft text-warning"
+                    : "bg-surface-subtle text-muted ring-1 ring-border"
+                }`}
+              >
+                {isExternalPool ? <Lock className="size-2.5" /> : null}
+                <span>
+                  {activePoolObj ? activePoolObj.displayName : "全部原图"}
+                </span>
+                {viewMatchesLoaded ? (
+                  <span className="font-mono tabular-nums">
+                    · {visibleTotal}
+                  </span>
+                ) : null}
               </span>
             ) : null}
 
@@ -1474,7 +1818,7 @@ function StudioApp() {
             <div className="flex-1" />
           )}
 
-          {/* Right studio view controls + primary Upload CTA */}
+          {/* Right studio controls + Upload CTA */}
           <div className="flex shrink-0 items-center gap-1.5">
             {tab === "library" ? (
               <>
@@ -1563,7 +1907,11 @@ function StudioApp() {
 
                 <button
                   type="button"
-                  onClick={() => void loadAssetsRef.current()}
+                  onClick={() => {
+                    void loadAssetsRef.current()
+                    void loadPoolsRef.current()
+                    setInspectorRefreshNonce((n) => n + 1)
+                  }}
                   title="刷新当前视图"
                   aria-label="刷新"
                   className="inline-flex size-8 items-center justify-center rounded-lg border border-border bg-surface text-muted transition hover:border-border-strong hover:text-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
@@ -1598,10 +1946,15 @@ function StudioApp() {
 
             <button
               type="button"
+              disabled={isExternalPool}
               onClick={() => setImportDialogOpen(true)}
-              title="从外部图片 URL 转存至 R2"
+              title={
+                isExternalPool
+                  ? "外部托管池仅支持只读浏览，请切换至其他池转存"
+                  : `从外部图片 URL 转存至「${defaultUploadPoolLabel}」`
+              }
               aria-label="外链 URL 转存"
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border-strong bg-surface px-2.5 text-xs font-medium text-fg transition hover:border-accent hover:text-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border-strong bg-surface px-2.5 text-xs font-medium text-fg transition hover:border-accent hover:text-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-45"
             >
               <Link2 className="size-3.5" />
               <span className="hidden sm:inline">转存</span>
@@ -1609,8 +1962,14 @@ function StudioApp() {
 
             <button
               type="button"
+              disabled={isExternalPool}
               onClick={() => fileInputRef.current?.click()}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary-bg px-3 text-xs font-medium text-primary-fg transition hover:bg-primary-hover focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
+              title={
+                isExternalPool
+                  ? "外部托管池仅支持只读浏览，请切换至其他池上传"
+                  : `上传图片至「${defaultUploadPoolLabel}」`
+              }
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary-bg px-3 text-xs font-medium text-primary-fg transition hover:bg-primary-hover focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-45"
             >
               <Upload className="size-3.5" />
               <span>上传</span>
@@ -1647,40 +2006,86 @@ function StudioApp() {
           </div>
         ) : null}
 
-        {/* Workbench split: Scrollable neutral gray canvas + Right non-modal Inspector */}
+        {/* Workbench split */}
         <div className="flex min-h-0 flex-1 overflow-hidden">
           <main className="relative flex min-w-0 flex-1 flex-col overflow-y-auto px-4 py-5 sm:px-6 lg:px-8">
             <div className="mx-auto flex w-full max-w-[1440px] flex-1 flex-col">
               {showAssetWorkbench ? (
                 <>
-                  {/* Format filter & sort studio sub-bar */}
+                  {/* External pool read-only notice in Library view */}
+                  {tab === "library" && isExternalPool && activePoolObj ? (
+                    <div className="mb-4 flex items-start gap-3 rounded-xl border border-warning/35 bg-warning-soft p-3 text-xs leading-relaxed text-warning">
+                      <Lock className="mt-0.5 size-4 shrink-0" />
+                      <div className="min-w-0 flex-1">
+                        <span className="font-semibold">
+                          外部托管池「{activePoolObj.displayName}」（只读）
+                        </span>
+                        <span className="ml-1.5 text-fg/80">
+                          该池的图片上传、重命名、回收站与引用移除均由绑定的外部系统（如博客服务端）通过专属 Token 控制；管理台仅提供浏览、跨池引用查看与复制直链。
+                        </span>
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {/* Format filter, compact/mobile pool selector & sort sub-bar */}
                   <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-                    <div
-                      role="group"
-                      aria-label="按图片格式筛选"
-                      className="flex flex-wrap items-center gap-1"
-                    >
-                      {MIME_FILTER_OPTIONS.map((opt) => {
-                        const active = mimeFilter === opt.value
-                        return (
-                          <button
-                            key={opt.label}
-                            type="button"
-                            aria-pressed={active}
-                            onClick={() => {
-                              setMimeFilter(opt.value)
-                              setPage(1)
-                            }}
-                            className={`h-7 rounded-lg px-2.5 font-mono text-[11px] font-medium transition focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none ${
-                              active
-                                ? "bg-accent-soft text-accent ring-1 ring-accent/40"
-                                : "border border-border bg-surface text-muted hover:border-border-strong hover:text-fg"
-                            }`}
+                    <div className="flex flex-wrap items-center gap-2">
+                      {sidebarCollapsed || !isMdUp ? (
+                        <label className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface px-2.5 py-1 text-xs text-muted">
+                          <Layers className="size-3.5 text-accent" />
+                          <span className="sr-only">选择资产池</span>
+                          <select
+                            value={activePool ?? ""}
+                            onChange={(e) =>
+                              selectPool(e.target.value || null)
+                            }
+                            aria-label="选择资产池"
+                            className="bg-transparent text-xs font-medium text-fg outline-none"
                           >
-                            {opt.label}
-                          </button>
-                        )
-                      })}
+                            <option value="" className="bg-surface text-fg">
+                              全部原图
+                            </option>
+                            {pools.map((p) => (
+                              <option
+                                key={p.name}
+                                value={p.name}
+                                className="bg-surface text-fg"
+                              >
+                                {p.displayName}
+                                {p.managedBy === "external" ? " (只读)" : ""}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      ) : null}
+
+                      <div
+                        role="group"
+                        aria-label="按图片格式筛选"
+                        className="flex flex-wrap items-center gap-1"
+                      >
+                        {MIME_FILTER_OPTIONS.map((opt) => {
+                          const active = mimeFilter === opt.value
+                          return (
+                            <button
+                              key={opt.label}
+                              type="button"
+                              aria-pressed={active}
+                              onClick={() => {
+                                setMimeFilter(opt.value)
+                                setPage(1)
+                              }}
+                              className={`h-7 rounded-lg px-2.5 font-mono text-[11px] font-medium transition focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none ${
+                                active
+                                  ? "bg-accent-soft text-accent ring-1 ring-accent/40"
+                                  : "border border-border bg-surface text-muted hover:border-border-strong hover:text-fg"
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          )
+                        })}
+                      </div>
                     </div>
 
                     <label className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface px-2.5 py-1 text-xs text-muted">
@@ -1742,15 +2147,31 @@ function StudioApp() {
                         </div>
                       ) : (
                         <EmptyLightTableDropzone
-                          onPickFiles={() => fileInputRef.current?.click()}
+                          targetPoolLabel={
+                            activePoolObj
+                              ? activePoolObj.displayName
+                              : defaultUploadPoolLabel
+                          }
+                          readOnlyMessage={
+                            isExternalPool
+                              ? "该资产池由外部系统托管（只读），请通过对应外部系统上传和管理图片。"
+                              : undefined
+                          }
+                          onPickFiles={
+                            isExternalPool
+                              ? undefined
+                              : () => fileInputRef.current?.click()
+                          }
                         />
                       )
                     ) : (
                       <>
                         <AssetCanvas
                           items={visibleItems}
-                          selectedId={selectedId}
-                          checkedIds={effectiveCheckedIds}
+                          selectedKey={selectedKey}
+                          checkedKeys={effectiveCheckedKeys}
+                          allowTrash={allowBatchTrash}
+                          showPoolBadge={activePool === null}
                           viewMode={viewMode}
                           density={density}
                           delivery={{
@@ -1761,10 +2182,12 @@ function StudioApp() {
                           }}
                           copyPreset={copyPreset}
                           onSelect={handleSelectAsset}
-                          onToggleCheck={handleToggleCheck}
+                          onToggleCheck={
+                            isExternalPool ? undefined : handleToggleCheck
+                          }
                           onOpenLightbox={(asset) => {
                             setPinnedAsset(null)
-                            setSelectedId(asset.id)
+                            setSelectedKey(getAssetSelectionKey(asset))
                             setLightboxId(asset.id)
                           }}
                           onCopySuccess={(label) =>
@@ -1781,13 +2204,17 @@ function StudioApp() {
                               tone: "error",
                             })
                           }
-                          onTrash={(asset) => void handleTrash(asset)}
+                          onTrash={
+                            allowBatchTrash
+                              ? (asset) => void handleTrash(asset)
+                              : undefined
+                          }
                         />
 
-                        {showFilmstrip && effectiveCheckedIds.size === 0 ? (
+                        {showFilmstrip && effectiveCheckedKeys.size === 0 ? (
                           <FilmstripBar
                             items={visibleItems}
-                            selectedId={selectedId}
+                            selectedKey={selectedKey}
                             delivery={{
                               publicBaseUrl: me.publicBaseUrl,
                               imageTransformsEnabled: Boolean(
@@ -1796,11 +2223,11 @@ function StudioApp() {
                             }}
                             onSelect={(asset) => {
                               setPinnedAsset(null)
-                              setSelectedId(asset.id)
+                              setSelectedKey(getAssetSelectionKey(asset))
                             }}
                             onOpenLightbox={(asset) => {
                               setPinnedAsset(null)
-                              setSelectedId(asset.id)
+                              setSelectedKey(getAssetSelectionKey(asset))
                               setLightboxId(asset.id)
                             }}
                           />
@@ -1810,9 +2237,10 @@ function StudioApp() {
                   ) : (
                     <TrashView
                       items={visibleItems}
-                      selectedId={selectedId}
-                      checkedIds={effectiveCheckedIds}
-                      purgePolicy={me.purgePolicy}
+                      selectedKey={selectedKey}
+                      checkedKeys={effectiveCheckedKeys}
+                      gcEnabled={me.gcEnabled}
+                      activePoolObj={activePoolObj}
                       delivery={{
                         publicBaseUrl: me.publicBaseUrl,
                         imageTransformsEnabled: Boolean(
@@ -1831,9 +2259,11 @@ function StudioApp() {
                         setMimeFilter("")
                       }}
                       onSelect={handleSelectAsset}
-                      onToggleCheck={handleToggleCheck}
+                      onToggleCheck={
+                        isExternalPool ? undefined : handleToggleCheck
+                      }
                       onRestore={(asset) => void handleRestore(asset)}
-                      onRequestPurge={(asset) => setPurgeTarget(asset)}
+                      onRequestUnlink={(asset) => setUnlinkTarget(asset)}
                     />
                   )}
 
@@ -1877,7 +2307,7 @@ function StudioApp() {
                     </div>
                   }
                 >
-                  <TokenPanel purgePolicy={me.purgePolicy} />
+                  <TokenPanel pools={pools} initialPoolFilter={activePool} />
                 </Suspense>
               ) : null}
 
@@ -1905,7 +2335,7 @@ function StudioApp() {
               <AssetInspectorBody
                 asset={selectedAsset}
                 mode={tab === "trash" ? "trash" : "library"}
-                purgePolicy={me.purgePolicy}
+                refreshNonce={inspectorRefreshNonce}
                 delivery={{
                   publicBaseUrl: me.publicBaseUrl,
                   imageTransformsEnabled: Boolean(me.imageTransformsEnabled),
@@ -1921,7 +2351,8 @@ function StudioApp() {
                 onRestore={async (asset) => {
                   await handleRestore(asset)
                 }}
-                onRequestPurge={(asset) => setPurgeTarget(asset)}
+                onRequestUnlink={(asset) => setUnlinkTarget(asset)}
+                onJumpToPool={(poolName) => selectPool(poolName)}
                 onCopySuccess={(label) =>
                   pushStudioToast({
                     title: `已复制 ${label}`,
@@ -1943,14 +2374,14 @@ function StudioApp() {
         </div>
       </div>
 
-      {/* Mobile/Tablet Inspector Drawer — unmounted on xl+ so modal lock never leaks */}
+      {/* Mobile/Tablet Inspector Drawer */}
       {showAssetWorkbench && !isXlUp ? (
         <MobileInspectorDrawer
           open={mobileInspectorOpen}
           onOpenChange={setMobileInspectorOpen}
           asset={selectedAsset}
           mode={tab === "trash" ? "trash" : "library"}
-          purgePolicy={me.purgePolicy}
+          refreshNonce={inspectorRefreshNonce}
           delivery={{
             publicBaseUrl: me.publicBaseUrl,
             imageTransformsEnabled: Boolean(me.imageTransformsEnabled),
@@ -1965,20 +2396,27 @@ function StudioApp() {
           onRename={handleRename}
           onTrash={async (asset) => {
             const ok = await handleTrash(asset)
-            if (ok && selectedIdRef.current === asset.id) {
+            if (
+              ok &&
+              selectedKeyRef.current === getAssetSelectionKey(asset)
+            ) {
               setMobileInspectorOpen(false)
             }
           }}
           onRestore={async (asset) => {
             const ok = await handleRestore(asset)
-            if (ok && selectedIdRef.current === asset.id) {
+            if (
+              ok &&
+              selectedKeyRef.current === getAssetSelectionKey(asset)
+            ) {
               setMobileInspectorOpen(false)
             }
           }}
-          onRequestPurge={(asset) => {
+          onRequestUnlink={(asset) => {
             setMobileInspectorOpen(false)
-            setPurgeTarget(asset)
+            setUnlinkTarget(asset)
           }}
+          onJumpToPool={(poolName) => selectPool(poolName)}
           onCopySuccess={(label) =>
             pushStudioToast({
               title: `已复制 ${label}`,
@@ -2000,18 +2438,12 @@ function StudioApp() {
       {lightboxId ? (
         <Suspense fallback={null}>
           <AssetLightbox
-            items={
-              pinnedAsset &&
-              pinnedAsset.id === lightboxId &&
-              !visibleItems.some((item) => item.id === pinnedAsset.id)
-                ? [pinnedAsset]
-                : visibleItems.filter((item) => item.status !== "PURGE_FAILED")
-            }
+            items={lightboxItems}
             assetId={lightboxId}
             backdrop={backdrop}
             onBackdropChange={setBackdrop}
             onSelectAsset={(asset) => {
-              setSelectedId(asset.id)
+              setSelectedKey(getAssetSelectionKey(asset))
               setLightboxId(asset.id)
             }}
             onClose={() => setLightboxId(null)}
@@ -2036,17 +2468,18 @@ function StudioApp() {
       {showAssetWorkbench ? (
         <BatchActionBar
           mode={tab === "trash" ? "trash" : "library"}
-          selectedCount={effectiveCheckedIds.size}
-          selectablePageCount={selectableVisibleIds.size}
+          selectedCount={effectiveCheckedKeys.size}
+          selectablePageCount={selectableVisibleKeys.size}
           copyPresetLabel={getCopyPresetShortLabel(copyPreset.active)}
           busy={batchBusy}
+          allowBatchTrash={allowBatchTrash}
           inspectorOffset={showAssetWorkbench && showInspector}
           onSelectAllPage={() => {
-            setCheckedIds(new Set(selectableVisibleIds))
+            setCheckedKeys(new Set(selectableVisibleKeys))
           }}
           onClearSelection={() => {
-            setCheckedIds(new Set())
-            lastCheckedIdRef.current = null
+            setCheckedKeys(new Set())
+            lastCheckedKeyRef.current = null
           }}
           onBatchCopy={() => void handleBatchCopy()}
           onBatchTrash={() => void handleBatchTrash()}
@@ -2054,28 +2487,74 @@ function StudioApp() {
         />
       ) : null}
 
+      {/* Dynamic Pool Create / Edit Dialog */}
+      <PoolManageDialog
+        open={poolDialogState.open}
+        mode={poolDialogState.mode}
+        pool={poolDialogState.pool}
+        onOpenChange={(open) =>
+          setPoolDialogState((curr) => ({ ...curr, open }))
+        }
+        onSaved={(saved, isNew) => {
+          pushStudioToast({
+            title: isNew
+              ? `已创建资产池「${saved.displayName}」`
+              : `已更新资产池「${saved.displayName}」`,
+            tone: "success",
+          })
+          void loadPoolsRef.current()
+          void loadStatsRef.current()
+          setInspectorRefreshNonce((n) => n + 1)
+          if (isNew) {
+            selectPool(saved.name, { targetTab: "library" })
+          } else if (
+            activeTabRef.current === "library" ||
+            activeTabRef.current === "trash"
+          ) {
+            void loadAssetsRef.current({ invalidateOnError: true })
+          }
+        }}
+        onDeleted={(deletedName) => {
+          pushStudioToast({
+            title: `已删除资产池「${deletedName}」`,
+            tone: "info",
+          })
+          if (activePool === deletedName) {
+            selectPool(null)
+          }
+          void loadPoolsRef.current()
+          void loadStatsRef.current()
+        }}
+      />
+
       {/* External URL Fetch-to-R2 Import Dialog */}
       <ImportUrlDialog
         open={importDialogOpen}
+        pools={pools}
+        defaultPool={defaultUploadPool}
         onOpenChange={setImportDialogOpen}
         onImported={({ asset, deduplicated }) => {
+          const importedPool = asset.pool ?? defaultUploadPool
           pushStudioToast({
             title: deduplicated
               ? `已秒传复用「${asset.displayName}」`
-              : `已转存「${asset.displayName}」至 R2`,
+              : `已转存「${asset.displayName}」至「${importedPool}」池`,
             tone: "success",
           })
           setTab("library")
+          setActivePool(importedPool)
           setSearchInput("")
           setDebouncedQuery("")
           setMimeFilter("")
           setPage(1)
           setPinnedAsset(asset)
-          setSelectedId(asset.id)
+          setSelectedKey(getAssetSelectionKey(asset))
           if (!isXlUp) setMobileInspectorOpen(true)
           else setShowInspector(true)
           void loadAssetsRef.current()
           void loadStatsRef.current()
+          void loadPoolsRef.current()
+          setInspectorRefreshNonce((n) => n + 1)
         }}
       />
 
@@ -2094,14 +2573,18 @@ function StudioApp() {
             }}
             onRefresh={() => void loadStatsRef.current()}
             onOpenTrash={() => switchTab("trash")}
+            onSelectPool={(poolName) =>
+              selectPool(poolName, { targetTab: "library" })
+            }
             onSelectAsset={(asset) => {
               setTab("library")
+              setActivePool(null)
               setSearchInput("")
               setDebouncedQuery("")
               setMimeFilter("")
               setPage(1)
               setPinnedAsset(asset)
-              setSelectedId(asset.id)
+              setSelectedKey(getAssetSelectionKey(asset))
               if (!isXlUp) setMobileInspectorOpen(true)
               else setShowInspector(true)
             }}
@@ -2110,7 +2593,10 @@ function StudioApp() {
       ) : null}
 
       {/* Global Drag Overlay & Persistent Upload Queue HUD */}
-      <GlobalDropOverlay visible={draggingFiles} />
+      <GlobalDropOverlay
+        visible={draggingFiles}
+        targetPoolLabel={defaultUploadPoolLabel}
+      />
       <UploadQueueHud
         items={uploadQueue}
         inspectorOffset={showAssetWorkbench && showInspector}
@@ -2120,11 +2606,12 @@ function StudioApp() {
         onSelectAsset={(asset) => {
           if (asset.status !== "ACTIVE") return
           setTab("library")
+          if (asset.pool) setActivePool(asset.pool)
           setSearchInput("")
           setDebouncedQuery("")
           setPage(1)
           setPinnedAsset(asset)
-          setSelectedId(asset.id)
+          setSelectedKey(getAssetSelectionKey(asset))
           if (!isXlUp) {
             setMobileInspectorOpen(true)
           } else {
@@ -2147,28 +2634,32 @@ function StudioApp() {
         }
       />
 
-      {/* Standalone Permanent Purge Confirm Dialog */}
+      {/* Pool Reference Unlink Confirm Dialog */}
       <ConfirmDialog
-        open={Boolean(purgeTarget)}
+        open={Boolean(unlinkTarget)}
         title={
-          purgeTarget?.status === "PURGE_FAILED"
-            ? "重试彻底删除该图片？"
-            : "确认彻底删除该图片？"
+          unlinkTarget && (unlinkTarget.refCount ?? 1) > 1
+            ? `确认移除「${unlinkTarget.poolDisplayName ?? unlinkTarget.pool}」池引用？`
+            : "确认移除最后一条引用？"
         }
-        description="此操作不可逆：将永久移除 R2 原图并写入墓碑记录，所有引用该直链的外部页面将失效。"
+        description={
+          unlinkTarget && (unlinkTarget.refCount ?? 1) > 1
+            ? `该操作仅从「${unlinkTarget.poolDisplayName ?? unlinkTarget.pool}」池移除此图片引用；底层原图仍被其他 ${(unlinkTarget.refCount ?? 1) - 1} 个资产池引用，R2 原图与直链将完整保留。`
+            : me.gcEnabled
+              ? "此操作不可逆：移除该池的最后一条引用后，图床服务端后台 GC 将在宽限期后自动清理 R2 原图与 CDN 缓存，所有引用该直链的外部页面将失效。"
+              : "此操作不可逆：将移除该原图的最后一条引用（当前后台 GC 已关闭，开启后将自动回收 R2 原图）。"
+        }
         detail={
-          purgeTarget
-            ? `${purgeTarget.displayName} (v${purgeTarget.version} · ${purgeTarget.objectKey})`
+          unlinkTarget
+            ? `${unlinkTarget.displayName} (池：${unlinkTarget.pool ?? activePool ?? "default"} · v${unlinkTarget.version} · ${unlinkTarget.objectKey})`
             : undefined
         }
-        confirmLabel={
-          purgeTarget?.status === "PURGE_FAILED" ? "重试彻底删除" : "确认彻底删除"
-        }
+        confirmLabel="确认移除引用"
         tone="danger"
-        busy={purging}
-        onConfirm={handleConfirmPurge}
+        busy={unlinking}
+        onConfirm={handleConfirmUnlink}
         onOpenChange={(open) => {
-          if (!open) setPurgeTarget(null)
+          if (!open) setUnlinkTarget(null)
         }}
       />
     </div>

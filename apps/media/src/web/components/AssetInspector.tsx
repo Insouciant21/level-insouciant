@@ -1,12 +1,18 @@
 import { useEffect, useRef, useState, type FormEvent } from "react"
 import { Drawer } from "@base-ui/react/drawer"
-import type { MediaAssetDto, PurgePolicy } from "@level-insouciant/media-client"
+import type {
+  MediaAssetDto,
+  MediaPoolRefSummary,
+} from "@level-insouciant/media-client"
 import {
+  ArrowUpRight,
   Check,
   Code2,
   Copy,
   ExternalLink,
+  Layers,
   LoaderCircle,
+  Lock,
   Maximize2,
   Pencil,
   RotateCcw,
@@ -14,6 +20,7 @@ import {
   X,
 } from "lucide-react"
 
+import { fetchAdminObjectRefs } from "../api"
 import {
   formatAssetByCopyPreset,
   type CopyPresetState,
@@ -26,6 +33,7 @@ import {
   formatBytes,
   formatFullDateTime,
   formatShortMime,
+  getAssetSelectionKey,
   resolveMediaPreviewUrl,
   useMediaQuery,
   type DeliveryConfig,
@@ -46,7 +54,7 @@ const BACKDROP_OPTIONS: Array<{
 export type AssetInspectorBodyProps = {
   asset: MediaAssetDto | null
   mode: "library" | "trash"
-  purgePolicy: PurgePolicy
+  refreshNonce?: number
   delivery?: DeliveryConfig
   copyPreset?: CopyPresetState
   backdrop: PreviewBackdrop
@@ -55,16 +63,39 @@ export type AssetInspectorBodyProps = {
   onRename: (asset: MediaAssetDto, nextName: string) => Promise<boolean>
   onTrash: (asset: MediaAssetDto) => Promise<void>
   onRestore: (asset: MediaAssetDto) => Promise<void>
-  onRequestPurge: (asset: MediaAssetDto) => void
+  onRequestUnlink: (asset: MediaAssetDto) => void
+  onJumpToPool?: (poolName: string) => void
   onCopySuccess: (label: string) => void
   onCopyError: () => void
   onClose?: () => void
 }
 
+function toPoolAssetView(
+  base: MediaAssetDto,
+  ref: MediaPoolRefSummary,
+  totalRefCount: number
+): MediaAssetDto {
+  return {
+    ...base,
+    pool: ref.pool,
+    poolDisplayName: ref.poolDisplayName ?? ref.pool,
+    poolManagedBy: ref.poolManagedBy ?? "admin",
+    refCount: totalRefCount,
+    displayName: ref.displayName,
+    originalFilename: ref.originalFilename,
+    status: ref.status,
+    version: ref.version,
+    createdBy: ref.createdBy,
+    createdAt: ref.createdAt,
+    updatedAt: ref.updatedAt,
+    trashedAt: ref.trashedAt,
+  }
+}
+
 function AssetInspectorDetail({
   asset,
   mode,
-  purgePolicy,
+  refreshNonce = 0,
   delivery,
   copyPreset,
   backdrop,
@@ -73,7 +104,8 @@ function AssetInspectorDetail({
   onRename,
   onTrash,
   onRestore,
-  onRequestPurge,
+  onRequestUnlink,
+  onJumpToPool,
   onCopySuccess,
   onCopyError,
   onClose,
@@ -87,6 +119,10 @@ function AssetInspectorDetail({
     w: number
     h: number
   } | null>(null)
+  const [loadedRefs, setLoadedRefs] = useState<MediaPoolRefSummary[] | null>(
+    asset.poolRefs ?? null
+  )
+  const [refsLoading, setRefsLoading] = useState(false)
 
   const imgRef = useRef<HTMLImageElement | null>(null)
   const renameBtnRef = useRef<HTMLButtonElement | null>(null)
@@ -100,6 +136,27 @@ function AssetInspectorDetail({
       mountedRef.current = false
     }
   }, [])
+
+  // Fetch authoritative cross-pool references for this physical object
+  useEffect(() => {
+    const controller = new AbortController()
+    setRefsLoading(true)
+    void fetchAdminObjectRefs(asset.id, { signal: controller.signal })
+      .then((detail) => {
+        if (!controller.signal.aborted && mountedRef.current) {
+          setLoadedRefs(detail.poolRefs ?? [])
+        }
+      })
+      .catch(() => {
+        // Keep existing poolRefs fallback on transient error
+      })
+      .finally(() => {
+        if (!controller.signal.aborted && mountedRef.current) {
+          setRefsLoading(false)
+        }
+      })
+    return () => controller.abort()
+  }, [asset.id, asset.version, refreshNonce])
 
   // Sync draftName when server displayName changes while not editing
   useEffect(() => {
@@ -118,8 +175,6 @@ function AssetInspectorDetail({
       ? { w: asset.width, h: asset.height }
       : null
 
-  // Decouple image dimensions from displayName so renaming does NOT erase resolution.
-  // Only trust DOM naturalWidth/naturalHeight when rendering the lossless original URL.
   useEffect(() => {
     if (serverDims || !previewIsOriginal) {
       setNaturalDims(null)
@@ -134,8 +189,12 @@ function AssetInspectorDetail({
   }, [asset.id, asset.publicUrl, previewIsOriginal, serverDims?.w, serverDims?.h])
 
   const displayDims = serverDims ?? (previewIsOriginal ? naturalDims : null)
-
-  const isPurgeFailed = asset.status === "PURGE_FAILED"
+  const hasExplicitPool = Boolean(asset.pool)
+  const isExternalPool = asset.poolManagedBy === "external"
+  const canMutatePoolEntry = hasExplicitPool && !isExternalPool
+  const poolRefs = loadedRefs ?? asset.poolRefs ?? []
+  const totalRefCount =
+    poolRefs.length > 0 ? poolRefs.length : (asset.refCount ?? 1)
 
   async function handleCopy(key: string, text: string, label: string) {
     const ok = await copyToClipboard(text)
@@ -214,17 +273,15 @@ function AssetInspectorDetail({
           Inspector
         </span>
         <div className="flex items-center gap-1">
-          {!isPurgeFailed ? (
-            <button
-              type="button"
-              onClick={() => onOpenLightbox(asset)}
-              title="灯箱检视"
-              className="inline-flex h-7 items-center gap-1 rounded-md border border-border-strong bg-surface px-2 text-[11px] font-medium text-fg transition hover:border-accent hover:text-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
-            >
-              <Maximize2 className="size-3" />
-              放大
-            </button>
-          ) : null}
+          <button
+            type="button"
+            onClick={() => onOpenLightbox(asset)}
+            title="灯箱检视"
+            className="inline-flex h-7 items-center gap-1 rounded-md border border-border-strong bg-surface px-2 text-[11px] font-medium text-fg transition hover:border-accent hover:text-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
+          >
+            <Maximize2 className="size-3" />
+            放大
+          </button>
           {onClose ? (
             <button
               type="button"
@@ -298,7 +355,7 @@ function AssetInspectorDetail({
         <div>
           <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-medium text-subtle">显示名称</span>
-            {!isPurgeFailed && !editing ? (
+            {canMutatePoolEntry && !editing ? (
               <button
                 ref={renameBtnRef}
                 type="button"
@@ -362,121 +419,238 @@ function AssetInspectorDetail({
           )}
         </div>
 
-        {isPurgeFailed ? (
-          <div className="rounded-xl border border-danger/30 bg-danger-soft p-3 text-xs leading-relaxed text-danger">
-            该资产处于「永久删除待重试」状态：R2 原图可能已移除，不支持恢复或重命名。
+        {/* Cross-pool references list */}
+        <div>
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-subtle">
+              <Layers className="size-3 text-accent" />
+              引用此原图的资产池 ({totalRefCount})
+            </span>
+            {refsLoading ? (
+              <LoaderCircle className="size-3 animate-spin text-muted" />
+            ) : null}
           </div>
-        ) : null}
+
+          <div className="mt-2 space-y-1.5">
+            {poolRefs.length === 0 ? (
+              <div className="rounded-xl border border-border bg-surface-subtle/60 px-3 py-2 text-[11px] text-muted">
+                {asset.pool
+                  ? `当前池：${asset.poolDisplayName ?? asset.pool}`
+                  : "暂无活跃或回收站池引用（等待后台 GC 回收）"}
+              </div>
+            ) : (
+              poolRefs.map((ref) => {
+                const refExternal = ref.poolManagedBy === "external"
+                const isCurrent = asset.pool === ref.pool
+                const refAssetView = toPoolAssetView(asset, ref, totalRefCount)
+
+                return (
+                  <div
+                    key={ref.pool}
+                    className={`rounded-xl border px-3 py-2 text-xs ${
+                      isCurrent
+                        ? "border-accent/40 bg-accent-soft/60"
+                        : "border-border bg-surface-subtle/60"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        {refExternal ? (
+                          <Lock className="size-3 shrink-0 text-warning" />
+                        ) : null}
+                        <span className="truncate font-medium text-fg">
+                          {ref.poolDisplayName ?? ref.pool}
+                        </span>
+                        <span className="rounded bg-surface px-1 py-0.5 font-mono text-[10px] text-subtle ring-1 ring-border">
+                          {ref.pool}
+                        </span>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-1">
+                        <span
+                          className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                            ref.status === "TRASHED"
+                              ? "bg-warning-soft text-warning"
+                              : "bg-success-soft text-success"
+                          }`}
+                        >
+                          {ref.status === "TRASHED" ? "回收站" : "有效"}
+                        </span>
+                        {onJumpToPool && !isCurrent ? (
+                          <button
+                            type="button"
+                            onClick={() => onJumpToPool(ref.pool)}
+                            title={`切换到「${ref.poolDisplayName ?? ref.pool}」池`}
+                            aria-label={`切换到 ${ref.poolDisplayName ?? ref.pool} 池`}
+                            className="inline-flex size-6 items-center justify-center rounded-md text-muted transition hover:bg-surface hover:text-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
+                          >
+                            <ArrowUpRight className="size-3.5" />
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
+
+                    {ref.displayName !== asset.displayName ? (
+                      <p className="mt-1 truncate text-[11px] text-muted">
+                        池内名称：{ref.displayName}
+                      </p>
+                    ) : null}
+
+                    {/* In All-Objects view, expose per-pool actions for admin-managed refs */}
+                    {!hasExplicitPool && !refExternal ? (
+                      <div className="mt-2 flex items-center gap-1.5">
+                        {ref.status === "ACTIVE" ? (
+                          <button
+                            type="button"
+                            disabled={actionBusy}
+                            onClick={() =>
+                              void runAction(() => onTrash(refAssetView))
+                            }
+                            className="inline-flex h-6 items-center gap-1 rounded-md border border-danger/35 bg-danger-soft px-2 text-[11px] font-medium text-danger transition hover:bg-danger hover:text-danger-fg disabled:opacity-50"
+                          >
+                            <Trash2 className="size-2.5" />
+                            移入回收站
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              disabled={actionBusy}
+                              onClick={() =>
+                                void runAction(() => onRestore(refAssetView))
+                              }
+                              className="inline-flex h-6 items-center gap-1 rounded-md bg-primary-bg px-2 text-[11px] font-medium text-primary-fg transition hover:bg-primary-hover disabled:opacity-50"
+                            >
+                              <RotateCcw className="size-2.5" />
+                              恢复
+                            </button>
+                            <button
+                              type="button"
+                              disabled={actionBusy}
+                              onClick={() => onRequestUnlink(refAssetView)}
+                              className="inline-flex h-6 items-center gap-1 rounded-md border border-danger/35 bg-danger-soft px-2 text-[11px] font-medium text-danger transition hover:bg-danger hover:text-danger-fg disabled:opacity-50"
+                            >
+                              <Trash2 className="size-2.5" />
+                              移除引用
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    ) : null}
+                  </div>
+                )
+              })
+            )}
+          </div>
+        </div>
 
         {/* Quick share links */}
-        {!isPurgeFailed ? (
-          <div className="space-y-2">
-            <span className="text-[11px] font-medium text-subtle">快捷引用</span>
-            <div className="grid grid-cols-3 gap-1.5">
-              <button
-                type="button"
-                onClick={() =>
-                  void handleCopy("url", asset.publicUrl, "图片 URL")
-                }
-                className="inline-flex h-8 items-center justify-center gap-1 rounded-lg border border-border-strong bg-surface-subtle text-xs font-medium text-fg transition hover:border-accent hover:text-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
-              >
-                {copiedKey === "url" ? (
-                  <Check className="size-3.5 text-success" />
-                ) : (
-                  <Copy className="size-3.5" />
-                )}
-                URL
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  void handleCopy(
-                    "md",
-                    buildMarkdownSnippet(asset.displayName, asset.publicUrl),
-                    "Markdown"
-                  )
-                }
-                className="inline-flex h-8 items-center justify-center gap-1 rounded-lg border border-border-strong bg-surface-subtle text-xs font-medium text-fg transition hover:border-accent hover:text-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
-              >
-                {copiedKey === "md" ? (
-                  <Check className="size-3.5 text-success" />
-                ) : (
-                  <Code2 className="size-3.5" />
-                )}
-                MD
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  void handleCopy(
-                    "html",
-                    buildHtmlSnippet(asset.displayName, asset.publicUrl, {
+        <div className="space-y-2">
+          <span className="text-[11px] font-medium text-subtle">快捷引用</span>
+          <div className="grid grid-cols-3 gap-1.5">
+            <button
+              type="button"
+              onClick={() =>
+                void handleCopy("url", asset.publicUrl, "图片 URL")
+              }
+              className="inline-flex h-8 items-center justify-center gap-1 rounded-lg border border-border-strong bg-surface-subtle text-xs font-medium text-fg transition hover:border-accent hover:text-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
+            >
+              {copiedKey === "url" ? (
+                <Check className="size-3.5 text-success" />
+              ) : (
+                <Copy className="size-3.5" />
+              )}
+              URL
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                void handleCopy(
+                  "md",
+                  buildMarkdownSnippet(asset.displayName, asset.publicUrl),
+                  "Markdown"
+                )
+              }
+              className="inline-flex h-8 items-center justify-center gap-1 rounded-lg border border-border-strong bg-surface-subtle text-xs font-medium text-fg transition hover:border-accent hover:text-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
+            >
+              {copiedKey === "md" ? (
+                <Check className="size-3.5 text-success" />
+              ) : (
+                <Code2 className="size-3.5" />
+              )}
+              MD
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                void handleCopy(
+                  "html",
+                  buildHtmlSnippet(asset.displayName, asset.publicUrl, {
+                    width: displayDims?.w ?? asset.width,
+                    height: displayDims?.h ?? asset.height,
+                  }),
+                  "HTML <img>"
+                )
+              }
+              className="inline-flex h-8 items-center justify-center gap-1 rounded-lg border border-border-strong bg-surface-subtle text-xs font-medium text-fg transition hover:border-accent hover:text-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
+            >
+              {copiedKey === "html" ? (
+                <Check className="size-3.5 text-success" />
+              ) : (
+                <Code2 className="size-3.5" />
+              )}
+              HTML
+            </button>
+          </div>
+
+          {copyPreset?.active === "custom" ? (
+            <button
+              type="button"
+              onClick={() =>
+                void handleCopy(
+                  "custom",
+                  formatAssetByCopyPreset(
+                    {
+                      ...asset,
                       width: displayDims?.w ?? asset.width,
                       height: displayDims?.h ?? asset.height,
-                    }),
-                    "HTML <img>"
-                  )
-                }
-                className="inline-flex h-8 items-center justify-center gap-1 rounded-lg border border-border-strong bg-surface-subtle text-xs font-medium text-fg transition hover:border-accent hover:text-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
-              >
-                {copiedKey === "html" ? (
-                  <Check className="size-3.5 text-success" />
-                ) : (
-                  <Code2 className="size-3.5" />
-                )}
-                HTML
-              </button>
-            </div>
+                    },
+                    copyPreset
+                  ),
+                  "自定义模板"
+                )
+              }
+              className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-accent/40 bg-accent-soft text-xs font-medium text-accent transition hover:border-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
+            >
+              {copiedKey === "custom" ? (
+                <Check className="size-3.5 text-success" />
+              ) : (
+                <Copy className="size-3.5" />
+              )}
+              按自定义模板复制
+            </button>
+          ) : null}
 
-            {copyPreset?.active === "custom" ? (
-              <button
-                type="button"
-                onClick={() =>
-                  void handleCopy(
-                    "custom",
-                    formatAssetByCopyPreset(
-                      {
-                        ...asset,
-                        width: displayDims?.w ?? asset.width,
-                        height: displayDims?.h ?? asset.height,
-                      },
-                      copyPreset
-                    ),
-                    "自定义模板"
-                  )
-                }
-                className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-accent/40 bg-accent-soft text-xs font-medium text-accent transition hover:border-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
-              >
-                {copiedKey === "custom" ? (
-                  <Check className="size-3.5 text-success" />
-                ) : (
-                  <Copy className="size-3.5" />
-                )}
-                按自定义模板复制
-              </button>
-            ) : null}
-
-            <div className="flex items-center gap-1.5">
-              <input
-                readOnly
-                value={asset.publicUrl}
-                onFocus={(e) => e.currentTarget.select()}
-                aria-label="公开直链地址"
-                className="min-w-0 flex-1 rounded-lg border border-border bg-surface-subtle px-2.5 py-1.5 font-mono text-[11px] text-muted outline-none focus:border-accent focus:text-fg"
-              />
-              <a
-                href={asset.publicUrl}
-                target="_blank"
-                rel="noreferrer"
-                title="新标签页打开原图"
-                aria-label="新标签页打开原图"
-                className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-surface-subtle text-muted transition hover:border-border-strong hover:text-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
-              >
-                <ExternalLink className="size-3.5" />
-              </a>
-            </div>
+          <div className="flex items-center gap-1.5">
+            <input
+              readOnly
+              value={asset.publicUrl}
+              onFocus={(e) => e.currentTarget.select()}
+              aria-label="公开直链地址"
+              className="min-w-0 flex-1 rounded-lg border border-border bg-surface-subtle px-2.5 py-1.5 font-mono text-[11px] text-muted outline-none focus:border-accent focus:text-fg"
+            />
+            <a
+              href={asset.publicUrl}
+              target="_blank"
+              rel="noreferrer"
+              title="新标签页打开原图"
+              aria-label="新标签页打开原图"
+              className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-surface-subtle text-muted transition hover:border-border-strong hover:text-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
+            >
+              <ExternalLink className="size-3.5" />
+            </a>
           </div>
-        ) : null}
+        </div>
 
         {/* Technical specs */}
         <div>
@@ -545,7 +719,18 @@ function AssetInspectorDetail({
 
       {/* Footer lifecycle actions */}
       <div className="border-t border-border bg-surface-subtle/50 p-3.5">
-        {mode === "library" ? (
+        {isExternalPool ? (
+          <div className="flex items-center gap-2 rounded-lg border border-warning/30 bg-warning-soft px-3 py-2 text-[11px] leading-relaxed text-warning">
+            <Lock className="size-3.5 shrink-0" />
+            <span>
+              该池由外部系统托管（只读），请在对应外部系统内执行改名、回收站或移除引用。
+            </span>
+          </div>
+        ) : !hasExplicitPool ? (
+          <p className="text-center text-[11px] leading-relaxed text-muted">
+            全部原图视图按 R2 物理对象去重展示；请在上方各池引用列表执行单池操作，或点击进入对应资产池。
+          </p>
+        ) : mode === "library" ? (
           <button
             type="button"
             disabled={actionBusy}
@@ -557,36 +742,36 @@ function AssetInspectorDetail({
             ) : (
               <Trash2 className="size-3.5" />
             )}
-            移入回收站
+            移入回收站（{asset.poolDisplayName ?? asset.pool}）
           </button>
         ) : (
           <div className="grid gap-2">
-            {!isPurgeFailed ? (
-              <button
-                type="button"
-                disabled={actionBusy}
-                onClick={() => void runAction(() => onRestore(asset))}
-                className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-lg bg-primary-bg text-xs font-medium text-primary-fg transition hover:bg-primary-hover focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:opacity-50"
-              >
-                {actionBusy ? (
-                  <LoaderCircle className="size-3.5 animate-spin" />
-                ) : (
-                  <RotateCcw className="size-3.5" />
-                )}
-                从回收站恢复
-              </button>
-            ) : null}
-            {purgePolicy === "standalone" ? (
-              <button
-                type="button"
-                disabled={actionBusy}
-                onClick={() => onRequestPurge(asset)}
-                className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-lg border border-danger/40 bg-danger-soft text-xs font-medium text-danger transition hover:bg-danger hover:text-danger-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:opacity-50"
-              >
-                <Trash2 className="size-3.5" />
-                {isPurgeFailed ? "重试彻底删除" : "彻底删除 R2 原图"}
-              </button>
-            ) : null}
+            <button
+              type="button"
+              disabled={actionBusy}
+              onClick={() => void runAction(() => onRestore(asset))}
+              className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-lg bg-primary-bg text-xs font-medium text-primary-fg transition hover:bg-primary-hover focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:opacity-50"
+            >
+              {actionBusy ? (
+                <LoaderCircle className="size-3.5 animate-spin" />
+              ) : (
+                <RotateCcw className="size-3.5" />
+              )}
+              从回收站恢复
+            </button>
+            <button
+              type="button"
+              disabled={actionBusy}
+              onClick={() =>
+                onRequestUnlink({ ...asset, refCount: totalRefCount })
+              }
+              className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-lg border border-danger/40 bg-danger-soft text-xs font-medium text-danger transition hover:bg-danger hover:text-danger-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:opacity-50"
+            >
+              <Trash2 className="size-3.5" />
+              {totalRefCount > 1
+                ? `移除「${asset.poolDisplayName ?? asset.pool}」池引用`
+                : "移除最后引用（后台 GC 回收）"}
+            </button>
           </div>
         )}
       </div>
@@ -620,15 +805,20 @@ export function AssetInspectorBody(props: AssetInspectorBodyProps) {
           </div>
           <p className="mt-3.5 text-[13px] font-medium text-fg">未选择图片</p>
           <p className="mt-1 text-xs leading-relaxed text-muted">
-            单击光台中的任意图片即可在此检视技术参数、行内重命名或复制多格式链接。
+            单击光台中的任意图片即可在此检视技术参数、查看各资产池引用关系或复制多格式链接。
           </p>
         </div>
       </div>
     )
   }
 
-  // Key by asset.id so async rename state of asset A can never bleed into asset B
-  return <AssetInspectorDetail key={asset.id} {...props} asset={asset} />
+  return (
+    <AssetInspectorDetail
+      key={getAssetSelectionKey(asset)}
+      {...props}
+      asset={asset}
+    />
+  )
 }
 
 export function MobileInspectorDrawer(
@@ -652,7 +842,7 @@ export function MobileInspectorDrawer(
           <Drawer.Popup className="studio-dialog flex max-h-[88dvh] w-full flex-col overflow-hidden rounded-t-2xl border-t border-border-strong sm:h-full sm:max-h-none sm:w-96 sm:rounded-none sm:border-t-0 sm:border-l">
             <Drawer.Title className="sr-only">图片检视面板</Drawer.Title>
             <Drawer.Description className="sr-only">
-              查看图片元数据、切换预览底板、复制链接或重命名
+              查看图片元数据、跨池引用关系、切换预览底板或复制链接
             </Drawer.Description>
             <AssetInspectorBody
               {...bodyProps}

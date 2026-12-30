@@ -67,8 +67,6 @@ export type MediaAssetSort =
   | "size_desc"
   | "size_asc"
 
-export type PurgePolicy = "protected" | "standalone"
-
 export type MediaPoolRefSummary = {
   pool: string
   poolDisplayName?: string

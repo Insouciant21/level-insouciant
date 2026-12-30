@@ -8,6 +8,7 @@ import {
   Copy,
   ImagePlus,
   LoaderCircle,
+  Lock,
   RotateCcw,
   Upload,
   X,
@@ -17,16 +18,23 @@ import { copyToClipboard, formatBytes } from "../utils"
 
 export type UploadQueueItem = {
   id: string
+  pool: string
   file: File
   previewUrl: string
   status: "pending" | "uploading" | "success" | "error"
   error?: string
   asset?: MediaAssetDto
   deduplicated?: boolean
-  assetRemoved?: "trashed" | "purged"
+  assetRemoved?: "trashed" | "unlinked"
 }
 
-export function GlobalDropOverlay({ visible }: { visible: boolean }) {
+export function GlobalDropOverlay({
+  visible,
+  targetPoolLabel,
+}: {
+  visible: boolean
+  targetPoolLabel?: string
+}) {
   if (!visible) return null
 
   return (
@@ -39,7 +47,9 @@ export function GlobalDropOverlay({ visible }: { visible: boolean }) {
           <Upload className="size-6" />
         </div>
         <p className="mt-4 text-base font-semibold tracking-tight text-fg">
-          松开即可直传至 R2 光台
+          {targetPoolLabel
+            ? `松开即可直传至「${targetPoolLabel}」池`
+            : "松开即可直传至 R2 光台"}
         </p>
         <p className="mt-1.5 text-xs text-muted">
           支持 JPG / PNG / WebP / GIF · 单张上限 50 MB · 多图自动并发队列
@@ -51,8 +61,12 @@ export function GlobalDropOverlay({ visible }: { visible: boolean }) {
 
 export function EmptyLightTableDropzone({
   onPickFiles,
+  targetPoolLabel,
+  readOnlyMessage,
 }: {
-  onPickFiles: () => void
+  onPickFiles?: () => void
+  targetPoolLabel?: string
+  readOnlyMessage?: string
 }) {
   return (
     <div className="flex min-h-[56vh] items-center justify-center p-6">
@@ -74,33 +88,54 @@ export function EmptyLightTableDropzone({
           className="pointer-events-none absolute right-3 bottom-3 size-4 border-r-2 border-b-2 border-accent/60"
         />
 
-        <div className="flex size-12 items-center justify-center rounded-2xl bg-surface-subtle text-accent ring-1 ring-border">
-          <ImagePlus className="size-5.5" />
+        <div
+          className={`flex size-12 items-center justify-center rounded-2xl bg-surface-subtle ring-1 ring-border ${
+            readOnlyMessage ? "text-warning" : "text-accent"
+          }`}
+        >
+          {readOnlyMessage ? (
+            <Lock className="size-5.5" />
+          ) : (
+            <ImagePlus className="size-5.5" />
+          )}
         </div>
 
         <h2 className="mt-5 text-[17px] font-semibold tracking-tight text-fg">
-          光台暂无图片
+          {targetPoolLabel ? `「${targetPoolLabel}」暂无图片` : "光台暂无图片"}
         </h2>
-        <p className="mt-2 max-w-sm text-[13px] leading-relaxed text-muted">
-          将图片直接拖拽至窗口任意位置、按{" "}
-          <kbd className="rounded border border-border-strong bg-surface-subtle px-1.5 py-0.5 text-[11px] text-fg">
-            Ctrl / ⌘ + V
-          </kbd>{" "}
-          粘贴，或点击下方按钮选择文件流式直传 R2。
-        </p>
 
-        <button
-          type="button"
-          onClick={onPickFiles}
-          className="mt-6 inline-flex h-10 items-center gap-2 rounded-lg bg-primary-bg px-5 text-[13px] font-medium text-primary-fg transition hover:bg-primary-hover focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
-        >
-          <Upload className="size-4" />
-          选择图片上传
-        </button>
+        {readOnlyMessage ? (
+          <p className="mt-2 max-w-sm text-[13px] leading-relaxed text-muted">
+            {readOnlyMessage}
+          </p>
+        ) : (
+          <>
+            <p className="mt-2 max-w-sm text-[13px] leading-relaxed text-muted">
+              将图片直接拖拽至窗口任意位置、按{" "}
+              <kbd className="rounded border border-border-strong bg-surface-subtle px-1.5 py-0.5 text-[11px] text-fg">
+                Ctrl / ⌘ + V
+              </kbd>{" "}
+              粘贴，或点击下方按钮选择文件流式直传 R2。
+            </p>
 
-        <p className="mt-4 font-mono text-[11px] text-subtle">
-          JPG · PNG · WebP · GIF · MAX 50 MB / FILE
-        </p>
+            {onPickFiles ? (
+              <button
+                type="button"
+                onClick={onPickFiles}
+                className="mt-6 inline-flex h-10 items-center gap-2 rounded-lg bg-primary-bg px-5 text-[13px] font-medium text-primary-fg transition hover:bg-primary-hover focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
+              >
+                <Upload className="size-4" />
+                {targetPoolLabel
+                  ? `上传至「${targetPoolLabel}」`
+                  : "选择图片上传"}
+              </button>
+            ) : null}
+
+            <p className="mt-4 font-mono text-[11px] text-subtle">
+              JPG · PNG · WebP · GIF · MAX 50 MB / FILE
+            </p>
+          </>
+        )}
       </div>
     </div>
   )
@@ -248,14 +283,14 @@ export function UploadQueueHud({
                     </p>
                   )}
                   <p className="mt-0.5 truncate text-[11px] text-muted tabular-nums">
-                    {formatBytes(item.file.size)} ·{" "}
+                    {item.pool} · {formatBytes(item.file.size)} ·{" "}
                     {item.status === "pending"
                       ? "排队等待"
                       : item.status === "uploading"
                         ? "直传 R2 中…"
                         : item.status === "success"
-                          ? item.assetRemoved === "purged"
-                            ? "已彻底删除"
+                          ? item.assetRemoved === "unlinked"
+                            ? "已移除池引用"
                             : item.assetRemoved === "trashed"
                               ? "已移入回收站"
                               : item.deduplicated
@@ -272,7 +307,7 @@ export function UploadQueueHud({
 
                   {item.status === "success" &&
                   item.asset &&
-                  item.assetRemoved !== "purged" ? (
+                  item.assetRemoved !== "unlinked" ? (
                     <button
                       type="button"
                       onClick={() => void handleCopy(item)}

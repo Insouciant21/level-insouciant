@@ -1,20 +1,29 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react"
 import { Drawer } from "@base-ui/react/drawer"
 import {
   MEDIA_SCOPES,
   MEDIA_TOKEN_PRESETS,
+  type MediaPoolDto,
   type MediaScope,
   type MediaTokenDto,
-  type PurgePolicy,
 } from "@level-insouciant/media-client"
 import {
   Check,
   Clock,
   Copy,
+  Info,
   KeyRound,
+  Layers,
   LoaderCircle,
+  Lock,
   Plus,
-  ShieldAlert,
   ShieldOff,
   X,
 } from "lucide-react"
@@ -31,7 +40,6 @@ import { ConfirmDialog } from "./ConfirmDialog"
 import { pushStudioToast } from "./StudioToast"
 
 type TokenStatusFilter = "all" | "active" | "inactive"
-
 type PresetId = "picgo" | "agent" | "blog"
 
 function getTokenStatus(
@@ -46,17 +54,23 @@ function getTokenStatus(
 }
 
 const SCOPE_LABELS: Record<MediaScope, string> = {
-  "assets:read": "读取资产列表与详情",
-  "assets:upload": "上传图片资产",
-  "assets:rename": "重命名图片资产",
-  "assets:trash": "移入回收站",
-  "assets:restore": "从回收站恢复",
-  "assets:delete": "移除所属池引用",
-  "changes:read": "读取增量变更流",
-  "uploads:delegate": "签发直传会话",
+  "assets:read": "读取所属池资产列表与详情",
+  "assets:upload": "上传图片至所属池",
+  "assets:rename": "重命名所属池资产",
+  "assets:trash": "移入所属池回收站",
+  "assets:restore": "从所属池回收站恢复",
+  "assets:delete": "移除所属池引用（不跨池删图）",
+  "changes:read": "读取所属池增量变更流",
+  "uploads:delegate": "签发所属池直传会话",
 }
 
-export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
+export function TokenPanel({
+  pools,
+  initialPoolFilter = null,
+}: {
+  pools: MediaPoolDto[]
+  initialPoolFilter?: string | null
+}) {
   const isSmUp = useMediaQuery("(min-width: 40rem)")
 
   const [tokens, setTokens] = useState<MediaTokenDto[]>([])
@@ -64,6 +78,7 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
   const [loadError, setLoadError] = useState<string | null>(null)
   const [syncError, setSyncError] = useState<string | null>(null)
   const [filter, setFilter] = useState<TokenStatusFilter>("all")
+  const [poolFilter, setPoolFilter] = useState<string>(initialPoolFilter ?? "")
   const [nowMs, setNowMs] = useState(() => Date.now())
 
   const [createOpen, setCreateOpen] = useState(false)
@@ -73,7 +88,25 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
   const reloadReqIdRef = useRef(0)
   const secretCodeRef = useRef<HTMLElement | null>(null)
 
+  const poolMap = useMemo(
+    () => new Map(pools.map((p) => [p.name, p])),
+    [pools]
+  )
+
+  const resolvePresetPool = useCallback(
+    (preset: PresetId): string => {
+      if (preset === "picgo" && poolMap.has("picgo")) return "picgo"
+      if (preset === "blog" && poolMap.has("blog")) return "blog"
+      if (poolMap.has("default")) return "default"
+      return pools[0]?.name ?? "default"
+    },
+    [poolMap, pools]
+  )
+
   const [name, setName] = useState("")
+  const [selectedPool, setSelectedPool] = useState<string>(() =>
+    resolvePresetPool("picgo")
+  )
   const [activePreset, setActivePreset] = useState<PresetId | "custom">("picgo")
   const [scopes, setScopes] = useState<MediaScope[]>([
     ...MEDIA_TOKEN_PRESETS.picgo,
@@ -83,6 +116,7 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
 
   const [createdSecret, setCreatedSecret] = useState<{
     name: string
+    pool: string
     secret: string
   } | null>(null)
   const [copiedSecret, setCopiedSecret] = useState(false)
@@ -90,26 +124,25 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
   const [revokeTarget, setRevokeTarget] = useState<MediaTokenDto | null>(null)
   const [revoking, setRevoking] = useState(false)
 
-  const allowPurgeScope = purgePolicy === "standalone"
-  const availableScopes = useMemo(
-    () =>
-      allowPurgeScope
-        ? [...MEDIA_SCOPES]
-        : MEDIA_SCOPES.filter((scope) => scope !== "assets:delete"),
-    [allowPurgeScope]
-  )
+  // Keep poolFilter valid if a pool is deleted
+  useEffect(() => {
+    if (poolFilter && !poolMap.has(poolFilter)) {
+      setPoolFilter("")
+    }
+  }, [poolFilter, poolMap])
 
   const resetCreateForm = useCallback(() => {
     setName("")
     setActivePreset("picgo")
-    setScopes(
-      MEDIA_TOKEN_PRESETS.picgo.filter(
-        (scope) => allowPurgeScope || scope !== "assets:delete"
-      )
+    setSelectedPool(
+      poolFilter && poolMap.has(poolFilter)
+        ? poolFilter
+        : resolvePresetPool("picgo")
     )
+    setScopes([...MEDIA_TOKEN_PRESETS.picgo])
     setExpiresInDays("90")
     setFormError(null)
-  }, [allowPurgeScope])
+  }, [poolFilter, poolMap, resolvePresetPool])
 
   const reload = useCallback(async (options?: { silent?: boolean }) => {
     const reqId = ++reloadReqIdRef.current
@@ -147,7 +180,6 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
     void reload()
   }, [reload])
 
-  // Keep expiration status synchronized across counts, filters, and rows
   useEffect(() => {
     const onVisibility = () => {
       if (document.visibilityState === "visible") {
@@ -167,7 +199,6 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
 
     let timer: number | undefined
     if (soonestDelay !== null) {
-      // Cap timer delay to avoid 32-bit setTimeout overflow
       const capped = Math.min(soonestDelay + 500, 2_147_483_000)
       timer = window.setTimeout(() => setNowMs(Date.now()), capped)
     }
@@ -178,38 +209,41 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
     }
   }, [nowMs, tokens])
 
+  const poolScopedTokens = useMemo(
+    () =>
+      poolFilter ? tokens.filter((tok) => tok.pool === poolFilter) : tokens,
+    [poolFilter, tokens]
+  )
+
   const counts = useMemo(() => {
     let active = 0
     let expired = 0
     let revoked = 0
-    for (const tok of tokens) {
+    for (const tok of poolScopedTokens) {
       const st = getTokenStatus(tok, nowMs)
       if (st === "active") active += 1
       else if (st === "expired") expired += 1
       else revoked += 1
     }
-    return { total: tokens.length, active, expired, revoked }
-  }, [nowMs, tokens])
+    return { total: poolScopedTokens.length, active, expired, revoked }
+  }, [nowMs, poolScopedTokens])
 
   const filteredTokens = useMemo(() => {
-    return tokens.filter((tok) => {
+    return poolScopedTokens.filter((tok) => {
       const st = getTokenStatus(tok, nowMs)
       if (filter === "active") return st === "active"
       if (filter === "inactive") return st !== "active"
       return true
     })
-  }, [filter, nowMs, tokens])
+  }, [filter, nowMs, poolScopedTokens])
 
   function applyPreset(preset: PresetId) {
-    const presetScopes = MEDIA_TOKEN_PRESETS[preset].filter(
-      (scope) => allowPurgeScope || scope !== "assets:delete"
-    )
     setActivePreset(preset)
-    setScopes([...presetScopes])
+    setScopes([...MEDIA_TOKEN_PRESETS[preset]])
+    setSelectedPool(resolvePresetPool(preset))
   }
 
   function toggleScope(scope: MediaScope) {
-    if (!allowPurgeScope && scope === "assets:delete") return
     setActivePreset("custom")
     setScopes((curr) =>
       curr.includes(scope)
@@ -223,12 +257,8 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
     if (submittingRef.current) return
 
     setFormError(null)
-    const filteredScopes = allowPurgeScope
-      ? scopes
-      : scopes.filter((scope) => scope !== "assets:delete")
-
-    if (!name.trim() || filteredScopes.length === 0) {
-      setFormError("请填写 Token 名称并至少勾选一个权限")
+    if (!name.trim() || scopes.length === 0 || !selectedPool) {
+      setFormError("请填写 Token 名称、选择所属资产池并至少勾选一个权限")
       return
     }
 
@@ -239,14 +269,18 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
         expiresInDays === "never" ? null : Number.parseInt(expiresInDays, 10)
       const res = await createToken({
         name: name.trim(),
-        scopes: filteredScopes,
+        pool: selectedPool,
+        scopes,
         expiresInDays: days,
       })
-      // Invalidate any slower in-flight initial GET so it cannot overwrite the newly created token
       reloadReqIdRef.current += 1
       setLoading(false)
       setLoadError(null)
-      setCreatedSecret({ name: res.token.name, secret: res.secret })
+      setCreatedSecret({
+        name: res.token.name,
+        pool: res.token.pool,
+        secret: res.secret,
+      })
       setCopiedSecret(false)
       setNowMs(Date.now())
       setTokens((curr) => [
@@ -257,10 +291,9 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
       setCreateOpen(false)
       pushStudioToast({
         title: `已签发 Token「${res.token.name}」`,
-        description: "密钥仅展示一次，请尽快复制保存。",
+        description: `绑定资产池：${poolMap.get(res.token.pool)?.displayName ?? res.token.pool}；密钥仅展示一次。`,
         tone: "success",
       })
-      // Authoritatively refresh full token list so existing tokens aren't missing if initial GET was superseded
       void reload({ silent: true })
     } catch (err) {
       setFormError(formatMediaError(err, "创建 Token 失败"))
@@ -319,7 +352,7 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
 
   return (
     <div className="space-y-5">
-      {/* Header summary + primary action */}
+      {/* Header summary + pool filter + primary action */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2 text-xs">
           {(
@@ -342,6 +375,30 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
               {label}
             </button>
           ))}
+
+          <label className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface px-2.5 py-1 text-xs text-muted">
+            <Layers className="size-3.5 text-subtle" />
+            <span className="sr-only">按资产池筛选 Token</span>
+            <select
+              value={poolFilter}
+              onChange={(e) => setPoolFilter(e.target.value)}
+              aria-label="按资产池筛选 Token"
+              className="bg-transparent text-xs font-medium text-fg outline-none"
+            >
+              <option value="" className="bg-surface text-fg">
+                全部资产池
+              </option>
+              {pools.map((p) => (
+                <option
+                  key={p.name}
+                  value={p.name}
+                  className="bg-surface text-fg"
+                >
+                  {p.displayName} ({p.name})
+                </option>
+              ))}
+            </select>
+          </label>
         </div>
 
         <button
@@ -365,7 +422,7 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
               <KeyRound className="mt-0.5 size-4 shrink-0 text-accent" />
               <div>
                 <p className="text-[13px] font-semibold text-fg">
-                  新签发密钥：{createdSecret.name}
+                  新签发密钥：{createdSecret.name}（池：{createdSecret.pool}）
                 </p>
                 <p className="mt-0.5 text-xs text-muted">
                   服务端仅保存 SHA-256 摘要，关闭此卡片后无法再次查看明文密钥。
@@ -404,7 +461,6 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
         </div>
       ) : null}
 
-      {/* Non-blocking sync warning if post-create full list refresh fails */}
       {syncError ? (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warning/40 bg-warning-soft px-4 py-3 text-xs text-warning">
           <span>{syncError}</span>
@@ -451,13 +507,14 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
             {tokens.length === 0 ? "尚未签发 API Token" : "当前筛选下无匹配记录"}
           </p>
           <p className="mt-1 text-xs text-muted">
-            可为 PicGo、Typora CLI、AI Agent (MCP) 或博客服务端签发最小权限凭证。
+            每个 Token 严格绑定单一资产池，可为 PicGo、Typora、AI Agent 或博客服务端签发隔离凭证。
           </p>
         </div>
       ) : (
         <div className="overflow-hidden rounded-xl border border-border bg-surface">
-          <div className="hidden grid-cols-[minmax(0,1.2fr)_minmax(0,1.3fr)_8rem_8.5rem_5.5rem] items-center gap-3 border-b border-border bg-surface-subtle px-4 py-2 text-[11px] font-medium text-muted lg:grid">
+          <div className="hidden grid-cols-[minmax(0,1.2fr)_7.5rem_minmax(0,1.2fr)_7rem_7.5rem_5rem] items-center gap-3 border-b border-border bg-surface-subtle px-4 py-2 text-[11px] font-medium text-muted lg:grid">
             <span>名称与前缀</span>
+            <span>绑定资产池</span>
             <span>授权范围</span>
             <span>最近使用</span>
             <span>有效期</span>
@@ -467,10 +524,13 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
           <div className="divide-y divide-border">
             {filteredTokens.map((tok) => {
               const status = getTokenStatus(tok, nowMs)
+              const tokPool = poolMap.get(tok.pool)
+              const isExternal = tokPool?.managedBy === "external"
+
               return (
                 <div
                   key={tok.id}
-                  className="grid grid-cols-1 gap-3 px-4 py-3.5 text-xs lg:grid-cols-[minmax(0,1.2fr)_minmax(0,1.3fr)_8rem_8.5rem_5.5rem] lg:items-center"
+                  className="grid grid-cols-1 gap-3 px-4 py-3.5 text-xs lg:grid-cols-[minmax(0,1.2fr)_7.5rem_minmax(0,1.2fr)_7rem_7.5rem_5rem] lg:items-center"
                 >
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
@@ -500,6 +560,24 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
                     </p>
                   </div>
 
+                  <div>
+                    <span
+                      title={tok.pool}
+                      className={`inline-flex max-w-full items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                        isExternal
+                          ? "bg-warning-soft text-warning"
+                          : "bg-surface-subtle text-fg ring-1 ring-border"
+                      }`}
+                    >
+                      {isExternal ? (
+                        <Lock className="size-2.5 shrink-0" />
+                      ) : null}
+                      <span className="truncate">
+                        {tokPool?.displayName ?? tok.pool}
+                      </span>
+                    </span>
+                  </div>
+
                   <div className="flex flex-wrap gap-1">
                     {tok.scopes.map((scope) => (
                       <span
@@ -512,7 +590,9 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
                   </div>
 
                   <span className="text-muted tabular-nums">
-                    {tok.lastUsedAt ? formatRelativeDate(tok.lastUsedAt) : "尚未使用"}
+                    {tok.lastUsedAt
+                      ? formatRelativeDate(tok.lastUsedAt)
+                      : "尚未使用"}
                   </span>
 
                   <span className="text-muted tabular-nums">
@@ -563,7 +643,7 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
                     签发 API Token
                   </Drawer.Title>
                   <Drawer.Description className="mt-0.5 text-xs text-muted">
-                    按最小权限原则选择预设或细粒度权限范围
+                    每个 Token 仅能访问和修改其绑定的单一资产池
                   </Drawer.Description>
                 </div>
                 <Drawer.Close
@@ -593,6 +673,23 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
                     </label>
 
                     <label className="grid gap-1.5 text-xs font-medium text-fg">
+                      所属资产池
+                      <select
+                        value={selectedPool}
+                        onChange={(e) => setSelectedPool(e.target.value)}
+                        disabled={submitting}
+                        className="h-9 rounded-lg border border-border-strong bg-surface-subtle px-3 text-[13px] font-normal text-fg outline-none focus:border-accent focus:ring-2 focus:ring-accent/25 disabled:opacity-50"
+                      >
+                        {pools.map((pool) => (
+                          <option key={pool.name} value={pool.name}>
+                            {pool.displayName} ({pool.name})
+                            {pool.managedBy === "external" ? " · 外部托管" : ""}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <label className="grid gap-1.5 text-xs font-medium text-fg">
                       有效期
                       <select
                         value={expiresInDays}
@@ -616,19 +713,17 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
                           {
                             id: "picgo",
                             title: "PicGo / Typora 上传端",
-                            desc: "仅限 assets:upload，最安全",
+                            desc: "绑定 picgo 池，仅限 assets:upload（可按需追加 assets:trash）",
                           },
                           {
                             id: "agent",
                             title: "AI Agent / MCP 客户端",
-                            desc: "读取、上传与签发直传会话",
+                            desc: "绑定 default 池，读取、上传与签发直传会话",
                           },
                           {
                             id: "blog",
-                            title: allowPurgeScope
-                              ? "博客服务端（完整权限）"
-                              : "博客服务端（不含永久删除）",
-                            desc: "资产同步、改名、回收站与恢复",
+                            title: "博客服务端（完整池权限）",
+                            desc: "绑定 blog 池，含资产同步、改名、回收站、恢复与移除池引用",
                           },
                         ] as const
                       ).map((preset) => {
@@ -663,7 +758,7 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
                       细粒度权限（已选 {scopes.length} 项）
                     </legend>
                     <div className="mt-2 grid gap-1.5">
-                      {availableScopes.map((scope) => {
+                      {MEDIA_SCOPES.map((scope) => {
                         const checked = scopes.includes(scope)
                         return (
                           <label
@@ -704,12 +799,10 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
                       })}
                     </div>
 
-                    {!allowPurgeScope ? (
-                      <p className="mt-2.5 flex items-start gap-1.5 rounded-lg bg-warning-soft px-3 py-2 text-[11px] leading-relaxed text-warning">
-                        <ShieldAlert className="mt-0.5 size-3.5 shrink-0" />
-                        受保护模式（protected）下无法从控制台签发 `assets:purge` 权限，仅博客专用 Token 经服务端白名单授权。
-                      </p>
-                    ) : null}
+                    <p className="mt-2.5 flex items-start gap-1.5 rounded-lg bg-surface-subtle px-3 py-2 text-[11px] leading-relaxed text-muted">
+                      <Info className="mt-0.5 size-3.5 shrink-0 text-accent" />
+                      `assets:delete` 仅释放当前 Token 绑定池的引用，不会影响其他资产池；物理 R2 原图仅在所有池引用归零后由服务端后台 GC 自动清理。
+                    </p>
                   </fieldset>
 
                   {formError ? (
@@ -749,7 +842,7 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
         description="吊销立即生效且不可恢复，使用该凭证的 PicGo、Typora、MCP 或服务端请求将被拒绝。"
         detail={
           revokeTarget
-            ? `${revokeTarget.name} (${revokeTarget.prefix}…)`
+            ? `${revokeTarget.name} (${revokeTarget.prefix}… · 池：${revokeTarget.pool})`
             : undefined
         }
         confirmLabel="确认吊销"

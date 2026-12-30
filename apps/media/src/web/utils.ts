@@ -2,7 +2,14 @@ import { useEffect, useState } from "react"
 import {
   buildTransformedImageUrl,
   type ImageTransformPreset,
+  type MediaAssetDto,
 } from "@level-insouciant/media-client"
+
+export function getAssetSelectionKey(
+  asset: Pick<MediaAssetDto, "id" | "pool">
+): string {
+  return asset.pool ? `${asset.pool}:${asset.id}` : asset.id
+}
 
 export type DeliveryConfig = {
   publicBaseUrl: string
@@ -166,7 +173,15 @@ export function formatMediaError(err: unknown, fallback = "操作失败"): strin
     MEDIA_UPLOAD_EXPIRED: "上传会话已过期，请点击重试",
     MEDIA_UPLOAD_CONFLICT: "上传会话冲突，请重试",
     MEDIA_UPLOAD_SIZE_MISMATCH: "上传体积与声明不一致",
-    MEDIA_PURGE_FORBIDDEN: "当前处于受保护模式，请前往博客后台联动清理",
+    MEDIA_PURGE_FORBIDDEN: "无权执行该池的引用移除操作",
+    INVALID_MEDIA_POOL:
+      "资产池标识不合法（需为 1~32 位小写字母、数字、下划线或连字符，且不能为保留字）",
+    MEDIA_POOL_NOT_FOUND: "未找到指定的资产池",
+    MEDIA_POOL_ALREADY_EXISTS: "该资产池标识已存在，请更换其他名称",
+    MEDIA_POOL_IN_USE: "该资产池仍有有效图片、回收站条目或未吊销 Token，无法删除",
+    MEDIA_POOL_PROTECTED: "内置 default 资产池不可删除或改为外部托管",
+    MEDIA_POOL_EXTERNALLY_MANAGED:
+      "该资产池由外部系统托管，图床管理台仅支持只读浏览与复制直链",
     INVALID_IMPORT_URL: "请输入合法的 http(s) 图片外链地址",
     IMPORT_URL_BLOCKED: "出于安全限制，仅允许转存公网域名图片（禁止内网/IP/本站地址）",
     IMPORT_HOTLINK_FORBIDDEN:

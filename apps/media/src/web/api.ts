@@ -4,10 +4,12 @@ import type {
   MediaAssetDto,
   MediaAssetListResponse,
   MediaAssetSort,
+  MediaPoolDto,
+  MediaPoolManagedBy,
   MediaScope,
   MediaStorageStats,
   MediaTokenDto,
-  PurgePolicy,
+  UnlinkMediaAssetResult,
   UploadSessionDto,
 } from "@level-insouciant/media-client"
 import { uploadDirectBytesWithMeta } from "@level-insouciant/media-client"
@@ -16,9 +18,10 @@ export type AdminMeResponse = {
   email: string
   publicBaseUrl: string
   imageTransformsEnabled?: boolean
-  purgePolicy: PurgePolicy
+  gcEnabled: boolean
   maxFileSize: number
   maxMultipartSize: number
+  pools: MediaPoolDto[]
 }
 
 export type BatchActionResponse = {
@@ -74,13 +77,59 @@ export function fetchMe(): Promise<AdminMeResponse> {
   return apiJson<AdminMeResponse>("/admin-api/me")
 }
 
-export async function fetchStorageStats(): Promise<MediaStorageStats> {
-  const { data } = await apiJson<{ data: MediaStorageStats }>("/admin-api/stats")
+export async function fetchPools(): Promise<MediaPoolDto[]> {
+  const { items } = await apiJson<{ items: MediaPoolDto[] }>("/admin-api/pools")
+  return items
+}
+
+export async function createPool(input: {
+  name: string
+  displayName: string
+  managedBy: MediaPoolManagedBy
+}): Promise<MediaPoolDto> {
+  const { data } = await apiJson<{ data: MediaPoolDto }>("/admin-api/pools", {
+    method: "POST",
+    body: JSON.stringify(input),
+  })
+  return data
+}
+
+export async function updatePool(
+  name: string,
+  input: {
+    displayName?: string
+    managedBy?: MediaPoolManagedBy
+  }
+): Promise<MediaPoolDto> {
+  const { data } = await apiJson<{ data: MediaPoolDto }>(
+    `/admin-api/pools/${encodeURIComponent(name)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    }
+  )
+  return data
+}
+
+export async function deletePool(name: string): Promise<void> {
+  await apiJson(`/admin-api/pools/${encodeURIComponent(name)}`, {
+    method: "DELETE",
+  })
+}
+
+export async function fetchStorageStats(
+  pool?: string | null
+): Promise<MediaStorageStats> {
+  const qs = pool ? `?pool=${encodeURIComponent(pool)}` : ""
+  const { data } = await apiJson<{ data: MediaStorageStats }>(
+    `/admin-api/stats${qs}`
+  )
   return data
 }
 
 export function fetchAdminAssets(
   params: {
+    pool?: string | null
     query?: string
     status?: "active" | "trashed"
     mimeType?: AcceptedImageMime | ""
@@ -91,6 +140,7 @@ export function fetchAdminAssets(
   options?: { signal?: AbortSignal }
 ): Promise<MediaAssetListResponse> {
   const qs = new URLSearchParams()
+  if (params.pool) qs.set("pool", params.pool)
   if (params.query?.trim()) qs.set("query", params.query.trim())
   if (params.status) qs.set("status", params.status)
   if (params.mimeType) qs.set("mimeType", params.mimeType)
@@ -104,8 +154,20 @@ export function fetchAdminAssets(
   )
 }
 
+export async function fetchAdminObjectRefs(
+  id: string,
+  options?: { signal?: AbortSignal }
+): Promise<MediaAssetDto> {
+  const { data } = await apiJson<{ data: MediaAssetDto }>(
+    `/admin-api/objects/${encodeURIComponent(id)}`,
+    { signal: options?.signal }
+  )
+  return data
+}
+
 export async function uploadAdminFile(
-  file: File
+  file: File,
+  pool: string
 ): Promise<{ asset: MediaAssetDto; deduplicated: boolean }> {
   const sha256 = await computeFileSha256Hex(file)
   const { data: session } = await apiJson<{ data: UploadSessionDto }>(
@@ -113,6 +175,7 @@ export async function uploadAdminFile(
     {
       method: "POST",
       body: JSON.stringify({
+        pool,
         filename: file.name,
         mimeType: file.type,
         sizeBytes: file.size,
@@ -141,6 +204,7 @@ export async function uploadAdminFile(
 }
 
 export async function importAdminImageUrl(input: {
+  pool: string
   url: string
   displayName?: string
 }): Promise<{ asset: MediaAssetDto; deduplicated: boolean }> {
@@ -158,11 +222,12 @@ export async function importAdminImageUrl(input: {
 }
 
 export async function renameAdminAsset(
+  pool: string,
   id: string,
   displayName: string
 ): Promise<MediaAssetDto> {
   const { data } = await apiJson<{ data: MediaAssetDto }>(
-    `/admin-api/assets/${encodeURIComponent(id)}`,
+    `/admin-api/pools/${encodeURIComponent(pool)}/assets/${encodeURIComponent(id)}`,
     {
       method: "PATCH",
       body: JSON.stringify({ displayName }),
@@ -171,59 +236,81 @@ export async function renameAdminAsset(
   return data
 }
 
-export async function trashAdminAsset(id: string): Promise<MediaAssetDto> {
+export async function trashAdminAsset(
+  pool: string,
+  id: string
+): Promise<MediaAssetDto> {
   const { data } = await apiJson<{ data: MediaAssetDto }>(
-    `/admin-api/assets/${encodeURIComponent(id)}/trash`,
+    `/admin-api/pools/${encodeURIComponent(pool)}/assets/${encodeURIComponent(id)}/trash`,
     { method: "POST" }
   )
   return data
 }
 
-export async function restoreAdminAsset(id: string): Promise<MediaAssetDto> {
+export async function restoreAdminAsset(
+  pool: string,
+  id: string
+): Promise<MediaAssetDto> {
   const { data } = await apiJson<{ data: MediaAssetDto }>(
-    `/admin-api/assets/${encodeURIComponent(id)}/restore`,
+    `/admin-api/pools/${encodeURIComponent(pool)}/assets/${encodeURIComponent(id)}/restore`,
     { method: "POST" }
   )
   return data
 }
 
 export function batchTrashAdminAssets(
+  pool: string,
   ids: string[]
 ): Promise<BatchActionResponse> {
-  return apiJson<BatchActionResponse>("/admin-api/assets/batch-trash", {
-    method: "POST",
-    body: JSON.stringify({ ids }),
-  })
+  return apiJson<BatchActionResponse>(
+    `/admin-api/pools/${encodeURIComponent(pool)}/assets/batch-trash`,
+    {
+      method: "POST",
+      body: JSON.stringify({ ids }),
+    }
+  )
 }
 
 export function batchRestoreAdminAssets(
+  pool: string,
   ids: string[]
 ): Promise<BatchActionResponse> {
-  return apiJson<BatchActionResponse>("/admin-api/assets/batch-restore", {
-    method: "POST",
-    body: JSON.stringify({ ids }),
-  })
+  return apiJson<BatchActionResponse>(
+    `/admin-api/pools/${encodeURIComponent(pool)}/assets/batch-restore`,
+    {
+      method: "POST",
+      body: JSON.stringify({ ids }),
+    }
+  )
 }
 
-export async function purgeAdminAsset(
+export function unlinkAdminAsset(
+  pool: string,
   id: string,
   expectedVersion: number
-): Promise<void> {
-  await apiJson(`/admin-api/assets/${encodeURIComponent(id)}/purge`, {
-    method: "POST",
-    body: JSON.stringify({ expectedVersion }),
-  })
+): Promise<UnlinkMediaAssetResult> {
+  return apiJson<UnlinkMediaAssetResult>(
+    `/admin-api/pools/${encodeURIComponent(pool)}/assets/${encodeURIComponent(id)}/unlink`,
+    {
+      method: "POST",
+      body: JSON.stringify({ expectedVersion }),
+    }
+  )
 }
 
-export async function fetchTokens(): Promise<MediaTokenDto[]> {
+export async function fetchTokens(
+  pool?: string | null
+): Promise<MediaTokenDto[]> {
+  const qs = pool ? `?pool=${encodeURIComponent(pool)}` : ""
   const { items } = await apiJson<{ items: MediaTokenDto[] }>(
-    "/admin-api/tokens"
+    `/admin-api/tokens${qs}`
   )
   return items
 }
 
 export function createToken(input: {
   name: string
+  pool: string
   scopes: MediaScope[]
   expiresInDays: number | null
 }): Promise<CreateMediaTokenResponse> {
