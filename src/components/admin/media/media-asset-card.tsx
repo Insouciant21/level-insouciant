@@ -102,7 +102,7 @@ const MediaAssetCard = memo(function MediaAssetCard({
 
       if (result.status === "DELETE_FAILED") {
         const message = result.pendingReferenceCleanup
-          ? `已清理 ${result.affectedArticleCount} 篇关联文章引用，仍有剩余引用待清理（尚未向图床发出移除请求），请点击重试继续。`
+          ? `已清理 ${result.affectedArticleCount} 篇关联文章引用，仍有剩余引用待清理，请点击重试继续。`
           : result.affectedArticleCount > 0
             ? `已清理 ${result.affectedArticleCount} 篇关联文章引用，但向图床移除池引用失败，请排查后点击重试。`
             : "向图床移除池引用失败，请排查后点击重试。"

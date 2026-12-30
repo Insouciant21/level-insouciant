@@ -680,17 +680,24 @@ async function executeBlogFirstUnlink(input: {
     }
   }
 
-  await runWithConflictRetry(() =>
-    prisma.$transaction(async (tx) => {
-      await writeDeletedTombstone(tx, {
+  const tombstoneUpdatedCount = await runWithConflictRetry(() =>
+    prisma.$transaction(async (tx) =>
+      writeDeletedTombstone(tx, {
         id,
         asset,
         expectedVersion: remoteVersion,
         nextRemoteVersion: unlinkRes.version,
         claimTime,
       })
-    })
+    )
   )
+
+  if (tombstoneUpdatedCount === 0) {
+    const latest = await prisma.mediaAsset.findUnique({ where: { id } })
+    if (latest?.status !== "DELETED") {
+      throw new Error("MEDIA_ASSET_VERSION_CONFLICT")
+    }
+  }
 
   return {
     assetId: id,

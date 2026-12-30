@@ -11,7 +11,10 @@ import {
   restoreMediaAsset,
   retryMediaAssetDeletion,
 } from "@/lib/media/assets"
-import { isRetryableTransactionConflict } from "@/lib/media/purge-cleanup"
+import {
+  finalizeRemotePurgedAsset,
+  isRetryableTransactionConflict,
+} from "@/lib/media/purge-cleanup"
 import { resetRemoteSyncThrottleForTests } from "@/lib/media/remote-sync"
 
 vi.mock("@/lib/prisma", () => ({
@@ -108,7 +111,7 @@ const tx = {
 }
 
 function resetMocks() {
-  vi.clearAllMocks()
+  vi.resetAllMocks()
   resetRemoteSyncThrottleForTests()
   publicPageCache.clear()
   process.env = {
@@ -538,8 +541,9 @@ describe("media asset service", () => {
         expect.objectContaining({
           where: expect.objectContaining({
             id: asset.id,
-            status: { in: ["DELETING", "DELETE_FAILED"] },
+            status: "DELETING",
             remoteVersion: 3,
+            updatedAt: expect.any(Date),
           }),
           data: expect.objectContaining({
             status: "DELETED",
@@ -953,6 +957,147 @@ describe("media asset service", () => {
     } finally {
       process.env = originalEnv
       globalThis.fetch = originalFetch
+    }
+  })
+
+  it("rejects stale unlink finalization when DELETING lease ownership was lost", async () => {
+    const originalEnv = process.env
+    const originalFetch = globalThis.fetch
+    process.env = {
+      ...originalEnv,
+      MEDIA_SERVICE_URL: "https://media.moeblue.top",
+      MEDIA_SERVICE_TOKEN: "im_blog_secret",
+    }
+
+    try {
+      const trashedRemoteDto = {
+        id: asset.id,
+        displayName: asset.displayName,
+        originalFilename: asset.originalFilename,
+        objectKey: asset.objectKey,
+        publicUrl: asset.publicUrl,
+        mimeType: asset.mimeType,
+        sizeBytes: asset.sizeBytes,
+        sha256: "e".repeat(64),
+        width: 800,
+        height: 600,
+        status: "TRASHED",
+        pool: "blog",
+        refCount: 1,
+        version: 3,
+        createdBy: "token-blog",
+        createdAt: asset.createdAt.toISOString(),
+        updatedAt: asset.updatedAt.toISOString(),
+        trashedAt: asset.updatedAt.toISOString(),
+        deletedAt: null,
+      }
+
+      tx.mediaAsset.findUnique
+        .mockResolvedValueOnce({ ...asset, remoteVersion: 3, status: "TRASHED" })
+        .mockResolvedValueOnce({ ...asset, remoteVersion: 3, status: "TRASHED" })
+      vi.mocked(prisma.article.findMany)
+        .mockResolvedValueOnce([] as never) // pre-unlink validation
+        .mockResolvedValueOnce([] as never) // cleanupArticleReferencesBeforeUnlink
+      tx.article.findMany.mockResolvedValueOnce([]).mockResolvedValueOnce([])
+      tx.mediaAsset.updateMany
+        .mockResolvedValueOnce({ count: 1 }) // upsertProjectedMediaAsset
+        .mockResolvedValueOnce({ count: 1 }) // initial DELETING claim succeeds
+        .mockResolvedValueOnce({ count: 0 }) // tombstone write loses ownership (expired or superseded claim)
+      vi.mocked(prisma.mediaAsset.findUnique).mockResolvedValueOnce({
+        ...asset,
+        status: "DELETING",
+        remoteVersion: 3,
+        updatedAt: new Date(Date.now() + 10_000),
+      } as never)
+
+      globalThis.fetch = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ data: trashedRemoteDto }), {
+            status: 200,
+          })
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              assetId: asset.id,
+              pool: "blog",
+              status: "REMOVED",
+              version: 4,
+            }),
+            { status: 200 }
+          )
+        )
+
+      await expect(
+        deleteMediaAsset(asset.id, "admin-1", { purge: true })
+      ).rejects.toThrow("MEDIA_ASSET_VERSION_CONFLICT")
+
+      expect(tx.mediaAsset.updateMany).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          where: {
+            id: asset.id,
+            status: "DELETING",
+            remoteVersion: 3,
+            updatedAt: expect.any(Date),
+          },
+          data: expect.objectContaining({
+            status: "DELETED",
+            remoteVersion: 4,
+          }),
+        })
+      )
+    } finally {
+      process.env = originalEnv
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  it("defers DELETED tombstone and persists DELETE_FAILED when finalizeRemotePurgedAsset hits cleanup cap", async () => {
+    for (const initialStatus of ["DELETE_FAILED", "DELETED"] as const) {
+      resetMocks()
+      vi.mocked(prisma.article.findMany).mockResolvedValueOnce([
+        {
+          ...article,
+          version: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          content: `Body ![Hero](${asset.publicUrl})`,
+          cover: null,
+        },
+      ] as never)
+      tx.article.update.mockResolvedValueOnce({
+        ...article,
+        content: "Body",
+        cover: null,
+      })
+      vi.mocked(prisma.articleMediaReference.count).mockResolvedValueOnce(1)
+      tx.mediaAsset.updateMany.mockResolvedValueOnce({ count: 1 })
+
+      const cappedRes = await finalizeRemotePurgedAsset({
+        id: asset.id,
+        asset: {
+          ...asset,
+          status: initialStatus,
+          remoteVersion: 4,
+        } as never,
+        expectedVersion: 4,
+        claimTime: null,
+        editorUserId: "admin-1",
+        maxBatches: 1,
+        batchSize: 1,
+      })
+
+      expect(cappedRes).toEqual({
+        assetId: asset.id,
+        status: "DELETE_FAILED",
+        affectedArticleCount: 1,
+        pendingReferenceCleanup: true,
+      })
+      expect(tx.mediaAsset.updateMany).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          where: { id: asset.id },
+          data: { status: "DELETE_FAILED" },
+        })
+      )
     }
   })
 })

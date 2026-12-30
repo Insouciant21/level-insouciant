@@ -158,7 +158,7 @@ export async function writeDeletedTombstone(
     nextRemoteVersion?: number
     claimTime: Date | null
   }
-): Promise<void> {
+): Promise<number> {
   const now = new Date()
   const nextVersion = Math.max(
     input.asset.remoteVersion,
@@ -168,12 +168,13 @@ export async function writeDeletedTombstone(
     updateMany?: typeof tx.mediaAsset.updateMany
   }
   if (typeof txMedia.updateMany === "function") {
-    await txMedia.updateMany({
+    const res = await txMedia.updateMany({
       where: input.claimTime
         ? {
             id: input.id,
-            status: { in: ["DELETING", "DELETE_FAILED"] },
+            status: "DELETING",
             remoteVersion: input.expectedVersion,
+            updatedAt: input.claimTime,
           }
         : { id: input.id, status: { not: "DELETED" } },
       data: {
@@ -183,17 +184,19 @@ export async function writeDeletedTombstone(
         syncedAt: now,
       },
     })
-  } else {
-    await tx.mediaAsset.update({
-      where: { id: input.id },
-      data: {
-        status: "DELETED",
-        remoteVersion: nextVersion,
-        deletedAt: now,
-        syncedAt: now,
-      },
-    })
+    return res.count
   }
+
+  await tx.mediaAsset.update({
+    where: { id: input.id },
+    data: {
+      status: "DELETED",
+      remoteVersion: nextVersion,
+      deletedAt: now,
+      syncedAt: now,
+    },
+  })
+  return 1
 }
 
 export async function hasRemainingPendingReferences(
@@ -497,7 +500,7 @@ export async function finalizeRemotePurgedAsset(input: {
   batchSize?: number
 }): Promise<{
   assetId: string
-  status: "DELETED"
+  status: "DELETED" | "DELETE_FAILED"
   affectedArticleCount: number
   pendingReferenceCleanup?: boolean
 }> {
@@ -526,6 +529,39 @@ export async function finalizeRemotePurgedAsset(input: {
     batchSize: input.batchSize,
   })
 
+  if (cleanup.hasRemainingReferences) {
+    await prisma.$transaction(async (tx) => {
+      const txMedia = tx.mediaAsset as typeof tx.mediaAsset & {
+        updateMany?: typeof tx.mediaAsset.updateMany
+      }
+      if (typeof txMedia.updateMany === "function") {
+        await txMedia.updateMany({
+          where: claimTime
+            ? {
+                id,
+                status: "DELETING",
+                remoteVersion: expectedVersion,
+                updatedAt: claimTime,
+              }
+            : { id },
+          data: { status: "DELETE_FAILED" },
+        })
+      } else {
+        await tx.mediaAsset.update({
+          where: { id },
+          data: { status: "DELETE_FAILED" },
+        })
+      }
+    })
+
+    return {
+      assetId: id,
+      status: "DELETE_FAILED",
+      affectedArticleCount: cleanup.affectedArticleCount,
+      pendingReferenceCleanup: true,
+    }
+  }
+
   await prisma.$transaction(async (tx) => {
     await writeDeletedTombstone(tx, {
       id,
@@ -539,8 +575,5 @@ export async function finalizeRemotePurgedAsset(input: {
     assetId: id,
     status: "DELETED",
     affectedArticleCount: cleanup.affectedArticleCount,
-    ...(cleanup.hasRemainingReferences
-      ? { pendingReferenceCleanup: true }
-      : {}),
   }
 }
