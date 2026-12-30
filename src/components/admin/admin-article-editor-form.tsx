@@ -53,7 +53,14 @@ type AdminArticleEditorFormProps = {
     cover: string
     publishedAt: string
     content: string
+    seriesId?: string
+    seriesOrder?: string
   }
+  seriesOptions?: Array<{
+    id: string
+    slug: string
+    title: string
+  }>
   statusLabel: string
   lastEditedByName?: string | null
   historyHref?: string
@@ -66,6 +73,7 @@ function AdminArticleEditorForm({
   action,
   defaultIntent = "draft",
   values,
+  seriesOptions = [],
   statusLabel,
   lastEditedByName,
   historyHref,
@@ -561,6 +569,55 @@ function AdminArticleEditorForm({
                   onChange={(publishedAt) =>
                     setDraft((current) => ({ ...current, publishedAt }))
                   }
+                />
+              </div>
+            </div>
+
+            <div className="grid gap-5 lg:grid-cols-2">
+              <div className="grid gap-2">
+                <Label htmlFor="article-series" className="text-[#dce6d8]">
+                  所属专题（可选）
+                </Label>
+                <select
+                  id="article-series"
+                  name="seriesId"
+                  value={draft.seriesId ?? ""}
+                  onChange={(event) => {
+                    const nextSeriesId = event.target.value
+                    setDraft((current) => ({
+                      ...current,
+                      seriesId: nextSeriesId,
+                      seriesOrder: nextSeriesId ? (current.seriesOrder ?? "") : "",
+                    }))
+                  }}
+                  className="admin-input h-10 w-full rounded-md border border-white/15 bg-[#10130f] px-3 text-sm text-[#edf3e9]"
+                >
+                  <option value="">不归属任何专题</option>
+                  {seriesOptions.map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.title} ({item.slug})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="grid gap-2">
+                <Label htmlFor="article-series-order" className="text-[#dce6d8]">
+                  专题阅读顺序（可选，正整数）
+                </Label>
+                <Input
+                  id="article-series-order"
+                  type="number"
+                  name="seriesOrder"
+                  min={1}
+                  max={9999}
+                  disabled={!draft.seriesId}
+                  value={draft.seriesOrder ?? ""}
+                  onChange={handleFieldChange("seriesOrder")}
+                  placeholder={
+                    draft.seriesId ? "例如：1、2、3（留空按发布时间排序）" : "先选择所属专题"
+                  }
+                  className="admin-input disabled:opacity-50"
                 />
               </div>
             </div>

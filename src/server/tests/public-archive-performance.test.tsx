@@ -11,7 +11,10 @@ import HomePage from "@/views/index"
 import { getAllCategories, getArticlesByTag } from "@/lib/content"
 
 const findMany = vi.hoisted(() => vi.fn())
-vi.mock("@/lib/prisma", () => ({ prisma: { article: { findMany } } }))
+const seriesFindMany = vi.hoisted(() => vi.fn().mockResolvedValue([]))
+vi.mock("@/lib/prisma", () => ({
+  prisma: { article: { findMany }, series: { findMany: seriesFindMany } },
+}))
 vi.mock("@/lib/site-config", () => ({
   getSiteConfig: () => ({
     hero: { title: "Home" },
@@ -19,7 +22,11 @@ vi.mock("@/lib/site-config", () => ({
     email: "a@b.c",
   }),
 }))
-vi.mock("@/lib/seo", () => ({ absoluteUrl: (path: string) => path }))
+vi.mock("@/lib/seo", () => ({
+  absoluteUrl: (path: string) => path,
+  resolveArticleModifiedTime: (article: { date: string; updatedAt?: string }) =>
+    article.updatedAt ?? article.date,
+}))
 vi.mock("@/lib/hitokoto", () => ({ getHitokotoQuotes: () => [] }))
 
 const records = Array.from({ length: 15 }, (_, i) => ({
@@ -62,7 +69,7 @@ it("renders home SSR HTML with full totals and 6 articles without hydration prop
 it("reads summaries once for sitemap and uses the newest matching date", async () => {
   const routes = await sitemap()
   expect(findMany).toHaveBeenCalledTimes(1)
-  expect(routes).toHaveLength(5 + 15 + 16 + 2)
+  expect(routes).toHaveLength(6 + 15 + 16 + 2)
   expect(routes.find((r) => r.url === "/tags/shared")?.lastModified).toEqual(
     records[0].publishedAt
   )

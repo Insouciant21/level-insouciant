@@ -88,6 +88,23 @@ export function createPageMetadata(
   }
 }
 
+export function resolveArticleModifiedTime(
+  article: Pick<Article, "date" | "updatedAt">
+) {
+  if (!article.updatedAt) {
+    return article.date
+  }
+  const publishedMs = Date.parse(article.date)
+  const updatedMs = Date.parse(article.updatedAt)
+  if (Number.isNaN(updatedMs)) {
+    return article.date
+  }
+  if (!Number.isNaN(publishedMs) && updatedMs < publishedMs) {
+    return article.date
+  }
+  return article.updatedAt
+}
+
 export function createArticleMetadata(
   article: Article,
   config: SiteConfig = defaultSiteConfig
@@ -99,7 +116,7 @@ export function createArticleMetadata(
       path: `/articles/${article.slug}`,
       type: "article",
       publishedTime: article.date,
-      modifiedTime: article.date,
+      modifiedTime: resolveArticleModifiedTime(article),
       tags: article.tags,
       imagePath: `/articles/${article.slug}/opengraph-image`,
     },
@@ -140,7 +157,7 @@ export function createBlogPostingJsonLd(
     headline: article.title,
     description: article.desc,
     datePublished: article.date,
-    dateModified: article.date,
+    dateModified: resolveArticleModifiedTime(article),
     mainEntityOfPage: articleUrl,
     url: articleUrl,
     inLanguage: config.language,

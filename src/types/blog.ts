@@ -2,6 +2,7 @@ export type ArticleFrontmatter = {
   title: string
   desc: string
   date: string
+  updatedAt?: string
   tags: string[]
   category: string
   cover: string | null

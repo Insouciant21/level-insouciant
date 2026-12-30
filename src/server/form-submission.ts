@@ -46,6 +46,10 @@ export function getFormFallbackPath(
     case "renameTagAction":
     case "removeTagAction":
       return "/admin/tags"
+    case "createSeriesAction":
+    case "updateSeriesAction":
+    case "deleteSeriesAction":
+      return "/admin/series"
     case "updateSiteSettingsAction":
       return "/admin/settings"
     default:

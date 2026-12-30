@@ -23,6 +23,8 @@ export type ManagedArticleSummary = ArticleSummary & {
   createdAt: string
   updatedAt: string
   legacySourcePath: string | null
+  seriesId: string | null
+  seriesOrder: number | null
 }
 
 export type ManagedArticleDetail = ManagedArticleSummary & {
@@ -70,6 +72,8 @@ const managedArticleSummarySelect = {
   createdAt: true,
   updatedAt: true,
   legacySourcePath: true,
+  seriesId: true,
+  seriesOrder: true,
 } satisfies Prisma.ArticleSelect
 
 const managedArticleTagSelect = {
@@ -142,6 +146,8 @@ function toManagedArticleSummary(
     createdAt: record.createdAt.toISOString(),
     updatedAt: record.updatedAt.toISOString(),
     legacySourcePath: record.legacySourcePath,
+    seriesId: record.seriesId,
+    seriesOrder: record.seriesOrder,
   }
 }
 
@@ -216,6 +222,18 @@ function normalizeArticleInput(
     throw new Error("INVALID_ARTICLE_INPUT")
   }
 
+  const hasSeriesUpdate = normalized.seriesId !== undefined
+  const normalizedSeriesId =
+    normalized.seriesId === undefined
+      ? undefined
+      : normalized.seriesId || null
+  const normalizedSeriesOrder =
+    normalizedSeriesId === undefined
+      ? undefined
+      : normalizedSeriesId
+        ? (normalized.seriesOrder ?? null)
+        : null
+
   return {
     title: normalized.title,
     desc: normalized.desc,
@@ -227,6 +245,12 @@ function normalizeArticleInput(
     draft: normalized.draft,
     slug: normalized.slug,
     publishedAt: new Date(normalized.publishedAt),
+    ...(hasSeriesUpdate
+      ? {
+          seriesId: normalizedSeriesId,
+          seriesOrder: normalizedSeriesOrder,
+        }
+      : {}),
   }
 }
 
@@ -271,6 +295,16 @@ export async function createManagedArticle(
     throw new Error("ARTICLE_SLUG_TAKEN")
   }
 
+  if (normalized.seriesId) {
+    const series = await prisma.series.findUnique({
+      where: { id: normalized.seriesId },
+      select: { id: true },
+    })
+    if (!series) {
+      throw new Error("SERIES_NOT_FOUND")
+    }
+  }
+
   const precomputedRefs = collectArticleMediaUrlReferencesDetailed(
     normalized.content,
     normalized.cover
@@ -291,6 +325,12 @@ export async function createManagedArticle(
         publishedAt: normalized.publishedAt,
         lastEditedByUserId: editorUserId,
         mediaReferencesIncomplete: precomputedRefs.parseFailed,
+        ...(normalized.seriesId !== undefined
+          ? {
+              seriesId: normalized.seriesId,
+              seriesOrder: normalized.seriesOrder ?? null,
+            }
+          : {}),
       },
     })
 
@@ -320,6 +360,16 @@ export async function updateManagedArticle(
     throw new Error("ARTICLE_NOT_FOUND")
   }
 
+  if (normalized.seriesId) {
+    const series = await prisma.series.findUnique({
+      where: { id: normalized.seriesId },
+      select: { id: true },
+    })
+    if (!series) {
+      throw new Error("SERIES_NOT_FOUND")
+    }
+  }
+
   // Only skip invalidation if the write itself verifies the previous draft state.
   const draftOnly = existing.draft && normalized.draft
   const precomputedRefs = collectArticleMediaUrlReferencesDetailed(
@@ -345,6 +395,12 @@ export async function updateManagedArticle(
           publishedAt: normalized.publishedAt,
           lastEditedByUserId: editorUserId,
           mediaReferencesIncomplete: precomputedRefs.parseFailed,
+          ...(normalized.seriesId !== undefined
+            ? {
+                seriesId: normalized.seriesId,
+                seriesOrder: normalized.seriesOrder ?? null,
+              }
+            : {}),
         },
       })
       .catch((error: unknown) => {

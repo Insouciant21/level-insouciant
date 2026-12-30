@@ -26,6 +26,9 @@ export const approveCommentAction = toFormEndpointUrl("approveCommentAction")
 export const deleteCommentAction = toFormEndpointUrl("deleteCommentAction")
 export const renameTagAction = toFormEndpointUrl("renameTagAction")
 export const removeTagAction = toFormEndpointUrl("removeTagAction")
+export const createSeriesAction = toFormEndpointUrl("createSeriesAction")
+export const updateSeriesAction = toFormEndpointUrl("updateSeriesAction")
+export const deleteSeriesAction = toFormEndpointUrl("deleteSeriesAction")
 export const updateSiteSettingsAction = toFormEndpointUrl(
   "updateSiteSettingsAction"
 )

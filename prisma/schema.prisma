@@ -66,6 +66,19 @@ model AgentToken {
   @@index([ownerId, createdAt])
 }
 
+model Series {
+  id        String    @id @default(cuid())
+  slug      String    @unique
+  title     String
+  desc      String    @default("")
+  cover     String?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  articles  Article[]
+
+  @@index([updatedAt])
+}
+
 model Article {
   id                 String            @id @default(cuid())
   version            String            @default(dbgenerated("gen_random_uuid()")) @db.Uuid
@@ -82,9 +95,12 @@ model Article {
   publishedAt        DateTime
   legacySourcePath   String?
   lastEditedByUserId String?
+  seriesId           String?
+  seriesOrder        Int?
   createdAt          DateTime          @default(now())
   updatedAt          DateTime          @updatedAt
   lastEditedBy       User?                   @relation("ArticleLastEditedBy", fields: [lastEditedByUserId], references: [id], onDelete: SetNull)
+  series             Series?                 @relation(fields: [seriesId], references: [id], onDelete: SetNull)
   mediaReferencesIncomplete Boolean          @default(false)
   revisions          ArticleRevision[]
   mediaReferences    ArticleMediaReference[]
@@ -92,6 +108,7 @@ model Article {
 
   @@index([draft, publishedAt])
   @@index([category, publishedAt])
+  @@index([seriesId, seriesOrder])
 }
 
 model ArticleRevision {

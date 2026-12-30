@@ -2,6 +2,7 @@ import type { Metadata } from "@/types/seo"
 import { notFound } from "@/server/request-context"
 import { getManagedArticleBySlug } from "@/lib/content-admin"
 import { createPageMetadata } from "@/lib/seo"
+import { getManagedSeriesOptions } from "@/lib/series"
 import { getSiteConfig } from "@/lib/site-config"
 type AdminEditArticlePageProps = {
   params: {
@@ -18,13 +19,16 @@ export async function load({
   searchParams,
 }: AdminEditArticlePageProps) {
   const { slug } = params
-  const article = await getManagedArticleBySlug(slug)
+  const [article, seriesOptions] = await Promise.all([
+    getManagedArticleBySlug(slug),
+    getManagedSeriesOptions(),
+  ])
 
   if (!article) {
     notFound()
   }
 
-  return { slug, query: searchParams, article }
+  return { slug, query: searchParams, article, seriesOptions }
 }
 export async function generateMetadata(): Promise<Metadata> {
   const siteConfig = await getSiteConfig()

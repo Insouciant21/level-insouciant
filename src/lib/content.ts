@@ -11,6 +11,7 @@ const articleSummarySelect = {
   title: true,
   desc: true,
   publishedAt: true,
+  updatedAt: true,
   tags: true,
   category: true,
   cover: true,
@@ -36,6 +37,7 @@ function toArticleSummary(record: ArticleSummaryRecord): ArticleSummary {
     title: record.title,
     desc: record.desc,
     date: record.publishedAt.toISOString(),
+    updatedAt: record.updatedAt?.toISOString() ?? record.publishedAt.toISOString(),
     tags: record.tags,
     category: record.category,
     cover: record.cover,
@@ -52,7 +54,7 @@ function toArticle(record: ArticleDetailRecord): Article {
 }
 
 const summaryColumns = Prisma.sql`
-  "archiveNumber", "slug", "title", "desc", "category", "tags", "cover", "draft", "publishedAt"
+  "archiveNumber", "slug", "title", "desc", "category", "tags", "cover", "draft", "publishedAt", "updatedAt"
 `
 
 const articleOrder = [

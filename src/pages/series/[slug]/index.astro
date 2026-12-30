@@ -1,0 +1,15 @@
+---
+import BaseLayout from "@/layouts/BaseLayout.astro"
+import Page from "@/views/series-slug-index"
+import { load, generateMetadata } from "@/server/pages/series-slug-index"
+
+const input = {
+  params: { slug: Astro.params.slug ?? "" },
+}
+const data = await load(input)
+const metadata = await generateMetadata(input)
+---
+
+<BaseLayout metadata={metadata} protectedAdmin={false}>
+  <Page {...data} />
+</BaseLayout>

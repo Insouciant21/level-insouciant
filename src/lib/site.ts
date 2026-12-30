@@ -89,6 +89,7 @@ export const defaultSiteConfig: SiteConfig = {
   nav: [
     { href: "/", label: "首页" },
     { href: "/articles", label: "档案" },
+    { href: "/series", label: "专题" },
     { href: "/search", label: "搜索" },
     { href: "/tags", label: "标签" },
     { href: "/categories", label: "分类" },
