@@ -5,6 +5,7 @@ import {
   History,
   ImagePlus,
   LoaderCircle,
+  RotateCcw,
   Save,
   Send,
   Trash2,
@@ -24,6 +25,15 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Textarea } from "@/components/ui/textarea"
 import { uploadMediaFile } from "@/components/admin/media/media-api"
+import {
+  areArticleDraftsEqual,
+  clearLocalArticleDraft,
+  formatAutosaveTime,
+  getEditorDraftStorageKey,
+  readLocalArticleDraft,
+  writeLocalArticleDraft,
+  type StoredArticleDraft,
+} from "@/lib/article-editor-autosave"
 import { canUseVisualEditor } from "@/lib/mdx-editor/visual-support"
 import { hasMissingImageAlt } from "@/lib/media/references"
 import { FORM_ERROR_MESSAGES } from "@/lib/form-error-messages"
@@ -32,6 +42,7 @@ import { cn } from "@/lib/utils"
 type AdminArticleEditorFormProps = {
   mode: "create" | "edit"
   action: string
+  defaultIntent?: "draft" | "publish"
   values: {
     slug: string
     title: string
@@ -52,6 +63,7 @@ type AdminArticleEditorFormProps = {
 function AdminArticleEditorForm({
   mode,
   action,
+  defaultIntent = "draft",
   values,
   statusLabel,
   lastEditedByName,
@@ -67,7 +79,105 @@ function AdminArticleEditorForm({
   const [activeEditorView, setActiveEditorView] = React.useState<
     "visual" | "source"
   >(() => (canUseVisualEditor(values.content) ? "visual" : "source"))
+  const [recoveredDraft, setRecoveredDraft] =
+    React.useState<StoredArticleDraft | null>(null)
+  const [autosavedAt, setAutosavedAt] = React.useState<string | null>(null)
+  const formRef = React.useRef<HTMLFormElement | null>(null)
+  const draftSubmitRef = React.useRef<HTMLButtonElement | null>(null)
+  const publishSubmitRef = React.useRef<HTMLButtonElement | null>(null)
+  const submittedRef = React.useRef(false)
+  const hasEditedRef = React.useRef(false)
+
+  const storageKey = React.useMemo(
+    () => getEditorDraftStorageKey(mode, values.slug),
+    [mode, values.slug]
+  )
+  const isDirty = React.useMemo(
+    () => !areArticleDraftsEqual(draft, values),
+    [draft, values]
+  )
   const visualEditorAvailable = canUseVisualEditor(draft.content)
+
+  const initialValuesRef = React.useRef(values)
+  initialValuesRef.current = values
+
+  // Detect recoverable local draft once per article key on mount
+  React.useEffect(() => {
+    hasEditedRef.current = false
+    const stored = readLocalArticleDraft(storageKey, initialValuesRef.current)
+    setRecoveredDraft(stored)
+  }, [storageKey])
+
+  // Debounced localStorage autosave whenever draft differs from server values
+  React.useEffect(() => {
+    if (submittedRef.current) return
+    if (!isDirty) {
+      if (hasEditedRef.current && !recoveredDraft) {
+        clearLocalArticleDraft(storageKey)
+      }
+      setAutosavedAt(null)
+      return
+    }
+    hasEditedRef.current = true
+    const timer = window.setTimeout(() => {
+      if (submittedRef.current) return
+      const stored = writeLocalArticleDraft(storageKey, draft, values)
+      if (stored) {
+        setAutosavedAt(stored.savedAt)
+        setRecoveredDraft(null)
+      }
+    }, 800)
+    return () => window.clearTimeout(timer)
+  }, [draft, isDirty, recoveredDraft, storageKey, values])
+
+  // Warn before unloading tab/window when there are unsaved changes
+  React.useEffect(() => {
+    if (!isDirty) return
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (submittedRef.current) return
+      event.preventDefault()
+    }
+    window.addEventListener("beforeunload", handleBeforeUnload)
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload)
+  }, [isDirty])
+
+  // Ctrl/Cmd + S shortcut triggers the article's default save intent
+  React.useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (
+        !(event.ctrlKey || event.metaKey) ||
+        event.altKey ||
+        event.key.toLowerCase() !== "s"
+      ) {
+        return
+      }
+      event.preventDefault()
+      const form = formRef.current
+      if (!form) return
+      const submitter =
+        defaultIntent === "publish"
+          ? publishSubmitRef.current
+          : draftSubmitRef.current
+      if (typeof form.requestSubmit === "function") {
+        form.requestSubmit(submitter ?? undefined)
+      } else {
+        submitter?.click()
+      }
+    }
+    window.addEventListener("keydown", handleKeyDown)
+    return () => window.removeEventListener("keydown", handleKeyDown)
+  }, [defaultIntent])
+
+  function handleFormCommitted() {
+    submittedRef.current = true
+    clearLocalArticleDraft(storageKey)
+    setRecoveredDraft(null)
+    setAutosavedAt(null)
+  }
+
+  function handleNativeSubmit() {
+    submittedRef.current = true
+  }
 
   function handleFieldChange(field: keyof typeof values) {
     return (
@@ -164,11 +274,57 @@ function AdminArticleEditorForm({
           </div>
         </div>
         {message ? <p className="admin-copy">{message}</p> : null}
+        {recoveredDraft ? (
+          <div
+            role="status"
+            className="flex flex-wrap items-center justify-between gap-3 border border-[var(--safety-exit-green)]/35 bg-[var(--safety-exit-green)]/10 px-4 py-3 text-sm text-[#edf3e9]"
+          >
+            <div className="min-w-0">
+              <p className="font-medium">
+                发现未提交的本地暂存草稿（{formatAutosaveTime(recoveredDraft.savedAt)}）
+              </p>
+              <p className="mt-0.5 text-xs text-[#9aa79a]">
+                可一键恢复上次未保存的编辑内容，或丢弃以保留服务端当前版本。
+              </p>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  clearLocalArticleDraft(storageKey)
+                  setRecoveredDraft(null)
+                }}
+              >
+                丢弃
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => {
+                  setDraft(recoveredDraft.values)
+                  if (!canUseVisualEditor(recoveredDraft.values.content)) {
+                    setActiveEditorView("source")
+                  }
+                  setAutosavedAt(recoveredDraft.savedAt)
+                  setRecoveredDraft(null)
+                }}
+              >
+                <RotateCcw className="size-3.5" aria-hidden="true" />
+                恢复本地草稿
+              </Button>
+            </div>
+          </div>
+        ) : null}
       </div>
 
       <EnhancedActionForm
+        formRef={formRef}
         action={action}
         validate={validateArticleForm}
+        onSuccess={handleFormCommitted}
+        onNativeSubmit={handleNativeSubmit}
         errorClassName="mt-4 border-t border-[var(--admin-danger)]/20 pt-4 text-sm text-[var(--admin-danger)]"
       >
         <section
@@ -497,9 +653,17 @@ function AdminArticleEditorForm({
               </section>
             ) : null}
 
-            <div className="flex flex-wrap items-center justify-end gap-3 border-t border-white/10 pt-5">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-5">
+              <p className="text-xs text-[#748073]">
+                {autosavedAt
+                  ? `已自动暂存到本地（${formatAutosaveTime(autosavedAt)}）· 按 Ctrl/⌘+S 快速保存`
+                  : isDirty
+                    ? "有未保存更改 · 即将自动暂存到本地（Ctrl/⌘+S 快速保存）"
+                    : "按 Ctrl/⌘+S 快速保存"}
+              </p>
               <div className="flex flex-wrap gap-3">
                 <EnhancedSubmitButton
+                  ref={draftSubmitRef}
                   type="submit"
                   name="intent"
                   value="draft"
@@ -510,6 +674,7 @@ function AdminArticleEditorForm({
                   保存草稿
                 </EnhancedSubmitButton>
                 <EnhancedSubmitButton
+                  ref={publishSubmitRef}
                   type="submit"
                   name="intent"
                   value="publish"

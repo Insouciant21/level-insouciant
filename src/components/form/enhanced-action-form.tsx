@@ -21,6 +21,9 @@ type EnhancedActionFormProps = {
   children: React.ReactNode
   validate?: (formData: FormData) => string | null
   errorClassName?: string
+  formRef?: React.Ref<HTMLFormElement>
+  onSuccess?: () => void
+  onNativeSubmit?: () => void
   /** Test / override hook; defaults to a full-document navigation. */
   navigate?: (url: string) => void
 }
@@ -42,6 +45,9 @@ export function EnhancedActionForm({
   children,
   validate,
   errorClassName,
+  formRef,
+  onSuccess,
+  onNativeSubmit,
   navigate = defaultNavigate,
 }: EnhancedActionFormProps) {
   const [pending, setPending] = React.useState(false)
@@ -52,6 +58,7 @@ export function EnhancedActionForm({
   async function handleSubmit(event: React.SubmitEvent<HTMLFormElement>) {
     if (!enhanced) {
       // Unknown action mapping: fall back to native form submission.
+      onNativeSubmit?.()
       return
     }
     event.preventDefault()
@@ -81,6 +88,8 @@ export function EnhancedActionForm({
         return
       }
 
+      onSuccess?.()
+
       const redirectTo = result.data?.redirectTo
       if (typeof redirectTo === "string" && redirectTo) {
         navigate(safeRedirect(redirectTo))
@@ -100,6 +109,7 @@ export function EnhancedActionForm({
   return (
     <EnhancedActionFormContext.Provider value={{ pending }}>
       <form
+        ref={formRef}
         method="post"
         data-astro-reload=""
         action={action}

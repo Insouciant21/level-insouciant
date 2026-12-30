@@ -168,6 +168,7 @@ async function renderSource(source: string, key: string) {
     src,
     loading,
     fetchPriority,
+    className,
     ...props
   }: ComponentPropsWithoutRef<"img">) {
     const defer = !firstImage && fetchPriority !== "high"
@@ -178,6 +179,9 @@ async function renderSource(source: string, key: string) {
       <img
         {...props}
         src={resolvedSrc}
+        data-lightbox-image=""
+        data-lightbox-src={typeof src === "string" ? src : undefined}
+        className={cn("cursor-zoom-in", className)}
         fetchPriority={fetchPriority}
         loading={loading ?? (defer ? "lazy" : undefined)}
       />

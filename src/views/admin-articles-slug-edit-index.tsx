@@ -43,6 +43,7 @@ function View({ query, article }: Awaited<ReturnType<typeof load>>) {
     <AdminArticleEditorForm
       mode="edit"
       action={updateArticleAction}
+      defaultIntent={article.draft ? "draft" : "publish"}
       values={{
         slug: article.slug,
         title: article.title,
