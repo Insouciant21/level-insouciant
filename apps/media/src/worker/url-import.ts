@@ -202,6 +202,7 @@ async function readBoundedImageResponse(
 export async function importImageFromUrl(
   env: Env,
   input: {
+    pool: string
     url: string
     displayName?: string
     createdBy: string
@@ -301,6 +302,7 @@ export async function importImageFromUrl(
     const filename = deriveImportFilename(currentUrl, mimeType)
 
     return await saveBufferedImageWithSession(env, {
+      pool: input.pool,
       filename,
       displayName: input.displayName?.trim() || undefined,
       mimeType,

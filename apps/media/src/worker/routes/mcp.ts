@@ -4,9 +4,9 @@ import type { MediaAssetDto, MediaScope } from "@level-insouciant/media-client"
 import {
   canReadUploadSession,
   createUploadSessionInDb,
-  getAssetFromDb,
+  getPoolAssetFromDb,
   isPlainObject,
-  listAssetsFromDb,
+  listPoolAssetsFromDb,
   MediaAppError,
   redactCrossOwnerAsset,
   renameAssetInDb,
@@ -19,12 +19,7 @@ import {
   type AppVariables,
   type TokenPrincipal,
 } from "../auth"
-import {
-  toAssetDto,
-  toUploadSessionDto,
-  type AssetRow,
-  type UploadSessionRow,
-} from "../db"
+import { toUploadSessionDto, type UploadSessionRow } from "../db"
 import { getAllowedOrigins, type Env } from "../env"
 import { readBoundedBody } from "../http-utils"
 import { importImageFromUrl } from "../url-import"
@@ -356,7 +351,8 @@ async function runTool(
   switch (name) {
     case "list_assets": {
       requireToolScope(principal, "assets:read")
-      return listAssetsFromDb(env, {
+      return listPoolAssetsFromDb(env, {
+        pool: principal.pool,
         query: typeof args.query === "string" ? args.query : undefined,
         status: typeof args.status === "string" ? args.status : undefined,
         mimeType:
@@ -371,12 +367,13 @@ async function runTool(
       requireToolScope(principal, "assets:read")
       const id = typeof args.id === "string" ? args.id.trim() : ""
       if (!id) throw new MediaAppError("MEDIA_ASSET_NOT_FOUND", 404)
-      return getAssetFromDb(env, id)
+      return getPoolAssetFromDb(env, principal.pool, id)
     }
 
     case "create_upload": {
       requireToolScope(principal, "uploads:delegate", "assets:upload")
       const { session } = await createUploadSessionInDb(env, {
+        pool: principal.pool,
         filename: typeof args.filename === "string" ? args.filename : "",
         displayName:
           typeof args.displayName === "string" ? args.displayName : undefined,
@@ -416,16 +413,15 @@ async function runTool(
 
       let asset: MediaAssetDto | null = null
       if (row.status === "COMPLETED") {
-        const assetRow = await env.DB.prepare(
-          `SELECT * FROM assets WHERE id = ?`
-        )
-          .bind(row.asset_id)
-          .first<AssetRow>()
-        if (assetRow) {
-          const fullDto = toAssetDto(assetRow)
+        try {
+          const fullDto = await getPoolAssetFromDb(env, row.pool, row.asset_id)
           asset = principal.scopes.has("assets:read")
             ? fullDto
             : redactCrossOwnerAsset(fullDto, row)
+        } catch (error) {
+          if (!(error instanceof MediaAppError && error.status === 404)) {
+            throw error
+          }
         }
       }
       return toUploadSessionDto(row, originUrl, { asset })
@@ -444,6 +440,7 @@ async function runTool(
 
       const bytes = decodeBoundedBase64(base64)
       const { asset, deduplicated } = await saveBufferedImageWithSession(env, {
+        pool: principal.pool,
         filename,
         displayName:
           typeof args.displayName === "string" ? args.displayName : undefined,
@@ -466,6 +463,7 @@ async function runTool(
       const url = typeof args.url === "string" ? args.url.trim() : ""
       if (!url) throw new MediaAppError("INVALID_IMPORT_URL", 400)
       const { asset, deduplicated } = await importImageFromUrl(env, {
+        pool: principal.pool,
         url,
         displayName:
           typeof args.displayName === "string" ? args.displayName : undefined,
@@ -484,19 +482,19 @@ async function runTool(
       const id = typeof args.id === "string" ? args.id.trim() : ""
       const displayName =
         typeof args.displayName === "string" ? args.displayName : ""
-      return renameAssetInDb(env, id, displayName)
+      return renameAssetInDb(env, principal.pool, id, displayName)
     }
 
     case "trash_asset": {
       requireToolScope(principal, "assets:trash")
       const id = typeof args.id === "string" ? args.id.trim() : ""
-      return trashAssetInDb(env, id)
+      return trashAssetInDb(env, principal.pool, id)
     }
 
     case "restore_asset": {
       requireToolScope(principal, "assets:restore")
       const id = typeof args.id === "string" ? args.id.trim() : ""
-      return restoreAssetInDb(env, id)
+      return restoreAssetInDb(env, principal.pool, id)
     }
 
     default:

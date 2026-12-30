@@ -8,6 +8,7 @@ export function createChangesRoutes() {
   const router = new Hono<{ Bindings: Env; Variables: AppVariables }>()
 
   router.get("/api/v1/changes", requireAnyScope("changes:read"), async (c) => {
+    const principal = c.get("principal")!
     const afterRaw = Number(c.req.query("after") ?? "0")
     const afterSeq =
       Number.isFinite(afterRaw) && afterRaw >= 0 ? Math.floor(afterRaw) : 0
@@ -17,13 +18,13 @@ export function createChangesRoutes() {
       : 100
 
     const { results } = await c.env.DB.prepare(
-      `SELECT seq, asset_id, asset_version, event_type, payload, created_at
+      `SELECT seq, pool, asset_id, asset_version, event_type, payload, created_at
        FROM asset_events
-       WHERE seq > ?
+       WHERE pool = ? AND seq > ?
        ORDER BY seq ASC
        LIMIT ?`
     )
-      .bind(afterSeq, limit + 1)
+      .bind(principal.pool, afterSeq, limit + 1)
       .all<AssetEventRow>()
 
     const hasMore = results.length > limit

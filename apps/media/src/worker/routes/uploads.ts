@@ -10,6 +10,7 @@ import {
   canReadUploadSession,
   commitUploadedAssetAtomically,
   createUploadSessionInDb,
+  getPoolAssetFromDb,
   isPlainObject,
   MediaAppError,
   redactCrossOwnerAsset,
@@ -20,12 +21,7 @@ import {
   type AppVariables,
 } from "../auth"
 import { sha256Hex } from "../crypto"
-import {
-  toAssetDto,
-  toUploadSessionDto,
-  type AssetRow,
-  type UploadSessionRow,
-} from "../db"
+import { toUploadSessionDto, type UploadSessionRow } from "../db"
 import { getAllowedOrigins, getCacheControl, type Env } from "../env"
 import { streamValidatedImageToR2, UploadStreamError } from "../upload-stream"
 
@@ -63,6 +59,21 @@ function extractUploadToken(request: Request): string | null {
   return null
 }
 
+async function getCompletedSessionAssetOrNull(
+  env: Env,
+  pool: string,
+  assetId: string
+): Promise<MediaAssetDto | null> {
+  try {
+    return await getPoolAssetFromDb(env, pool, assetId)
+  } catch (error) {
+    if (error instanceof MediaAppError && error.status === 404) {
+      return null
+    }
+    throw error
+  }
+}
+
 export function createUploadRoutes() {
   const router = new Hono<{ Bindings: Env; Variables: AppVariables }>()
 
@@ -91,6 +102,7 @@ export function createUploadRoutes() {
       try {
         const rotateToken = c.req.header("X-Rotate-Upload-Token") === "1"
         const { session, created } = await createUploadSessionInDb(c.env, {
+          pool: principal.pool,
           filename: typeof rawBody.filename === "string" ? rawBody.filename : "",
           displayName:
             typeof rawBody.displayName === "string"
@@ -169,13 +181,12 @@ export function createUploadRoutes() {
 
     let asset: MediaAssetDto | null = null
     if (session.status === "COMPLETED") {
-      const assetRow = await c.env.DB.prepare(
-        `SELECT * FROM assets WHERE id = ?`
+      const fullDto = await getCompletedSessionAssetOrNull(
+        c.env,
+        session.pool,
+        session.asset_id
       )
-        .bind(session.asset_id)
-        .first<AssetRow>()
-      if (assetRow) {
-        const fullDto = toAssetDto(assetRow)
+      if (fullDto) {
         const canReadAll = Boolean(apiPrincipal?.scopes.has("assets:read"))
         asset = canReadAll
           ? fullDto
@@ -232,7 +243,6 @@ export function createUploadRoutes() {
       now.getTime() + ACTIVE_UPLOAD_LEASE_MS
     ).toISOString()
 
-    // Bind token_digest and grant an active upload lease separate from start expiry.
     const claim = await c.env.DB.prepare(
       `UPDATE upload_sessions
        SET status = 'UPLOADING', lease_expires_at = ?, updated_at = ?
@@ -290,7 +300,9 @@ export function createUploadRoutes() {
       if (cleanupOnly) {
         const nowErr = new Date()
         const nowErrIso = nowErr.toISOString()
-        const backoffIso = new Date(nowErr.getTime() + 2 * 60 * 1000).toISOString()
+        const backoffIso = new Date(
+          nowErr.getTime() + 2 * 60 * 1000
+        ).toISOString()
         await c.env.DB.prepare(
           `UPDATE upload_sessions
            SET status = 'CLEANUP_PENDING', error_code = ?, lease_expires_at = ?, updated_at = ?
@@ -305,8 +317,6 @@ export function createUploadRoutes() {
         const recheckLeaseIso = new Date(
           nowErr.getTime() + 2 * 60 * 1000
         ).toISOString()
-        // Preserve a 2-minute recheck grace window; if cron already marked FAILED while PUT was in flight,
-        // promote to CLEANUP_PENDING so late-landing R2 objects cannot orphan.
         const updated = await c.env.DB.prepare(
           `UPDATE upload_sessions
            SET error_code = ?, lease_expires_at = ?, updated_at = ?
@@ -348,6 +358,7 @@ export function createUploadRoutes() {
     )
     const asset: MediaAssetDto = {
       id: session.asset_id,
+      pool: session.pool,
       displayName: session.display_name,
       objectKey: session.object_key,
       publicUrl,
@@ -370,12 +381,12 @@ export function createUploadRoutes() {
     try {
       const commit = await commitUploadedAssetAtomically(c.env, {
         sessionId: session.id,
+        pool: session.pool,
         tempObjectKey: session.object_key,
         asset,
         sha256: uploadResult.sha256,
         expectedSha256: session.expected_sha256,
         searchText,
-        canReadAllAssets: session.allow_cross_owner_dedup === 1,
         completedAt,
       })
 
@@ -395,8 +406,6 @@ export function createUploadRoutes() {
       }
 
       if (commit.outcome === "deduplicated") {
-        // PUT only authenticates the short-lived uploadToken (not an assets:read Bearer token),
-        // so redact cross-owner metadata (owner email, original filename, display name).
         const safeDto = redactCrossOwnerAsset(commit.asset, session)
         return c.json(
           {
@@ -408,7 +417,6 @@ export function createUploadRoutes() {
         )
       }
 
-      // Session transitioned concurrently (e.g., cron recovered or timed it out).
       const latestSession = await c.env.DB.prepare(
         `SELECT status, asset_id, deduplicated FROM upload_sessions WHERE id = ?`
       )
@@ -416,13 +424,13 @@ export function createUploadRoutes() {
         .first<{ status: string; asset_id: string; deduplicated?: number }>()
 
       if (latestSession?.status === "COMPLETED") {
-        const committed = await c.env.DB.prepare(
-          `SELECT * FROM assets WHERE id = ?`
+        const committed = await getCompletedSessionAssetOrNull(
+          c.env,
+          session.pool,
+          latestSession.asset_id
         )
-          .bind(latestSession.asset_id)
-          .first<AssetRow>()
         if (committed) {
-          const safeDto = redactCrossOwnerAsset(toAssetDto(committed), session)
+          const safeDto = redactCrossOwnerAsset(committed, session)
           const wasDedup = latestSession.deduplicated === 1
           return c.json(
             {
@@ -435,7 +443,6 @@ export function createUploadRoutes() {
         }
       }
 
-      // Session was marked FAILED before PUT finished: clean up R2 object or schedule CLEANUP_PENDING.
       let deleteOk = true
       try {
         await c.env.BUCKET.delete(session.object_key)
@@ -459,16 +466,13 @@ export function createUploadRoutes() {
           .bind(session.id)
           .first<{ status: string; asset_id: string; deduplicated?: number }>()
         if (latestSession?.status === "COMPLETED") {
-          const committed = await c.env.DB.prepare(
-            `SELECT * FROM assets WHERE id = ?`
+          const committed = await getCompletedSessionAssetOrNull(
+            c.env,
+            session.pool,
+            latestSession.asset_id
           )
-            .bind(latestSession.asset_id)
-            .first<AssetRow>()
           if (committed) {
-            const safeDto = redactCrossOwnerAsset(
-              toAssetDto(committed),
-              session
-            )
+            const safeDto = redactCrossOwnerAsset(committed, session)
             const wasDedup = latestSession.deduplicated === 1
             return c.json(
               {

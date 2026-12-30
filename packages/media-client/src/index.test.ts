@@ -222,5 +222,26 @@ describe("media service client", () => {
       status: "DELETED",
       cachePurged: true,
     })
+
+    // Runtime validation of unlinkAsset responses
+    mockFetch.mockResolvedValueOnce(Response.json({}, { status: 200 }))
+    await expect(client.unlinkAsset("a1", 2)).rejects.toMatchObject({
+      name: "MediaServiceError",
+      code: "MEDIA_SERVICE_UNAVAILABLE",
+      status: 502,
+    } satisfies Partial<MediaServiceError>)
+
+    mockFetch.mockResolvedValueOnce(
+      Response.json(
+        { assetId: "a1", pool: "blog", status: "REMOVED", version: 3 },
+        { status: 200 }
+      )
+    )
+    await expect(client.unlinkAsset("a1", 2)).resolves.toEqual({
+      assetId: "a1",
+      pool: "blog",
+      status: "REMOVED",
+      version: 3,
+    })
   })
 })

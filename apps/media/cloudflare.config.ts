@@ -27,7 +27,8 @@ export default defineConfig(({ mode }) => {
             name: "level-insouciant-media-local",
           }),
           PUBLIC_BASE_URL: bindings.text("http://127.0.0.1:8787/local-r2"),
-          PURGE_POLICY: bindings.text("standalone"),
+          GC_ENABLED: bindings.text("true"),
+          GC_GRACE_SECONDS: bindings.text("300"),
           ALLOWED_ORIGINS: bindings.text(
             "http://127.0.0.1:4321,http://localhost:4321,http://127.0.0.1:5173,http://localhost:5173,http://127.0.0.1:8787,http://localhost:8787"
           ),
@@ -59,7 +60,8 @@ export default defineConfig(({ mode }) => {
             name: "level-insouciant-media-staging",
           }),
           PUBLIC_BASE_URL: bindings.text("https://pic-staging.moeblue.top"),
-          PURGE_POLICY: bindings.text("standalone"),
+          GC_ENABLED: bindings.text("true"),
+          GC_GRACE_SECONDS: bindings.text("300"),
           ALLOWED_ORIGINS: bindings.text(
             "http://localhost:4321,http://127.0.0.1:4321"
           ),
@@ -93,7 +95,8 @@ export default defineConfig(({ mode }) => {
         }),
         PUBLIC_BASE_URL: bindings.text("https://pic.moeblue.top"),
         IMAGE_TRANSFORMS_ENABLED: bindings.text("true"),
-        PURGE_POLICY: bindings.text("protected"),
+        GC_ENABLED: bindings.text("true"),
+        GC_GRACE_SECONDS: bindings.text("300"),
         ALLOWED_ORIGINS: bindings.text(
           "https://blog.moeblue.top,https://media.moeblue.top"
         ),

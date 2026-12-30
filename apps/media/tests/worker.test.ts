@@ -60,20 +60,26 @@ function makeJpegBytes(size = 128): Uint8Array {
 async function seedToken(
   name: string,
   scopes: readonly string[],
-  options?: { expiresAt?: string | null; revokedAt?: string | null }
+  options?: {
+    pool?: string
+    expiresAt?: string | null
+    revokedAt?: string | null
+  }
 ): Promise<{ id: string; secret: string }> {
   const id = crypto.randomUUID()
   const { secret, displayPrefix } = generateToken("im")
   const digest = await sha256Hex(secret)
+  const pool = options?.pool ?? "default"
   await env.DB.prepare(
-    `INSERT INTO api_tokens (id, name, prefix, digest, scopes, expires_at, revoked_at, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO api_tokens (id, name, prefix, digest, pool, scopes, expires_at, revoked_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       id,
       name,
       displayPrefix,
       digest,
+      pool,
       scopes.join(","),
       options?.expiresAt ?? null,
       options?.revokedAt ?? null,
@@ -88,8 +94,12 @@ async function clearDatabase() {
     env.DB.prepare("DELETE FROM cdn_purge_queue"),
     env.DB.prepare("DELETE FROM asset_events"),
     env.DB.prepare("DELETE FROM upload_sessions"),
-    env.DB.prepare("DELETE FROM assets"),
+    env.DB.prepare("DELETE FROM pool_assets"),
+    env.DB.prepare("DELETE FROM media_objects"),
     env.DB.prepare("DELETE FROM api_tokens"),
+    env.DB.prepare(
+      "DELETE FROM pools WHERE name NOT IN ('default', 'picgo', 'blog')"
+    ),
   ])
 }
 
@@ -350,8 +360,10 @@ describe("media worker core", () => {
     expect(await bigRes.json()).toEqual({ error: "MEDIA_FILE_TOO_LARGE" })
   })
 
-  it("handles long UTF-8 search, rename, trash, restore, guarded purge, and monotonic changes", async () => {
-    const blog = await seedToken("blog", MEDIA_TOKEN_PRESETS.blog)
+  it("handles long UTF-8 search, rename, trash, restore, guarded unlink, background GC, and monotonic changes", async () => {
+    const blog = await seedToken("blog", MEDIA_TOKEN_PRESETS.blog, {
+      pool: "blog",
+    })
     const longChineseName =
       "这是一张名称非常长超过五十字节用来测试搜索功能的架构示意图最终确认版.jpg"
 
@@ -395,9 +407,9 @@ describe("media worker core", () => {
     const renamed = ((await renameRes.json()) as { data: MediaAssetDto }).data
     expect(renamed.version).toBe(2)
 
-    // Cannot purge while ACTIVE -> 409
-    const purgeActive = await SELF.fetch(
-      `https://media.test/api/v1/assets/${asset.id}/purge`,
+    // Cannot unlink while ACTIVE -> 409
+    const unlinkActive = await SELF.fetch(
+      `https://media.test/api/v1/assets/${asset.id}/unlink`,
       {
         method: "POST",
         headers: {
@@ -407,7 +419,7 @@ describe("media worker core", () => {
         body: JSON.stringify({ expectedVersion: 2 }),
       }
     )
-    expect(purgeActive.status).toBe(409)
+    expect(unlinkActive.status).toBe(409)
 
     // Trash -> version 3 (R2 object still present!)
     const trashRes = await SELF.fetch(
@@ -437,9 +449,9 @@ describe("media worker core", () => {
       headers: { Authorization: `Bearer ${blog.secret}` },
     })
 
-    // Purge with stale version -> 409
-    const stalePurge = await SELF.fetch(
-      `https://media.test/api/v1/assets/${asset.id}/purge`,
+    // Unlink with stale version -> 409
+    const staleUnlink = await SELF.fetch(
+      `https://media.test/api/v1/assets/${asset.id}/unlink`,
       {
         method: "POST",
         headers: {
@@ -449,10 +461,10 @@ describe("media worker core", () => {
         body: JSON.stringify({ expectedVersion: 4 }),
       }
     )
-    expect(stalePurge.status).toBe(409)
+    expect(staleUnlink.status).toBe(409)
 
-    // Purge with matching version 5 -> DELETED & removed from R2
-    const purgeOk = await SELF.fetch(
+    // Legacy /purge endpoint is removed (404)
+    const oldPurge = await SELF.fetch(
       `https://media.test/api/v1/assets/${asset.id}/purge`,
       {
         method: "POST",
@@ -463,10 +475,60 @@ describe("media worker core", () => {
         body: JSON.stringify({ expectedVersion: 5 }),
       }
     )
-    expect(purgeOk.status).toBe(200)
+    expect(oldPurge.status).toBe(404)
+
+    // Unlink with matching version 5 -> REMOVED; R2 object stays alive until background GC grace window passes
+    const unlinkOk = await SELF.fetch(
+      `https://media.test/api/v1/assets/${asset.id}/unlink`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${blog.secret}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ expectedVersion: 5 }),
+      }
+    )
+    expect(unlinkOk.status).toBe(200)
+    expect(await unlinkOk.json()).toEqual({
+      assetId: asset.id,
+      pool: "blog",
+      status: "REMOVED",
+      version: 6,
+    })
+    expect(await env.BUCKET.head(asset.objectKey)).not.toBeNull()
+
+    // Idempotent replay of unlink returns 200 REMOVED without emitting extra events
+    const unlinkReplay = await SELF.fetch(
+      `https://media.test/api/v1/assets/${asset.id}/unlink`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${blog.secret}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ expectedVersion: 5 }),
+      }
+    )
+    expect(unlinkReplay.status).toBe(200)
+
+    // Within 5-min grace window -> GC skips
+    const gcEarly = await reconcileStaleUploadSessions(
+      env,
+      new Date(Date.now() + 60_000)
+    )
+    expect(gcEarly.purged).toBe(0)
+    expect(await env.BUCKET.head(asset.objectKey)).not.toBeNull()
+
+    // After grace window -> GC physically purges R2 object
+    const gcRun = await reconcileStaleUploadSessions(
+      env,
+      new Date(Date.now() + 10 * 60_000)
+    )
+    expect(gcRun.purged).toBe(1)
     expect(await env.BUCKET.head(asset.objectKey)).toBeNull()
 
-    // Verify full ordered change log
+    // Verify full ordered change log for blog pool
     const changesRes = await SELF.fetch(
       "https://media.test/api/v1/changes?after=0&limit=50",
       { headers: { Authorization: `Bearer ${blog.secret}` } }
@@ -479,12 +541,12 @@ describe("media worker core", () => {
       "TRASHED",
       "RESTORED",
       "TRASHED",
-      "PURGED",
+      "UNLINKED",
     ])
     expect(changes.nextSeq).toBe(changes.events[changes.events.length - 1]!.seq)
   })
 
-  it("reconciles stuck UPLOADING sessions (verifying metadata & magic bytes), expires PENDING, and finalizes stale PURGING", async () => {
+  it("reconciles stuck UPLOADING sessions (verifying metadata & magic bytes), expires PENDING, and finalizes stale PURGING objects", async () => {
     const pastIso = new Date(Date.now() - 10 * 60 * 1000).toISOString()
     const payload = makePngBytes(128)
     const recoveredKey = "images/2026/12/recovered.png"
@@ -495,7 +557,6 @@ describe("media worker core", () => {
       httpMetadata: { contentType: "image/png" },
       customMetadata: { sessionId: "sess-recover", assetId: "asset-recover" },
     })
-    // Rogue object with wrong signature & missing ownership metadata should NOT be recovered.
     await env.BUCKET.put(rogueKey, new Uint8Array(128), {
       httpMetadata: { contentType: "image/png" },
       customMetadata: { sessionId: "sess-rogue", assetId: "asset-rogue" },
@@ -507,30 +568,29 @@ describe("media worker core", () => {
     await env.DB.batch([
       env.DB.prepare(
         `INSERT INTO upload_sessions (
-          id, token_digest, asset_id, object_key, original_filename,
+          id, token_digest, asset_id, pool, object_key, original_filename,
           display_name, mime_type, expected_size, created_by,
           status, expires_at, created_at, updated_at
-        ) VALUES ('sess-recover', 'd1', 'asset-recover', ?, 'recovered.png', 'recovered.png', 'image/png', ?, 'tok-1', 'UPLOADING', ?, ?, ?)`
+        ) VALUES ('sess-recover', 'd1', 'asset-recover', 'default', ?, 'recovered.png', 'recovered.png', 'image/png', ?, 'tok-1', 'UPLOADING', ?, ?, ?)`
       ).bind(recoveredKey, payload.byteLength, pastIso, pastIso, pastIso),
       env.DB.prepare(
         `INSERT INTO upload_sessions (
-          id, token_digest, asset_id, object_key, original_filename,
+          id, token_digest, asset_id, pool, object_key, original_filename,
           display_name, mime_type, expected_size, created_by,
           status, expires_at, created_at, updated_at
-        ) VALUES ('sess-rogue', 'd3', 'asset-rogue', ?, 'rogue.png', 'rogue.png', 'image/png', 128, 'tok-1', 'UPLOADING', ?, ?, ?)`
+        ) VALUES ('sess-rogue', 'd3', 'asset-rogue', 'default', ?, 'rogue.png', 'rogue.png', 'image/png', 128, 'tok-1', 'UPLOADING', ?, ?, ?)`
       ).bind(rogueKey, pastIso, pastIso, pastIso),
       env.DB.prepare(
         `INSERT INTO upload_sessions (
-          id, token_digest, asset_id, object_key, original_filename,
+          id, token_digest, asset_id, pool, object_key, original_filename,
           display_name, mime_type, expected_size, created_by,
           status, expires_at, created_at, updated_at
-        ) VALUES ('sess-expire', 'd2', 'asset-expire', 'images/2026/12/never.png', 'never.png', 'never.png', 'image/png', 128, 'tok-1', 'PENDING', ?, ?, ?)`
+        ) VALUES ('sess-expire', 'd2', 'asset-expire', 'default', 'images/2026/12/never.png', 'never.png', 'never.png', 'image/png', 128, 'tok-1', 'PENDING', ?, ?, ?)`
       ).bind(pastIso, pastIso, pastIso),
       env.DB.prepare(
-        `INSERT INTO assets (
-          id, display_name, object_key, public_url, original_filename,
-          mime_type, size_bytes, status, version, search_text, created_at, updated_at, trashed_at
-        ) VALUES ('asset-purging', 'purging.png', ?, 'https://pic-staging.moeblue.top/images/2026/12/purging.png', 'purging.png', 'image/png', 128, 'PURGING', 2, 'purging.png', ?, ?, ?)`
+        `INSERT INTO media_objects (
+          id, object_key, public_url, mime_type, size_bytes, gc_state, unreferenced_at, created_at, updated_at
+        ) VALUES ('asset-purging', ?, 'https://pic-staging.moeblue.top/images/2026/12/purging.png', 'image/png', 128, 'PURGING', ?, ?, ?)`
       ).bind(purgingKey, pastIso, pastIso, pastIso),
     ])
 
@@ -538,17 +598,17 @@ describe("media worker core", () => {
     expect(summary).toEqual({ recovered: 1, expired: 1, failed: 1, purged: 1 })
 
     const recoveredAsset = await env.DB.prepare(
-      `SELECT status, size_bytes FROM assets WHERE id = 'asset-recover'`
+      `SELECT p.status, o.size_bytes FROM pool_assets p INNER JOIN media_objects o ON o.id = p.object_id WHERE p.object_id = 'asset-recover'`
     ).first<{ status: string; size_bytes: number }>()
     expect(recoveredAsset).toEqual({ status: "ACTIVE", size_bytes: 128 })
 
     expect(await env.BUCKET.head(rogueKey)).toBeNull()
     expect(await env.BUCKET.head(purgingKey)).toBeNull()
 
-    const purgedAsset = await env.DB.prepare(
-      `SELECT status, version FROM assets WHERE id = 'asset-purging'`
-    ).first<{ status: string; version: number }>()
-    expect(purgedAsset).toEqual({ status: "DELETED", version: 3 })
+    const purgedObj = await env.DB.prepare(
+      `SELECT gc_state FROM media_objects WHERE id = 'asset-purging'`
+    ).first<{ gc_state: string }>()
+    expect(purgedObj).toEqual({ gc_state: "PURGED" })
 
     const expiredSession = await env.DB.prepare(
       `SELECT status FROM upload_sessions WHERE id = 'sess-expire'`
@@ -657,53 +717,33 @@ describe("media worker core", () => {
     })
     expect(nullBody.status).toBe(400)
 
-    // Retry purge from expired PURGING completes cleanly; active PURGING lease blocks concurrent purge with 409
+    // Active GC PURGING lease blocks concurrent GC claim; expired PURGING lease and PURGE_FAILED are finalized by reconcile
     const nowIso = new Date().toISOString()
     const futureLease = new Date(Date.now() + 120_000).toISOString()
+    const staleUpdatedAt = new Date(Date.now() - 10 * 60_000).toISOString()
+    await env.BUCKET.put("images/2026/12/busy.png", makePngBytes(128))
+    await env.BUCKET.put("images/2026/12/stuck.png", makePngBytes(128))
     await env.DB.batch([
       env.DB.prepare(
-        `INSERT INTO assets (
-          id, display_name, object_key, public_url, original_filename,
-          mime_type, size_bytes, status, version, search_text, created_at, updated_at, trashed_at, purge_lease_expires_at
-        ) VALUES ('asset-active-lease', 'busy.png', 'images/2026/12/busy.png', 'https://pic-staging.moeblue.top/images/2026/12/busy.png', 'busy.png', 'image/png', 128, 'PURGING', 2, 'busy.png', ?, ?, ?, ?)`
-      ).bind(nowIso, nowIso, nowIso, futureLease),
+        `INSERT INTO media_objects (
+          id, object_key, public_url, mime_type, size_bytes, gc_state, unreferenced_at, purge_lease_expires_at, created_at, updated_at
+        ) VALUES ('asset-active-lease', 'images/2026/12/busy.png', 'https://pic-staging.moeblue.top/images/2026/12/busy.png', 'image/png', 128, 'PURGING', ?, ?, ?, ?)`
+      ).bind(pastIso, futureLease, nowIso, nowIso),
       env.DB.prepare(
-        `INSERT INTO assets (
-          id, display_name, object_key, public_url, original_filename,
-          mime_type, size_bytes, status, version, search_text, created_at, updated_at, trashed_at, purge_lease_expires_at
-        ) VALUES ('asset-stuck', 'stuck.png', 'images/2026/12/stuck.png', 'https://pic-staging.moeblue.top/images/2026/12/stuck.png', 'stuck.png', 'image/png', 128, 'PURGING', 2, 'stuck.png', ?, ?, ?, ?)`
-      ).bind(nowIso, nowIso, nowIso, pastIso),
+        `INSERT INTO media_objects (
+          id, object_key, public_url, mime_type, size_bytes, gc_state, unreferenced_at, purge_lease_expires_at, created_at, updated_at
+        ) VALUES ('asset-stuck', 'images/2026/12/stuck.png', 'https://pic-staging.moeblue.top/images/2026/12/stuck.png', 'image/png', 128, 'PURGING', ?, ?, ?, ?)`
+      ).bind(pastIso, pastIso, nowIso, nowIso),
     ])
 
-    const activeLeasePurge = await SELF.fetch(
-      "https://media.test/api/v1/assets/asset-active-lease/purge",
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${blog.secret}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ expectedVersion: 2 }),
-      }
-    )
-    expect(activeLeasePurge.status).toBe(409)
-
-    const retryPurge = await SELF.fetch(
-      "https://media.test/api/v1/assets/asset-stuck/purge",
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${blog.secret}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ expectedVersion: 2 }),
-      }
-    )
-    expect(retryPurge.status).toBe(200)
-    const events = await env.DB.prepare(
-      `SELECT event_type FROM asset_events WHERE asset_id = 'asset-stuck'`
-    ).all<{ event_type: string }>()
-    expect(events.results.map((r) => r.event_type)).toEqual(["PURGED"])
+    const leaseSweep = await reconcileStaleUploadSessions(env)
+    expect(leaseSweep.purged).toBe(1) // Only asset-stuck finalized; asset-active-lease protected!
+    expect(await env.BUCKET.head("images/2026/12/busy.png")).not.toBeNull()
+    expect(await env.BUCKET.head("images/2026/12/stuck.png")).toBeNull()
+    await env.BUCKET.delete("images/2026/12/busy.png")
+    await env.DB.prepare(
+      `DELETE FROM media_objects WHERE id = 'asset-active-lease'`
+    ).run()
 
     // Reconcile respects active upload lease (does not fail in-flight PUT whose expires_at passed)
     // and retries CLEANUP_PENDING when R2 delete fails transiently, plus finishes PURGE_FAILED!
@@ -712,27 +752,25 @@ describe("media worker core", () => {
       httpMetadata: { contentType: "image/png" },
       customMetadata: { sessionId: "sess-cleanup-retry", assetId: "a-cr" },
     })
-    const staleUpdatedAt = new Date(Date.now() - 10 * 60_000).toISOString()
     await env.DB.batch([
       env.DB.prepare(
         `INSERT INTO upload_sessions (
-          id, token_digest, asset_id, object_key, original_filename,
+          id, token_digest, asset_id, pool, object_key, original_filename,
           display_name, mime_type, expected_size, created_by,
           status, expires_at, lease_expires_at, created_at, updated_at
-        ) VALUES ('sess-inflight', 'd-in', 'a-in', 'images/2026/12/inflight.png', 'in.png', 'in.png', 'image/png', 128, 'tok-1', 'UPLOADING', ?, ?, ?, ?)`
+        ) VALUES ('sess-inflight', 'd-in', 'a-in', 'default', 'images/2026/12/inflight.png', 'in.png', 'in.png', 'image/png', 128, 'tok-1', 'UPLOADING', ?, ?, ?, ?)`
       ).bind(pastIso, futureLease, pastIso, pastIso),
       env.DB.prepare(
         `INSERT INTO upload_sessions (
-          id, token_digest, asset_id, object_key, original_filename,
+          id, token_digest, asset_id, pool, object_key, original_filename,
           display_name, mime_type, expected_size, created_by,
           status, expires_at, lease_expires_at, created_at, updated_at
-        ) VALUES ('sess-cleanup-retry', 'd-cr', 'a-cr', ?, 'cr.png', 'cr.png', 'image/png', 128, 'tok-1', 'UPLOADING', ?, ?, ?, ?)`
+        ) VALUES ('sess-cleanup-retry', 'd-cr', 'a-cr', 'default', ?, 'cr.png', 'cr.png', 'image/png', 128, 'tok-1', 'UPLOADING', ?, ?, ?, ?)`
       ).bind(rogueRetryKey, pastIso, pastIso, pastIso, pastIso),
       env.DB.prepare(
-        `INSERT INTO assets (
-          id, display_name, object_key, public_url, original_filename,
-          mime_type, size_bytes, status, version, search_text, created_at, updated_at, trashed_at
-        ) VALUES ('asset-pf', 'pf.png', 'images/2026/12/pf.png', 'https://pic-staging.moeblue.top/images/2026/12/pf.png', 'pf.png', 'image/png', 128, 'PURGE_FAILED', 2, 'pf.png', ?, ?, ?)`
+        `INSERT INTO media_objects (
+          id, object_key, public_url, mime_type, size_bytes, gc_state, unreferenced_at, created_at, updated_at
+        ) VALUES ('asset-pf', 'images/2026/12/pf.png', 'https://pic-staging.moeblue.top/images/2026/12/pf.png', 'image/png', 128, 'PURGE_FAILED', ?, ?, ?)`
       ).bind(staleUpdatedAt, staleUpdatedAt, staleUpdatedAt),
     ])
 
@@ -837,7 +875,7 @@ describe("media worker core", () => {
     )
     expect(afterLanding.recovered).toBe(1)
     const recoveredLate = await env.DB.prepare(
-      `SELECT status FROM assets WHERE id = 'asset-late'`
+      `SELECT status FROM pool_assets WHERE object_id = 'asset-late'`
     ).first<{ status: string }>()
     expect(recoveredLate?.status).toBe("ACTIVE")
     await env.BUCKET.delete(lateKey)
@@ -944,7 +982,7 @@ describe("media worker core", () => {
     expect(
       (
         await env.DB.prepare(
-          `SELECT status FROM assets WHERE id = 'asset-cas'`
+          `SELECT status FROM pool_assets WHERE object_id = 'asset-cas'`
         ).first<{ status: string }>()
       )?.status
     ).toBe("ACTIVE")
@@ -1066,10 +1104,9 @@ describe("media worker core", () => {
         ) VALUES ('sess-good-c', 'd-gc', 'a-gc', ?, 'gc.png', 'gc.png', 'image/png', 128, 'tok-1', 'CLEANUP_PENDING', ?, ?, ?, ?)`
       ).bind(goodCleanupKey, pastIso, pastIso, pastIso, pastIso),
       env.DB.prepare(
-        `INSERT INTO assets (
-          id, display_name, object_key, public_url, original_filename,
-          mime_type, size_bytes, status, version, search_text, created_at, updated_at, trashed_at
-        ) VALUES ('asset-batch-pf', 'bpf.png', ?, 'https://pic-staging.moeblue.top/images/2026/12/purge-still-runs.png', 'bpf.png', 'image/png', 128, 'PURGE_FAILED', 2, 'bpf.png', ?, ?, ?)`
+        `INSERT INTO media_objects (
+          id, object_key, public_url, mime_type, size_bytes, gc_state, unreferenced_at, created_at, updated_at
+        ) VALUES ('asset-batch-pf', ?, 'https://pic-staging.moeblue.top/images/2026/12/purge-still-runs.png', 'image/png', 128, 'PURGE_FAILED', ?, ?, ?)`
       ).bind(purgeOkKey, pastIso, pastIso, pastIso),
     ])
 
@@ -1504,7 +1541,8 @@ describe("media worker core", () => {
     expect(s3Fetched.objectKey).toBe(firstAsset.objectKey)
     expect(await env.BUCKET.head(s3Fetched.objectKey)).not.toBeNull()
 
-    // 4. Permission boundary: upload-only token (without assets:read) MUST NOT reuse another principal's asset
+    // 4. Permission boundary: upload-only token (without assets:read) MUST NOT pre-flight probe another principal's asset,
+    //    and once it proves possession via PUT it deduplicates onto the live object with redacted metadata (same pool)
     const uploadOnly = await seedToken("upload-only", ["assets:upload"])
     const otherPre = await SELF.fetch("https://media.test/api/v1/uploads", {
       method: "POST",
@@ -1534,44 +1572,23 @@ describe("media worker core", () => {
       },
       body: pngBytes,
     })
-    expect(otherPut.status).toBe(201)
-    const { data: ownAsset } = (await otherPut.json()) as {
+    expect(otherPut.status).toBe(200)
+    const { data: dedupedSamePool } = (await otherPut.json()) as {
       data: MediaAssetDto
     }
-    expect(ownAsset.id).not.toBe(firstAsset.id)
+    expect(dedupedSamePool.id).toBe(firstAsset.id)
+    expect(dedupedSamePool.createdBy).toBeNull()
+    expect(dedupedSamePool.originalFilename).toBe("own-copy.png")
 
-    // Same upload-only token uploading identical bytes again DOES deduplicate against its own asset
-    const ownAgain = await SELF.fetch("https://media.test/api/v1/uploads", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${uploadOnly.secret}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        filename: "own-copy-2.png",
-        mimeType: "image/png",
-        sizeBytes: pngBytes.byteLength,
-        sha256: expectedHash,
-      }),
-    })
-    expect(ownAgain.status).toBe(200)
-    const { data: ownAgainSess } = (await ownAgain.json()) as {
-      data: UploadSessionDto
-    }
-    expect(ownAgainSess.deduplicated).toBe(true)
-    expect(ownAgainSess.asset?.id).toBe(ownAsset.id)
-
-    // 5. Trash both active copies -> uploading identical bytes must NOT reuse TRASHED assets
-    for (const id of [firstAsset.id, ownAsset.id]) {
-      const trashRes = await SELF.fetch(
-        `https://media.test/api/v1/assets/${id}/trash`,
-        {
-          method: "POST",
-          headers: { Authorization: `Bearer ${token.secret}` },
-        }
-      )
-      expect(trashRes.status).toBe(200)
-    }
+    // 5. Trash the active copy -> pre-flight sha256 does NOT silently reuse TRASHED asset
+    const trashRes = await SELF.fetch(
+      `https://media.test/api/v1/assets/${firstAsset.id}/trash`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token.secret}` },
+      }
+    )
+    expect(trashRes.status).toBe(200)
 
     const create4 = await SELF.fetch("https://media.test/api/v1/uploads", {
       method: "POST",
@@ -1604,7 +1621,7 @@ describe("media worker core", () => {
     expect(mismatchPut.status).toBe(409)
     expect(await env.BUCKET.head(s4.objectKey)).toBeNull()
     const failedAsset = await env.DB.prepare(
-      `SELECT id FROM assets WHERE id = ?`
+      `SELECT id FROM media_objects WHERE id = ?`
     )
       .bind(s4.assetId)
       .first()
@@ -1660,6 +1677,7 @@ describe("media worker core", () => {
 
     const [b1, b2] = await Promise.all([
       saveBufferedImageWithSession(env, {
+        pool: "default",
         filename: "race-a.png",
         mimeType: "image/png",
         bytes: bufPng,
@@ -1668,6 +1686,7 @@ describe("media worker core", () => {
         canReadAllAssets: true,
       }),
       saveBufferedImageWithSession(env, {
+        pool: "default",
         filename: "race-b.png",
         mimeType: "image/png",
         bytes: bufPng,
@@ -1681,7 +1700,7 @@ describe("media worker core", () => {
 
     const bufHash = await sha256HexBytes(bufPng)
     const activeBufCount = await env.DB.prepare(
-      `SELECT COUNT(*) AS n FROM assets WHERE status = 'ACTIVE' AND sha256 = ?`
+      `SELECT COUNT(*) AS n FROM media_objects WHERE gc_state = 'LIVE' AND sha256 = ?`
     )
       .bind(bufHash)
       .first<{ n: number }>()
@@ -1807,7 +1826,7 @@ describe("media worker core", () => {
 
     const streamHash = await sha256HexBytes(streamPng)
     const activeStreamAssets = await env.DB.prepare(
-      `SELECT COUNT(*) AS n FROM assets WHERE status = 'ACTIVE' AND sha256 = ?`
+      `SELECT COUNT(*) AS n FROM media_objects WHERE gc_state = 'LIVE' AND sha256 = ?`
     )
       .bind(streamHash)
       .first<{ n: number }>()
@@ -1839,6 +1858,7 @@ describe("media worker core", () => {
       })) as typeof globalThis.fetch
     await expect(
       importImageFromUrl(env, {
+        pool: "default",
         url: "https://cdn.example.com/redirect",
         createdBy: "admin:test@example.com",
         fetch: redirectToPrivate,
@@ -1850,6 +1870,7 @@ describe("media worker core", () => {
       new Response("Forbidden", { status: 403 })) as typeof globalThis.fetch
     await expect(
       importImageFromUrl(env, {
+        pool: "default",
         url: "https://cdn.example.com/hotlink.png",
         createdBy: "admin:test@example.com",
         fetch: forbiddenFetch,
@@ -1864,6 +1885,7 @@ describe("media worker core", () => {
       })) as typeof globalThis.fetch
     await expect(
       importImageFromUrl(env, {
+        pool: "default",
         url: "https://cdn.example.com/page.png",
         createdBy: "admin:test@example.com",
         fetch: htmlFetch,
@@ -1883,6 +1905,7 @@ describe("media worker core", () => {
       )) as typeof globalThis.fetch
     await expect(
       importImageFromUrl(env, {
+        pool: "default",
         url: "https://cdn.example.com/broken-stream.png",
         createdBy: "admin:test@example.com",
         canReadAllAssets: true,
@@ -1898,6 +1921,7 @@ describe("media worker core", () => {
       })) as typeof globalThis.fetch
 
     const first = await importImageFromUrl(env, {
+      pool: "default",
       url: "https://cdn.example.com/media/asset-12345",
       createdBy: "admin:test@example.com",
       canReadAllAssets: true,
@@ -1910,6 +1934,7 @@ describe("media worker core", () => {
     expect(first.asset.height).toBe(1)
 
     const second = await importImageFromUrl(env, {
+      pool: "default",
       url: "https://cdn.example.com/media/same-bytes",
       createdBy: "admin:test@example.com",
       fetch: pngFetch,
@@ -1987,5 +2012,237 @@ describe("media worker core", () => {
     expect(statsJson.data.trashedCount).toBe(0)
     expect(statsJson.data.largestAssets[0]?.id).toBe(a2.id)
     expect(statsJson.data.byFormat).toHaveLength(2)
+  })
+
+  it("isolates pools, deduplicates shared R2 objects via reference counting, resurrects re-uploads, and runs background GC only when ref count hits 0", async () => {
+    const picgo = await seedToken(
+      "picgo",
+      [
+        "assets:read",
+        "assets:upload",
+        "assets:rename",
+        "assets:trash",
+        "assets:restore",
+        "assets:delete",
+        "changes:read",
+      ],
+      { pool: "picgo" }
+    )
+    const blog = await seedToken("blog", MEDIA_TOKEN_PRESETS.blog, {
+      pool: "blog",
+    })
+
+    const sharedBytes = makePngBytes(256)
+    const sharedHash = await sha256HexBytes(sharedBytes)
+
+    // 1. PicGo uploads image -> stored in R2, refCount = 1 in picgo pool
+    const form1 = new FormData()
+    form1.set("file", new File([sharedBytes], "picgo-snap.png", { type: "image/png" }))
+    const picgoUpload = await SELF.fetch("https://media.test/api/v1/assets", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${picgo.secret}` },
+      body: form1,
+    })
+    expect(picgoUpload.status).toBe(201)
+    const { data: picgoAsset } = (await picgoUpload.json()) as {
+      data: MediaAssetDto
+    }
+    expect(picgoAsset.pool).toBe("picgo")
+    expect(picgoAsset.refCount).toBe(1)
+
+    // 2. Pool isolation: blog cannot see, trash, or unlink picgo's asset; changes stream is empty for blog
+    expect(
+      (
+        await SELF.fetch(`https://media.test/api/v1/assets/${picgoAsset.id}`, {
+          headers: { Authorization: `Bearer ${blog.secret}` },
+        })
+      ).status
+    ).toBe(404)
+    expect(
+      (
+        await SELF.fetch(
+          `https://media.test/api/v1/assets/${picgoAsset.id}/trash`,
+          {
+            method: "POST",
+            headers: { Authorization: `Bearer ${blog.secret}` },
+          }
+        )
+      ).status
+    ).toBe(404)
+    const blogChanges0 = (await (
+      await SELF.fetch("https://media.test/api/v1/changes?after=0", {
+        headers: { Authorization: `Bearer ${blog.secret}` },
+      })
+    ).json()) as MediaChangesResponse
+    expect(blogChanges0.events).toHaveLength(0)
+
+    // 3. Pre-flight sha256 from blog MUST NOT leak cross-pool existence (returns 201 PENDING)
+    const blogSessionRes = await SELF.fetch("https://media.test/api/v1/uploads", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${blog.secret}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        filename: "blog-cover.png",
+        displayName: "Blog Cover",
+        mimeType: "image/png",
+        sizeBytes: sharedBytes.byteLength,
+        sha256: sharedHash,
+      }),
+    })
+    expect(blogSessionRes.status).toBe(201)
+    const { data: blogSess } = (await blogSessionRes.json()) as {
+      data: UploadSessionDto
+    }
+    expect(blogSess.status).toBe("PENDING")
+
+    // PicGo token cannot inspect blog's upload session
+    expect(
+      (
+        await SELF.fetch(blogSess.uploadUrl, {
+          headers: { Authorization: `Bearer ${picgo.secret}` },
+        })
+      ).status
+    ).toBe(403)
+
+    // 4. Once blog proves possession via PUT, it deduplicates onto the SAME R2 object with its own metadata & cleans temp key
+    const blogPutRes = await SELF.fetch(blogSess.uploadUrl, {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${blogSess.uploadToken}`,
+        "Content-Type": "image/png",
+        "Content-Length": String(sharedBytes.byteLength),
+      },
+      body: sharedBytes,
+    })
+    expect(blogPutRes.status).toBe(200)
+    const blogPutJson = (await blogPutRes.json()) as {
+      data: MediaAssetDto
+      deduplicated?: boolean
+    }
+    expect(blogPutJson.deduplicated).toBe(true)
+    expect(blogPutJson.data.id).toBe(picgoAsset.id)
+    expect(blogPutJson.data.objectKey).toBe(picgoAsset.objectKey)
+    expect(blogPutJson.data.pool).toBe("blog")
+    expect(blogPutJson.data.displayName).toBe("Blog Cover")
+    expect(blogPutJson.data.refCount).toBe(2)
+    expect(await env.BUCKET.head(blogSess.objectKey)).toBeNull()
+    expect(await env.BUCKET.head(picgoAsset.objectKey)).not.toBeNull()
+
+    // Renaming in blog does NOT alter picgo's displayName
+    const renameBlog = await SELF.fetch(
+      `https://media.test/api/v1/assets/${picgoAsset.id}`,
+      {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${blog.secret}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ displayName: "Renamed Blog Cover" }),
+      }
+    )
+    expect(renameBlog.status).toBe(200)
+    const picgoView = (await (
+      await SELF.fetch(`https://media.test/api/v1/assets/${picgoAsset.id}`, {
+        headers: { Authorization: `Bearer ${picgo.secret}` },
+      })
+    ).json()) as { data: MediaAssetDto }
+    expect(picgoView.data.displayName).toBe("picgo-snap.png")
+
+    // 5. PicGo trashes & unlinks its ref -> refCount drops to 1, R2 survives GC, blog stays ACTIVE
+    await SELF.fetch(`https://media.test/api/v1/assets/${picgoAsset.id}/trash`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${picgo.secret}` },
+    })
+    const unlinkPicgo = await SELF.fetch(
+      `https://media.test/api/v1/assets/${picgoAsset.id}/unlink`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${picgo.secret}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ expectedVersion: 2 }),
+      }
+    )
+    expect(unlinkPicgo.status).toBe(200)
+
+    const gcWhileBlogActive = await reconcileStaleUploadSessions(
+      env,
+      new Date(Date.now() + 24 * 60 * 60_000)
+    )
+    expect(gcWhileBlogActive.purged).toBe(0)
+    expect(await env.BUCKET.head(picgoAsset.objectKey)).not.toBeNull()
+
+    // 6. Resurrection: PicGo re-uploads the same image while blog holds it -> same object_id, version bumps 3 -> 4
+    const form2 = new FormData()
+    form2.set("file", new File([sharedBytes], "picgo-reupload.png", { type: "image/png" }))
+    const picgoReupload = await SELF.fetch("https://media.test/api/v1/assets", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${picgo.secret}` },
+      body: form2,
+    })
+    expect(picgoReupload.status).toBe(200)
+    const { data: resurrected } = (await picgoReupload.json()) as {
+      data: MediaAssetDto
+    }
+    expect(resurrected.id).toBe(picgoAsset.id)
+    expect(resurrected.version).toBe(4)
+    expect(resurrected.status).toBe("ACTIVE")
+    expect(resurrected.refCount).toBe(2)
+
+    // 7. Unlink BOTH pools -> refCount reaches 0 -> GC_ENABLED=false skips, then GC_ENABLED=true purges R2
+    await SELF.fetch(`https://media.test/api/v1/assets/${picgoAsset.id}/trash`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${picgo.secret}` },
+    })
+    await SELF.fetch(`https://media.test/api/v1/assets/${picgoAsset.id}/unlink`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${picgo.secret}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ expectedVersion: 5 }),
+    })
+
+    await SELF.fetch(`https://media.test/api/v1/assets/${picgoAsset.id}/trash`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${blog.secret}` },
+    })
+    const unlinkBlog = await SELF.fetch(
+      `https://media.test/api/v1/assets/${picgoAsset.id}/unlink`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${blog.secret}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ expectedVersion: 3 }),
+      }
+    )
+    expect(unlinkBlog.status).toBe(200)
+
+    const gcDisabled = await reconcileStaleUploadSessions(
+      { ...env, GC_ENABLED: "false" },
+      new Date(Date.now() + 24 * 60 * 60_000)
+    )
+    expect(gcDisabled.purged).toBe(0)
+    expect(await env.BUCKET.head(picgoAsset.objectKey)).not.toBeNull()
+
+    const gcEnabled = await reconcileStaleUploadSessions(
+      env,
+      new Date(Date.now() + 10 * 60_000)
+    )
+    expect(gcEnabled.purged).toBe(1)
+    expect(await env.BUCKET.head(picgoAsset.objectKey)).toBeNull()
+
+    const objState = await env.DB.prepare(
+      `SELECT gc_state, purged_at FROM media_objects WHERE id = ?`
+    )
+      .bind(picgoAsset.id)
+      .first<{ gc_state: string; purged_at: string | null }>()
+    expect(objState?.gc_state).toBe("PURGED")
+    expect(objState?.purged_at).not.toBeNull()
   })
 })

@@ -1,12 +1,10 @@
-import type { PurgePolicy } from "@level-insouciant/media-client"
-
 export interface Env {
   DB: D1Database
   BUCKET: R2Bucket
   ASSETS?: Fetcher
   PUBLIC_BASE_URL: string
-  PURGE_POLICY?: string
-  PROTECTED_PURGE_TOKEN_IDS?: string
+  GC_ENABLED?: string
+  GC_GRACE_SECONDS?: string
   ALLOWED_ORIGINS?: string
   CACHE_CONTROL?: string
   MAX_MULTIPART_BYTES?: string
@@ -25,21 +23,20 @@ export function isImageTransformsEnabled(
   return raw === "true" || raw === "1"
 }
 
-export function getPurgePolicy(env: Env): PurgePolicy {
-  return env.PURGE_POLICY?.trim().toLowerCase() === "standalone"
-    ? "standalone"
-    : "protected"
+export function isGcEnabled(env: Pick<Env, "GC_ENABLED">): boolean {
+  const raw = env.GC_ENABLED?.trim().toLowerCase()
+  if (!raw) return true
+  return raw !== "false" && raw !== "0"
 }
 
-export function getProtectedPurgeTokenIds(env: Env): Set<string> {
-  const raw = env.PROTECTED_PURGE_TOKEN_IDS?.trim()
-  if (!raw) return new Set()
-  return new Set(
-    raw
-      .split(",")
-      .map((item) => item.trim())
-      .filter(Boolean)
-  )
+export function getGcGraceSeconds(env: Pick<Env, "GC_GRACE_SECONDS">): number {
+  const raw = env.GC_GRACE_SECONDS?.trim()
+  if (!raw) return 300
+  const parsed = Number(raw)
+  if (!Number.isInteger(parsed) || parsed < 0) {
+    return 300
+  }
+  return parsed
 }
 
 export function getCacheControl(env: Env): string {
