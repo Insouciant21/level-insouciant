@@ -9,10 +9,12 @@ import {
 import type { AdminIdentity, AdminIdentityProvider } from "../access"
 import {
   assertAdminManagedPool,
+  attachObjectToPoolInDb,
   createPoolInDb,
   createUploadSessionInDb,
   deletePoolInDb,
   getAdminObjectRefsFromDb,
+  getGcStatusFromDb,
   getGlobalStorageStatsFromDb,
   getPoolFromDb,
   getPoolStorageStatsFromDb,
@@ -32,6 +34,7 @@ import type { AppVariables } from "../auth"
 import { createId, generateToken, sha256Hex } from "../crypto"
 import { toTokenDto, type TokenRow } from "../db"
 import { isGcEnabled, isImageTransformsEnabled, type Env } from "../env"
+import { reconcileStaleUploadSessions } from "../reconcile"
 import { importImageFromUrl } from "../url-import"
 
 const MAX_BATCH_IDS = 50
@@ -231,6 +234,61 @@ export function createAdminRoutes(
     try {
       const asset = await getAdminObjectRefsFromDb(c.env, id)
       return c.json({ data: asset })
+    } catch (error) {
+      return handleError(c, error)
+    }
+  })
+
+  router.post("/admin-api/objects/:id/attach", async (c) => {
+    const identity = c.get("adminIdentity")!
+    const id = c.req.param("id") ?? ""
+    let rawBody: unknown
+    try {
+      rawBody = await c.req.json()
+    } catch {
+      return c.json({ error: "INVALID_MEDIA_POOL" }, 400)
+    }
+    if (!isPlainObject(rawBody) || typeof rawBody.pool !== "string") {
+      return c.json({ error: "INVALID_MEDIA_POOL" }, 400)
+    }
+    if (
+      rawBody.displayName !== undefined &&
+      typeof rawBody.displayName !== "string"
+    ) {
+      return c.json({ error: "INVALID_MEDIA_DISPLAY_NAME" }, 400)
+    }
+
+    try {
+      const pool = await assertAdminManagedPool(c.env, rawBody.pool)
+      const { asset, alreadyAttached } = await attachObjectToPoolInDb(c.env, {
+        objectId: id,
+        pool: pool.name,
+        displayName: rawBody.displayName,
+        createdBy: `admin:${identity.email}`,
+      })
+      return c.json(
+        { data: asset, alreadyAttached },
+        alreadyAttached ? 200 : 201
+      )
+    } catch (error) {
+      return handleError(c, error)
+    }
+  })
+
+  router.get("/admin-api/gc/status", async (c) => {
+    try {
+      const status = await getGcStatusFromDb(c.env)
+      return c.json({ data: status })
+    } catch (error) {
+      return handleError(c, error)
+    }
+  })
+
+  router.post("/admin-api/gc/run", async (c) => {
+    try {
+      const summary = await reconcileStaleUploadSessions(c.env)
+      const status = await getGcStatusFromDb(c.env)
+      return c.json({ data: { ...summary, status } })
     } catch (error) {
       return handleError(c, error)
     }
@@ -497,6 +555,73 @@ export function createAdminRoutes(
       } catch (error) {
         failed.push({
           id,
+          error:
+            error instanceof MediaAppError
+              ? error.code
+              : "MEDIA_REQUEST_FAILED",
+        })
+      }
+    }
+    return c.json({ succeeded, failed })
+  })
+
+  router.post("/admin-api/pools/:pool/assets/batch-unlink", async (c) => {
+    const rawPool = c.req.param("pool") ?? ""
+    let rawBody: unknown
+    try {
+      rawBody = await c.req.json()
+    } catch {
+      return c.json({ error: "MEDIA_REQUEST_FAILED" }, 400)
+    }
+    if (!isPlainObject(rawBody) || !Array.isArray(rawBody.items)) {
+      return c.json({ error: "MEDIA_REQUEST_FAILED" }, 400)
+    }
+
+    const items: Array<{ id: string; expectedVersion: number }> = []
+    const seen = new Set<string>()
+    for (const entry of rawBody.items) {
+      if (
+        !isPlainObject(entry) ||
+        typeof entry.id !== "string" ||
+        typeof entry.expectedVersion !== "number" ||
+        !Number.isInteger(entry.expectedVersion) ||
+        entry.expectedVersion < 1
+      ) {
+        return c.json({ error: "MEDIA_REQUEST_FAILED" }, 400)
+      }
+      const trimmedId = entry.id.trim()
+      if (!trimmedId || seen.has(trimmedId)) {
+        return c.json({ error: "MEDIA_REQUEST_FAILED" }, 400)
+      }
+      seen.add(trimmedId)
+      items.push({ id: trimmedId, expectedVersion: entry.expectedVersion })
+    }
+    if (items.length === 0 || items.length > MAX_BATCH_IDS) {
+      return c.json({ error: "MEDIA_REQUEST_FAILED" }, 400)
+    }
+
+    let pool
+    try {
+      pool = await assertAdminManagedPool(c.env, rawPool)
+    } catch (error) {
+      return handleError(c, error)
+    }
+
+    const succeeded = []
+    const failed: Array<{ id: string; error: string }> = []
+    for (const item of items) {
+      try {
+        succeeded.push(
+          await unlinkAssetInDb(
+            c.env,
+            pool.name,
+            item.id,
+            item.expectedVersion
+          )
+        )
+      } catch (error) {
+        failed.push({
+          id: item.id,
           error:
             error instanceof MediaAppError
               ? error.code

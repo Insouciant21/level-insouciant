@@ -12,7 +12,10 @@ import {
   type MediaAssetDto,
   type MediaAssetListResponse,
   type MediaAssetSort,
+  type MediaCdnPurgeQueueItem,
   type MediaFormatBreakdown,
+  type MediaGcObjectSummary,
+  type MediaGcStatus,
   type MediaPoolDto,
   type MediaPoolManagedBy,
   type MediaPoolRefSummary,
@@ -41,7 +44,12 @@ import {
   type PoolRow,
   type UploadSessionRow,
 } from "./db"
-import { getCacheControl, type Env } from "./env"
+import {
+  getCacheControl,
+  getGcGraceSeconds,
+  isGcEnabled,
+  type Env,
+} from "./env"
 
 const UPLOAD_TTL_MS = 5 * 60 * 1000
 const BUFFERED_LEASE_MS = 5 * 60 * 1000
@@ -2556,4 +2564,361 @@ export async function unlinkAssetInDb(
     status: "REMOVED",
     version: nextVersion,
   }
+}
+
+export async function getGcStatusFromDb(
+  env: Env,
+  now: Date = new Date()
+): Promise<MediaGcStatus> {
+  const gcEnabled = isGcEnabled(env)
+  const gcGraceSeconds = getGcGraceSeconds(env)
+  const eligibleCutoffIso = new Date(
+    now.getTime() - gcGraceSeconds * 1000
+  ).toISOString()
+
+  const summary = await env.DB.prepare(
+    `SELECT
+       COUNT(*) AS pending_count,
+       COALESCE(SUM(size_bytes), 0) AS pending_bytes,
+       COALESCE(SUM(CASE
+         WHEN gc_state = 'LIVE' AND unreferenced_at IS NOT NULL AND unreferenced_at <= ?
+         THEN 1 ELSE 0 END), 0) AS eligible_count,
+       COALESCE(SUM(CASE WHEN gc_state = 'PURGING' THEN 1 ELSE 0 END), 0) AS purging_count,
+       COALESCE(SUM(CASE WHEN gc_state = 'PURGE_FAILED' THEN 1 ELSE 0 END), 0) AS failed_count
+     FROM media_objects
+     WHERE gc_state IN ('LIVE', 'PURGING', 'PURGE_FAILED')
+       AND NOT EXISTS (
+         SELECT 1 FROM pool_assets p
+         WHERE p.object_id = media_objects.id AND p.status IN ('ACTIVE', 'TRASHED')
+       )
+       AND (gc_state != 'LIVE' OR unreferenced_at IS NOT NULL)`
+  )
+    .bind(eligibleCutoffIso)
+    .first<{
+      pending_count: number
+      pending_bytes: number
+      eligible_count: number
+      purging_count: number
+      failed_count: number
+    }>()
+
+  const { results: objectRows } = await env.DB.prepare(
+    `SELECT id, object_key, public_url, mime_type, size_bytes, gc_state,
+            unreferenced_at, purge_lease_expires_at, updated_at
+     FROM media_objects
+     WHERE gc_state IN ('LIVE', 'PURGING', 'PURGE_FAILED')
+       AND NOT EXISTS (
+         SELECT 1 FROM pool_assets p
+         WHERE p.object_id = media_objects.id AND p.status IN ('ACTIVE', 'TRASHED')
+       )
+       AND (gc_state != 'LIVE' OR unreferenced_at IS NOT NULL)
+     ORDER BY
+       CASE gc_state WHEN 'PURGE_FAILED' THEN 0 WHEN 'PURGING' THEN 1 ELSE 2 END ASC,
+       COALESCE(unreferenced_at, updated_at) ASC,
+       id ASC
+     LIMIT 30`
+  ).all<{
+    id: string
+    object_key: string
+    public_url: string
+    mime_type: string
+    size_bytes: number
+    gc_state: "LIVE" | "PURGING" | "PURGE_FAILED"
+    unreferenced_at: string | null
+    purge_lease_expires_at: string | null
+    updated_at: string
+  }>()
+
+  const objects: MediaGcObjectSummary[] = (objectRows ?? []).map((row) => {
+    let eligibleAt: string | null = null
+    if (row.unreferenced_at) {
+      const parsedMs = Date.parse(row.unreferenced_at)
+      if (!Number.isNaN(parsedMs)) {
+        eligibleAt = new Date(parsedMs + gcGraceSeconds * 1000).toISOString()
+      }
+    }
+    return {
+      id: row.id,
+      objectKey: row.object_key,
+      publicUrl: row.public_url,
+      mimeType: row.mime_type as AcceptedImageMime,
+      sizeBytes: Number(row.size_bytes),
+      gcState: row.gc_state,
+      unreferencedAt: row.unreferenced_at,
+      eligibleAt,
+      purgeLeaseExpiresAt: row.purge_lease_expires_at,
+      updatedAt: row.updated_at,
+    }
+  })
+
+  let cdnPurgeQueueCount = 0
+  let cdnPurgeQueue: MediaCdnPurgeQueueItem[] = []
+  try {
+    const cdnCountRow = await env.DB.prepare(
+      `SELECT COUNT(*) AS count FROM cdn_purge_queue`
+    ).first<{ count: number }>()
+    cdnPurgeQueueCount = Number(cdnCountRow?.count ?? 0)
+
+    const { results: cdnRows } = await env.DB.prepare(
+      `SELECT url, attempts, next_retry_at, updated_at
+       FROM cdn_purge_queue
+       ORDER BY next_retry_at ASC, url ASC
+       LIMIT 30`
+    ).all<{
+      url: string
+      attempts: number
+      next_retry_at: string
+      updated_at: string
+    }>()
+    cdnPurgeQueue = (cdnRows ?? []).map((row) => ({
+      url: row.url,
+      attempts: Number(row.attempts),
+      nextRetryAt: row.next_retry_at,
+      updatedAt: row.updated_at,
+    }))
+  } catch {
+    // Graceful fallback if table is absent in legacy test fixtures
+  }
+
+  return {
+    gcEnabled,
+    gcGraceSeconds,
+    pendingCount: Number(summary?.pending_count ?? 0),
+    pendingBytes: Number(summary?.pending_bytes ?? 0),
+    eligibleCount: Number(summary?.eligible_count ?? 0),
+    purgingCount: Number(summary?.purging_count ?? 0),
+    failedCount: Number(summary?.failed_count ?? 0),
+    cdnPurgeQueueCount,
+    objects,
+    cdnPurgeQueue,
+  }
+}
+
+export async function attachObjectToPoolInDb(
+  env: Env,
+  input: {
+    objectId: string
+    pool: string
+    displayName?: string
+    createdBy: string
+  }
+): Promise<{ asset: MediaAssetDto; alreadyAttached: boolean }> {
+  const objectId = input.objectId.trim()
+  if (!objectId) {
+    throw new MediaAppError("MEDIA_ASSET_NOT_FOUND", 404)
+  }
+
+  const requestedDisplayName = input.displayName?.trim()
+  if (requestedDisplayName && requestedDisplayName.length > 200) {
+    throw new MediaAppError("INVALID_MEDIA_DISPLAY_NAME", 400)
+  }
+
+  const obj = await env.DB.prepare(`SELECT * FROM media_objects WHERE id = ?`)
+    .bind(objectId)
+    .first<MediaObjectRow>()
+  if (!obj || obj.gc_state === "PURGED") {
+    throw new MediaAppError("MEDIA_ASSET_NOT_FOUND", 404)
+  }
+  if (obj.gc_state !== "LIVE") {
+    throw new MediaAppError("MEDIA_ASSET_NOT_AVAILABLE", 409)
+  }
+
+  const existingInPool = await getPoolAssetRowOrNull(env, input.pool, objectId)
+  if (existingInPool?.status === "ACTIVE") {
+    return {
+      asset: toPoolAssetDto(existingInPool),
+      alreadyAttached: true,
+    }
+  }
+
+  const nowIso = new Date().toISOString()
+
+  if (
+    existingInPool &&
+    (existingInPool.status === "TRASHED" || existingInPool.status === "REMOVED")
+  ) {
+    const nextVersion = existingInPool.version + 1
+    const displayName = requestedDisplayName || existingInPool.display_name
+    const originalFilename = existingInPool.original_filename
+    const searchText = normalizeSearchText(displayName, originalFilename)
+    const eventType =
+      existingInPool.status === "TRASHED" ? "RESTORED" : "CREATED"
+    const nextCreatedAt =
+      existingInPool.status === "TRASHED" ? existingInPool.created_at : nowIso
+    const attachedDto: MediaAssetDto = {
+      ...toPoolAssetDto(existingInPool),
+      displayName,
+      status: "ACTIVE",
+      version: nextVersion,
+      createdBy: input.createdBy,
+      createdAt: nextCreatedAt,
+      updatedAt: nowIso,
+      trashedAt: null,
+      deletedAt: null,
+    }
+
+    const [, updateRes] = await env.DB.batch([
+      env.DB.prepare(
+        `UPDATE media_objects
+         SET unreferenced_at = NULL, updated_at = ?
+         WHERE id = ?
+           AND gc_state = 'LIVE'
+           AND EXISTS (
+             SELECT 1 FROM pool_assets
+             WHERE object_id = ? AND pool = ? AND version = ? AND status = ?
+           )`
+      ).bind(
+        nowIso,
+        objectId,
+        objectId,
+        input.pool,
+        existingInPool.version,
+        existingInPool.status
+      ),
+      env.DB.prepare(
+        `UPDATE pool_assets
+         SET display_name = ?,
+             search_text = ?,
+             status = 'ACTIVE',
+             version = ?,
+             created_by = ?,
+             created_at = ?,
+             updated_at = ?,
+             trashed_at = NULL,
+             removed_at = NULL
+         WHERE object_id = ? AND pool = ? AND version = ? AND status = ?
+           AND changes() = 1`
+      ).bind(
+        displayName,
+        searchText,
+        nextVersion,
+        input.createdBy,
+        nextCreatedAt,
+        nowIso,
+        objectId,
+        input.pool,
+        existingInPool.version,
+        existingInPool.status
+      ),
+      buildInsertEventStmt(
+        env.DB,
+        {
+          pool: input.pool,
+          assetId: objectId,
+          assetVersion: nextVersion,
+          eventType,
+          payload: attachedDto,
+          createdAt: nowIso,
+        },
+        { onlyIfUpdated: true }
+      ),
+    ])
+
+    if ((updateRes?.meta?.changes ?? 0) === 1) {
+      const fresh = await getPoolAssetRowOrNull(env, input.pool, objectId)
+      if (fresh) {
+        return { asset: toPoolAssetDto(fresh), alreadyAttached: false }
+      }
+    }
+
+    const raced = await getPoolAssetRowOrNull(env, input.pool, objectId)
+    if (raced?.status === "ACTIVE") {
+      return { asset: toPoolAssetDto(raced), alreadyAttached: true }
+    }
+    throw new MediaAppError("MEDIA_ASSET_NOT_AVAILABLE", 409)
+  }
+
+  // Derive default displayName / originalFilename from an existing ref in any pool
+  const templateRef = await env.DB.prepare(
+    `SELECT display_name, original_filename
+     FROM pool_assets
+     WHERE object_id = ?
+     ORDER BY CASE status WHEN 'ACTIVE' THEN 0 WHEN 'TRASHED' THEN 1 ELSE 2 END ASC, created_at ASC
+     LIMIT 1`
+  )
+    .bind(objectId)
+    .first<{ display_name: string; original_filename: string }>()
+
+  const fallbackFilename =
+    obj.object_key.split("/").pop()?.trim() || `${objectId}.bin`
+  const originalFilename = templateRef?.original_filename || fallbackFilename
+  const displayName =
+    requestedDisplayName || templateRef?.display_name || originalFilename
+  const searchText = normalizeSearchText(displayName, originalFilename)
+
+  const attachedDto: MediaAssetDto = {
+    id: obj.id,
+    pool: input.pool,
+    displayName,
+    objectKey: obj.object_key,
+    publicUrl: obj.public_url,
+    originalFilename,
+    mimeType: obj.mime_type as AcceptedImageMime,
+    sizeBytes: Number(obj.size_bytes),
+    width: obj.width ?? null,
+    height: obj.height ?? null,
+    sha256: obj.sha256 ?? null,
+    etag: obj.etag,
+    status: "ACTIVE",
+    version: 1,
+    createdBy: input.createdBy,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    trashedAt: null,
+    deletedAt: null,
+  }
+
+  const [, insertRes] = await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE media_objects
+       SET unreferenced_at = NULL, updated_at = ?
+       WHERE id = ?
+         AND gc_state = 'LIVE'
+         AND NOT EXISTS (
+           SELECT 1 FROM pool_assets WHERE object_id = ? AND pool = ?
+         )`
+    ).bind(nowIso, objectId, objectId, input.pool),
+    env.DB.prepare(
+      `INSERT INTO pool_assets (
+         object_id, pool, display_name, original_filename, search_text,
+         status, version, created_by, created_at, updated_at, trashed_at, removed_at
+       )
+       SELECT ?, ?, ?, ?, ?, 'ACTIVE', 1, ?, ?, ?, NULL, NULL
+       WHERE changes() = 1`
+    ).bind(
+      objectId,
+      input.pool,
+      displayName,
+      originalFilename,
+      searchText,
+      input.createdBy,
+      nowIso,
+      nowIso
+    ),
+    buildInsertEventStmt(
+      env.DB,
+      {
+        pool: input.pool,
+        assetId: objectId,
+        assetVersion: 1,
+        eventType: "CREATED",
+        payload: attachedDto,
+        createdAt: nowIso,
+      },
+      { onlyIfUpdated: true }
+    ),
+  ])
+
+  if ((insertRes?.meta?.changes ?? 0) === 1) {
+    const fresh = await getPoolAssetRowOrNull(env, input.pool, objectId)
+    if (fresh) {
+      return { asset: toPoolAssetDto(fresh), alreadyAttached: false }
+    }
+  }
+
+  const raced = await getPoolAssetRowOrNull(env, input.pool, objectId)
+  if (raced?.status === "ACTIVE") {
+    return { asset: toPoolAssetDto(raced), alreadyAttached: true }
+  }
+  throw new MediaAppError("MEDIA_ASSET_NOT_AVAILABLE", 409)
 }

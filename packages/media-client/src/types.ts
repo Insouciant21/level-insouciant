@@ -219,6 +219,52 @@ export type UnlinkMediaAssetResult = {
   version: number
 }
 
+export type MediaBatchUnlinkResult = {
+  succeeded: UnlinkMediaAssetResult[]
+  failed: Array<{ id: string; error: string }>
+}
+
+export type MediaGcObjectSummary = {
+  id: string
+  objectKey: string
+  publicUrl: string
+  mimeType: AcceptedImageMime
+  sizeBytes: number
+  gcState: "LIVE" | "PURGING" | "PURGE_FAILED"
+  unreferencedAt: string | null
+  eligibleAt: string | null
+  purgeLeaseExpiresAt: string | null
+  updatedAt: string
+}
+
+export type MediaCdnPurgeQueueItem = {
+  url: string
+  attempts: number
+  nextRetryAt: string
+  updatedAt: string
+}
+
+export type MediaGcStatus = {
+  gcEnabled: boolean
+  gcGraceSeconds: number
+  pendingCount: number
+  pendingBytes: number
+  eligibleCount: number
+  purgingCount: number
+  failedCount: number
+  cdnPurgeQueueCount: number
+  objects: MediaGcObjectSummary[]
+  cdnPurgeQueue: MediaCdnPurgeQueueItem[]
+}
+
+export type MediaGcRunResult = {
+  recovered: number
+  expired: number
+  failed: number
+  purged: number
+  status: MediaGcStatus
+}
+
 export type MediaErrorCode =
   | "AUTH_REQUIRED"
   | "FORBIDDEN"
