@@ -126,6 +126,10 @@ describe("MDX render work", () => {
       expect(html).toContain(
         'src="https://pic.moeblue.top/cdn-cgi/image/width=1440,fit=scale-down,format=auto,quality=84,onerror=redirect/media/shot.png"'
       )
+      expect(html).toContain('data-lightbox-image=""')
+      expect(html).toContain(
+        'data-lightbox-src="https://pic.moeblue.top/media/shot.png"'
+      )
       expect(html).toContain('src="https://pic.moeblue.top/media/anim.gif"')
       expect(html).toContain('src="https://other.example.com/pic.png"')
     } finally {

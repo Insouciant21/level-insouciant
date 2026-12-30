@@ -118,8 +118,10 @@ const readingMinutes = estimateReadingMinutes(article.content)
               {/* Object-storage domains are runtime-configured, so this URL cannot be statically allowlisted. */}
               <img
                 src={resolveBlogMediaUrl(article.cover, "display")}
+                data-lightbox-image=""
+                data-lightbox-src={article.cover}
                 alt={article.title}
-                class="aspect-video max-h-[24rem] w-full rounded-[0.1875rem] object-cover"
+                class="aspect-video max-h-[24rem] w-full cursor-zoom-in rounded-[0.1875rem] object-cover"
                 fetchpriority="high"
               />
               <figcaption class="mt-2 flex items-center justify-between px-1 font-mono text-[0.62rem] tracking-[0.18em] text-muted-foreground uppercase">
@@ -181,32 +183,87 @@ const readingMinutes = estimateReadingMinutes(article.content)
         </div>
       </section>
     ) : null}
+
+    <dialog
+      data-article-lightbox=""
+      aria-label="图片放大预览"
+      class="fixed inset-0 m-auto max-h-[96dvh] max-w-[96vw] overflow-visible border-0 bg-transparent p-0 text-white backdrop:bg-black/82 backdrop:backdrop-blur-xs open:flex open:items-center open:justify-center"
+    >
+      <div
+        data-lightbox-frame=""
+        class="flex max-h-[94dvh] max-w-[94vw] flex-col overflow-hidden rounded-lg border border-white/15 bg-[#121512]/95 shadow-2xl"
+      >
+        <div class="flex items-center justify-between gap-4 border-b border-white/10 px-4 py-2.5 text-xs">
+          <span
+            data-lightbox-caption=""
+            class="min-w-0 truncate font-mono text-white/85"
+          >
+            原图预览
+          </span>
+          <div class="flex shrink-0 items-center gap-2">
+            <a
+              data-lightbox-open=""
+              href="#"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="rounded border border-white/20 px-2.5 py-1 font-mono text-[11px] text-white/85 transition hover:border-white/50 hover:text-white"
+            >
+              打开原图
+            </a>
+            <button
+              type="button"
+              data-lightbox-close=""
+              aria-label="关闭图片预览"
+              class="rounded border border-white/20 px-2.5 py-1 font-mono text-[11px] text-white/85 transition hover:border-white/50 hover:text-white"
+            >
+              关闭 (ESC)
+            </button>
+          </div>
+        </div>
+        <div class="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-black/40 p-3 sm:p-5">
+          <img
+            data-lightbox-img=""
+            alt=""
+            class="max-h-[80dvh] max-w-[88vw] rounded object-contain select-none"
+          />
+        </div>
+      </div>
+    </dialog>
   </main>
 </BaseLayout>
 <script>
-  document.addEventListener("click", async (event) => {
-    const button =
-      event.target instanceof Element
-        ? event.target.closest<HTMLButtonElement>("[data-copy-code]")
-        : null
-    if (!button) return
-    try {
-      await navigator.clipboard.writeText(button.dataset.copyCode ?? "")
-      button.dataset.copied = "true"
-      button.setAttribute("aria-label", "代码已复制")
-      const label = button.querySelector("[data-copy-label]")
-      if (label) label.textContent = "已复制"
-    } catch {
-      const label = button.querySelector("[data-copy-label]")
-      if (label) label.textContent = "复制失败"
-    }
-    setTimeout(() => {
-      if (button.isConnected) {
-        button.dataset.copied = "false"
-        button.setAttribute("aria-label", "复制代码")
+  import { initArticleLightbox } from "@/lib/article-lightbox"
+
+  initArticleLightbox(document)
+
+  const COPY_BOUND_KEY = "__levelInsouciantCopyCodeBound"
+  const win = window as unknown as Record<string, unknown>
+  if (!win[COPY_BOUND_KEY]) {
+    win[COPY_BOUND_KEY] = true
+    document.addEventListener("click", async (event) => {
+      const button =
+        event.target instanceof Element
+          ? event.target.closest<HTMLButtonElement>("[data-copy-code]")
+          : null
+      if (!button) return
+      try {
+        await navigator.clipboard.writeText(button.dataset.copyCode ?? "")
+        button.dataset.copied = "true"
+        button.setAttribute("aria-label", "代码已复制")
         const label = button.querySelector("[data-copy-label]")
-        if (label) label.textContent = "复制"
+        if (label) label.textContent = "已复制"
+      } catch {
+        const label = button.querySelector("[data-copy-label]")
+        if (label) label.textContent = "复制失败"
       }
-    }, 2000)
-  })
+      setTimeout(() => {
+        if (button.isConnected) {
+          button.dataset.copied = "false"
+          button.setAttribute("aria-label", "复制代码")
+          const label = button.querySelector("[data-copy-label]")
+          if (label) label.textContent = "复制"
+        }
+      }, 2000)
+    })
+  }
 </script>

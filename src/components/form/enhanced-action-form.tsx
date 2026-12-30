@@ -21,6 +21,10 @@ type EnhancedActionFormProps = {
   children: React.ReactNode
   validate?: (formData: FormData) => string | null
   errorClassName?: string
+  formRef?: React.Ref<HTMLFormElement>
+  onBeforeSubmit?: (formData: FormData) => void
+  onSuccess?: (result: { redirectTo?: string }) => boolean | void
+  onNativeSubmit?: () => void
   /** Test / override hook; defaults to a full-document navigation. */
   navigate?: (url: string) => void
 }
@@ -42,6 +46,10 @@ export function EnhancedActionForm({
   children,
   validate,
   errorClassName,
+  formRef,
+  onBeforeSubmit,
+  onSuccess,
+  onNativeSubmit,
   navigate = defaultNavigate,
 }: EnhancedActionFormProps) {
   const [pending, setPending] = React.useState(false)
@@ -52,6 +60,7 @@ export function EnhancedActionForm({
   async function handleSubmit(event: React.SubmitEvent<HTMLFormElement>) {
     if (!enhanced) {
       // Unknown action mapping: fall back to native form submission.
+      onNativeSubmit?.()
       return
     }
     event.preventDefault()
@@ -71,6 +80,7 @@ export function EnhancedActionForm({
     pendingRef.current = true
     setPending(true)
     setError(null)
+    onBeforeSubmit?.(formData)
 
     try {
       const result = await runClientFormAction(action, formData)
@@ -81,8 +91,14 @@ export function EnhancedActionForm({
         return
       }
 
-      const redirectTo = result.data?.redirectTo
-      if (typeof redirectTo === "string" && redirectTo) {
+      const redirectTo =
+        typeof result.data?.redirectTo === "string" && result.data.redirectTo
+          ? result.data.redirectTo
+          : undefined
+
+      const shouldContinueNavigation = onSuccess?.({ redirectTo }) !== false
+
+      if (shouldContinueNavigation && redirectTo) {
         navigate(safeRedirect(redirectTo))
         // Keep pending=true until the browser unloads the page.
         return
@@ -100,6 +116,7 @@ export function EnhancedActionForm({
   return (
     <EnhancedActionFormContext.Provider value={{ pending }}>
       <form
+        ref={formRef}
         method="post"
         data-astro-reload=""
         action={action}
