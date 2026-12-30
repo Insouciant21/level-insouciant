@@ -17,7 +17,7 @@ type MediaAssetCardProps = {
   priority?: boolean
   onOpen: (asset: MediaAssetSummary) => void
   onChanged: (updatedAsset?: MediaAssetSummary) => void
-  onDeleted: (assetId: string, options?: { cachePurged?: boolean | null }) => void
+  onDeleted: (assetId: string) => void
   onOperationError?: (message: string | null) => void
 }
 
@@ -81,8 +81,8 @@ const MediaAssetCard = memo(function MediaAssetCard({
       mode === "purge" &&
       !window.confirm(
         asset.linkedArticleCount > 0
-          ? `确认彻底删除「${asset.displayName}」？该操作不可逆：将永久删除 R2 原图，确认删除后再清理 ${asset.linkedArticleCount} 篇关联文章的正文和封面引用（若已配置 Zone 凭据，将尝试清除 CDN 缓存）。`
-          : `确认彻底删除「${asset.displayName}」？该操作不可逆，将永久删除 R2 原图（若已配置 Zone 凭据，将尝试清除 CDN 缓存）。`
+          ? `确认彻底移除「${asset.displayName}」？该操作不可逆：博客将先清理 ${asset.linkedArticleCount} 篇关联文章的正文和封面引用，再向图床发出移除博客池引用的请求（若无其他池引用，图床后台将自动回收原图）。`
+          : `确认彻底移除「${asset.displayName}」？该操作不可逆：将从博客媒体库移除该引用（若无其他池引用，图床后台将自动回收原图）。`
       )
     ) {
       return
@@ -101,26 +101,23 @@ const MediaAssetCard = memo(function MediaAssetCard({
             : await deleteMediaAsset(asset.id)
 
       if (result.status === "DELETE_FAILED") {
-        const message =
-          result.affectedArticleCount > 0
-            ? `远端彻底删除失败（已清理 ${result.affectedArticleCount} 篇关联文章引用），请排查后点击重试。`
-            : "远端彻底删除失败，请排查后点击重试。"
+        const message = result.pendingReferenceCleanup
+          ? `已清理 ${result.affectedArticleCount} 篇关联文章引用，仍有剩余引用待清理，请点击重试继续。`
+          : result.affectedArticleCount > 0
+            ? `已清理 ${result.affectedArticleCount} 篇关联文章引用，但向图床移除池引用失败，请排查后点击重试。`
+            : "向图床移除池引用失败，请排查后点击重试。"
         setError(message)
         onOperationError?.(message)
         onChanged()
       } else if (result.pendingReferenceCleanup) {
-        const cacheHint =
-          result.cachePurged === false
-            ? "（CDN 缓存清除未成功，原图链接可能在边缘节点短期缓存）"
-            : ""
-        const message = `远端原图已删除，已清理 ${result.affectedArticleCount} 篇关联文章引用，仍有剩余引用待清理，请点击重试清理引用${cacheHint}。`
+        const message = `已清理 ${result.affectedArticleCount} 篇关联文章引用，仍有剩余引用待清理，请点击重试清理引用。`
         setError(message)
         onOperationError?.(message)
         onChanged()
       } else if (result.status === "TRASHED") {
         onChanged()
       } else {
-        onDeleted(asset.id, { cachePurged: result.cachePurged })
+        onDeleted(asset.id)
       }
     } catch (deleteError) {
       const message =
@@ -230,11 +227,11 @@ const MediaAssetCard = memo(function MediaAssetCard({
 
         {asset.status === "DELETE_FAILED" ? (
           <p className="mt-2 text-xs text-[var(--admin-warning)]">
-            远端彻底删除未完成，关联文章引用暂未改动；如已修复权限或网络问题，请点击下方重试彻底删除。
+            池引用移除未完成；如已修复权限或网络问题，请点击下方重试移除。
           </p>
         ) : asset.status === "DELETED" && asset.linkedArticleCount > 0 ? (
           <p className="mt-2 text-xs text-[var(--admin-warning)]">
-            远端原图已删除，但仍有 {asset.linkedArticleCount} 篇关联文章引用待清理；修复文章或冲突后请点击下方重试清理。
+            博客池引用已移除，但仍有 {asset.linkedArticleCount} 篇关联文章引用待清理；修复文章或冲突后请点击下方重试清理。
           </p>
         ) : null}
 

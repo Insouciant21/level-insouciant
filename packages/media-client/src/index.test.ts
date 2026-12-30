@@ -172,7 +172,7 @@ describe("media service client", () => {
       Response.json({ error: "MEDIA_ASSET_VERSION_CONFLICT" }, { status: 409 })
     )
 
-    await expect(client.purgeAsset("a1", 2)).rejects.toMatchObject({
+    await expect(client.unlinkAsset("a1", 2)).rejects.toMatchObject({
       name: "MediaServiceError",
       code: "MEDIA_ASSET_VERSION_CONFLICT",
       status: 409,
@@ -185,27 +185,18 @@ describe("media service client", () => {
       status: 200,
     } satisfies Partial<MediaServiceError>)
 
-    // Runtime validation of purgeAsset responses
+    // Runtime validation of unlinkAsset responses
     mockFetch.mockResolvedValueOnce(Response.json({}, { status: 200 }))
-    await expect(client.purgeAsset("a1", 2)).rejects.toMatchObject({
+    await expect(client.unlinkAsset("a1", 2)).rejects.toMatchObject({
       name: "MediaServiceError",
       code: "MEDIA_SERVICE_UNAVAILABLE",
       status: 502,
     } satisfies Partial<MediaServiceError>)
 
     mockFetch.mockResolvedValueOnce(
-      Response.json({ assetId: "a1", status: "PURGING" }, { status: 202 })
+      Response.json({ assetId: "a1", status: "DELETED" }, { status: 200 })
     )
-    await expect(client.purgeAsset("a1", 2)).rejects.toMatchObject({
-      name: "MediaServiceError",
-      code: "MEDIA_SERVICE_UNAVAILABLE",
-      status: 502,
-    } satisfies Partial<MediaServiceError>)
-
-    mockFetch.mockResolvedValueOnce(
-      Response.json({ assetId: "other-id", status: "DELETED" }, { status: 200 })
-    )
-    await expect(client.purgeAsset("a1", 2)).rejects.toMatchObject({
+    await expect(client.unlinkAsset("a1", 2)).rejects.toMatchObject({
       name: "MediaServiceError",
       code: "MEDIA_SERVICE_UNAVAILABLE",
       status: 502,
@@ -213,18 +204,10 @@ describe("media service client", () => {
 
     mockFetch.mockResolvedValueOnce(
       Response.json(
-        { assetId: "a1", status: "DELETED", cachePurged: true },
+        { assetId: "other-id", pool: "blog", status: "REMOVED", version: 3 },
         { status: 200 }
       )
     )
-    await expect(client.purgeAsset("a1", 2)).resolves.toEqual({
-      assetId: "a1",
-      status: "DELETED",
-      cachePurged: true,
-    })
-
-    // Runtime validation of unlinkAsset responses
-    mockFetch.mockResolvedValueOnce(Response.json({}, { status: 200 }))
     await expect(client.unlinkAsset("a1", 2)).rejects.toMatchObject({
       name: "MediaServiceError",
       code: "MEDIA_SERVICE_UNAVAILABLE",

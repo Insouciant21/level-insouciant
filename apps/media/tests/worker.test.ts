@@ -466,8 +466,8 @@ describe("media worker core", () => {
     )
     expect(staleUnlink.status).toBe(409)
 
-    // Transitional /purge compatibility alias delegates to pool unlink (no direct R2 purge) and enforces expectedVersion
-    const staleCompatPurge = await SELF.fetch(
+    // Legacy /api/v1/assets/:id/purge endpoint is removed (clients use /unlink; physical purge is background GC only)
+    const legacyPurge = await SELF.fetch(
       `https://media.test/api/v1/assets/${asset.id}/purge`,
       {
         method: "POST",
@@ -475,10 +475,10 @@ describe("media worker core", () => {
           Authorization: `Bearer ${blog.secret}`,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ expectedVersion: 4 }),
+        body: JSON.stringify({ expectedVersion: 5 }),
       }
     )
-    expect(staleCompatPurge.status).toBe(409)
+    expect(legacyPurge.status).toBe(404)
 
     // Unlink with matching version 5 -> REMOVED; R2 object stays alive until background GC grace window passes
     const unlinkOk = await SELF.fetch(
@@ -2271,8 +2271,8 @@ describe("media worker core", () => {
       method: "POST",
       headers: { Authorization: `Bearer ${blog.secret}` },
     })
-    const compatPurge = await SELF.fetch(
-      `https://media.test/api/v1/assets/${asset1.id}/purge`,
+    const unlink1 = await SELF.fetch(
+      `https://media.test/api/v1/assets/${asset1.id}/unlink`,
       {
         method: "POST",
         headers: {
@@ -2282,11 +2282,12 @@ describe("media worker core", () => {
         body: JSON.stringify({ expectedVersion: 2 }),
       }
     )
-    expect(compatPurge.status).toBe(200)
-    expect(await compatPurge.json()).toEqual({
+    expect(unlink1.status).toBe(200)
+    expect(await unlink1.json()).toEqual({
       assetId: asset1.id,
-      status: "DELETED",
-      cachePurged: null,
+      pool: "blog",
+      status: "REMOVED",
+      version: 3,
     })
 
     // Immediately re-upload identical bytes BEFORE GC runs -> must succeed cleanly with a fresh object

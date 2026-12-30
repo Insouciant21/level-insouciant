@@ -41,7 +41,6 @@ function MediaLibrary({ initialData }: MediaLibraryProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [isSyncing, setIsSyncing] = useState(false)
   const [syncError, setSyncError] = useState<string | null>(null)
-  const [cachePurgeWarning, setCachePurgeWarning] = useState<string | null>(null)
   const [operationError, setOperationError] = useState<string | null>(null)
 
   useEffect(() => {
@@ -207,15 +206,8 @@ function MediaLibrary({ initialData }: MediaLibraryProps) {
   )
 
   const handleAssetDeleted = useCallback(
-    (assetId: string, options?: { cachePurged?: boolean | null }) => {
+    (assetId: string) => {
       setSelectedId((current) => (current === assetId ? null : current))
-      if (options?.cachePurged === false) {
-        setCachePurgeWarning(
-          "原图已从 R2 永久删除，但 CDN 缓存清除失败，旧链接在缓存过期前仍可能短暂可访问。"
-        )
-      } else {
-        setCachePurgeWarning(null)
-      }
       queryClient.removeQueries({
         queryKey: ["admin-media-details", assetId],
         exact: true,
@@ -336,12 +328,6 @@ function MediaLibrary({ initialData }: MediaLibraryProps) {
           className="border border-[var(--admin-danger)]/30 bg-[var(--admin-danger)]/10 px-4 py-3 text-sm text-[var(--admin-danger)]"
         >
           {operationError}
-        </div>
-      ) : null}
-
-      {cachePurgeWarning ? (
-        <div className="border border-[var(--admin-warning)]/30 bg-[var(--admin-warning)]/10 px-4 py-3 text-sm text-[var(--admin-warning)]">
-          {cachePurgeWarning}
         </div>
       ) : null}
 

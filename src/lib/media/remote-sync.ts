@@ -56,12 +56,13 @@ function mapRemoteStatusToLocal(
       return "ACTIVE"
     case "TRASHED":
       return "TRASHED"
+    case "REMOVED":
+    case "DELETED":
+      return "DELETED"
     case "PURGING":
       return "DELETING"
     case "PURGE_FAILED":
       return "DELETE_FAILED"
-    case "DELETED":
-      return "DELETED"
     default:
       return null
   }
@@ -606,7 +607,10 @@ async function runIncrementalSync(
             for (const event of batch.events) {
               if (event.payload) {
                 await upsertProjectedMediaAsset(tx, event.payload)
-              } else if (event.eventType === "PURGED") {
+              } else if (
+                event.eventType === "UNLINKED" ||
+                event.eventType === "PURGED"
+              ) {
                 const existing = await tx.mediaAsset.findUnique?.({
                   where: { id: event.assetId },
                   select: {
