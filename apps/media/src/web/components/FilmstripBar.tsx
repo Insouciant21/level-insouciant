@@ -2,25 +2,33 @@ import { useEffect, useRef } from "react"
 import type { MediaAssetDto } from "@level-insouciant/media-client"
 import { ChevronLeft, ChevronRight, Maximize2 } from "lucide-react"
 
-import { resolveMediaPreviewUrl, type DeliveryConfig } from "../utils"
+import {
+  getAssetSelectionKey,
+  resolveMediaPreviewUrl,
+  type DeliveryConfig,
+} from "../utils"
 
 export function FilmstripBar({
   items,
-  selectedId,
+  selectedKey,
+  isGlobalObjectView = false,
   delivery,
   onSelect,
   onOpenLightbox,
 }: {
   items: MediaAssetDto[]
-  selectedId: string | null
+  selectedKey: string | null
+  isGlobalObjectView?: boolean
   delivery?: DeliveryConfig
   onSelect: (asset: MediaAssetDto) => void
   onOpenLightbox: (asset: MediaAssetDto) => void
 }) {
   const activeRef = useRef<HTMLButtonElement | null>(null)
 
-  const selectedIndex = selectedId
-    ? items.findIndex((item) => item.id === selectedId)
+  const selectedIndex = selectedKey
+    ? items.findIndex(
+        (item) => getAssetSelectionKey(item, isGlobalObjectView) === selectedKey
+      )
     : -1
   const currentAsset =
     selectedIndex >= 0 ? items[selectedIndex] : (items[0] ?? null)
@@ -31,7 +39,7 @@ export function FilmstripBar({
       inline: "center",
       block: "nearest",
     })
-  }, [selectedId])
+  }, [selectedKey])
 
   if (items.length === 0) return null
 
@@ -70,10 +78,11 @@ export function FilmstripBar({
 
       <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto px-1 py-0.5">
         {items.map((asset) => {
-          const isSelected = asset.id === selectedId
+          const itemKey = getAssetSelectionKey(asset, isGlobalObjectView)
+          const isSelected = itemKey === selectedKey
           return (
             <button
-              key={asset.id}
+              key={itemKey}
               ref={isSelected ? activeRef : undefined}
               type="button"
               onClick={() => onSelect(asset)}

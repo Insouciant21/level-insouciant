@@ -232,9 +232,11 @@ describe("Admin API, Dynamic Pools & Token Lifecycle", () => {
       email: string
       gcEnabled: boolean
       pools: MediaPoolDto[]
+      purgePolicy?: unknown
     }
     expect(meJson.email).toBe("insouciant21@outlook.com")
     expect(meJson.gcEnabled).toBe(true)
+    expect("purgePolicy" in meJson).toBe(false)
     expect(meJson.pools.map((p) => [p.name, p.managedBy])).toEqual([
       ["default", "admin"],
       ["blog", "external"],
@@ -513,8 +515,44 @@ describe("Admin API, Dynamic Pools & Token Lifecycle", () => {
       error: "MEDIA_POOL_EXTERNALLY_MANAGED",
     })
 
-    // Transitional legacy /admin-api/assets/:id/purge also blocks external pool (`blog`)
-    const blogCompatPurge = await adminApp.fetch(
+    // External pool (`blog`) unlink and batch routes are strictly blocked with 403
+    const blogAdminUnlink = await adminApp.fetch(
+      new Request(
+        `https://media.test/admin-api/pools/blog/assets/${sharedAsset.id}/unlink`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: "https://media.test",
+          },
+          body: JSON.stringify({ expectedVersion: 1 }),
+        }
+      ),
+      env
+    )
+    expect(blogAdminUnlink.status).toBe(403)
+    expect(await blogAdminUnlink.json()).toEqual({
+      error: "MEDIA_POOL_EXTERNALLY_MANAGED",
+    })
+
+    const blogAdminBatchTrash = await adminApp.fetch(
+      new Request("https://media.test/admin-api/pools/blog/assets/batch-trash", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://media.test",
+        },
+        body: JSON.stringify({ ids: [sharedAsset.id] }),
+      }),
+      env
+    )
+    expect(blogAdminBatchTrash.status).toBe(403)
+    expect(await blogAdminBatchTrash.json()).toEqual({
+      error: "MEDIA_POOL_EXTERNALLY_MANAGED",
+    })
+
+    // Deprecated transitional legacy /admin-api/assets/:id/purge route is removed (404)
+    const legacyPurgeRes = await adminApp.fetch(
       new Request(
         `https://media.test/admin-api/assets/${sharedAsset.id}/purge`,
         {
@@ -523,17 +561,50 @@ describe("Admin API, Dynamic Pools & Token Lifecycle", () => {
             "Content-Type": "application/json",
             Origin: "https://media.test",
           },
-          body: JSON.stringify({ pool: "blog", expectedVersion: 1 }),
+          body: JSON.stringify({ expectedVersion: 1 }),
         }
       ),
       env
     )
-    expect(blogCompatPurge.status).toBe(403)
-    expect(await blogCompatPurge.json()).toEqual({
-      error: "MEDIA_POOL_EXTERNALLY_MANAGED",
-    })
+    expect(legacyPurgeRes.status).toBe(404)
 
-    // Admin-managed pool (`wiki`) supports trash + unlink directly from Admin API without touching `blog`
+    // Admin-managed pool (`wiki`) supports batch trash/restore and explicit unlink without touching `blog`
+    const wikiBatchTrash = await adminApp.fetch(
+      new Request("https://media.test/admin-api/pools/wiki/assets/batch-trash", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://media.test",
+        },
+        body: JSON.stringify({ ids: [sharedAsset.id] }),
+      }),
+      env
+    )
+    expect(wikiBatchTrash.status).toBe(200)
+    expect(
+      ((await wikiBatchTrash.json()) as { succeeded: MediaAssetDto[] }).succeeded
+    ).toHaveLength(1)
+
+    const wikiBatchRestore = await adminApp.fetch(
+      new Request(
+        "https://media.test/admin-api/pools/wiki/assets/batch-restore",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: "https://media.test",
+          },
+          body: JSON.stringify({ ids: [sharedAsset.id] }),
+        }
+      ),
+      env
+    )
+    expect(wikiBatchRestore.status).toBe(200)
+    expect(
+      ((await wikiBatchRestore.json()) as { succeeded: MediaAssetDto[] })
+        .succeeded
+    ).toHaveLength(1)
+
     const wikiAdminTrash = await adminApp.fetch(
       new Request(
         `https://media.test/admin-api/pools/wiki/assets/${sharedAsset.id}/trash`,
@@ -555,7 +626,7 @@ describe("Admin API, Dynamic Pools & Token Lifecycle", () => {
             "Content-Type": "application/json",
             Origin: "https://media.test",
           },
-          body: JSON.stringify({ expectedVersion: 2 }),
+          body: JSON.stringify({ expectedVersion: 4 }),
         }
       ),
       env

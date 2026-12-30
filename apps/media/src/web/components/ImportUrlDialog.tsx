@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState, type FormEvent } from "react"
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react"
 import { Dialog } from "@base-ui/react/dialog"
-import type { MediaAssetDto } from "@level-insouciant/media-client"
+import type { MediaAssetDto, MediaPoolDto } from "@level-insouciant/media-client"
 import { Link2, LoaderCircle, X } from "lucide-react"
 
 import { importAdminImageUrl } from "../api"
@@ -8,13 +8,22 @@ import { formatMediaError } from "../utils"
 
 export function ImportUrlDialog({
   open,
+  pools,
+  defaultPool,
   onOpenChange,
   onImported,
 }: {
   open: boolean
+  pools: MediaPoolDto[]
+  defaultPool: string
   onOpenChange: (open: boolean) => void
   onImported: (result: { asset: MediaAssetDto; deduplicated: boolean }) => void
 }) {
+  const writablePools = useMemo(
+    () => pools.filter((p) => p.managedBy === "admin"),
+    [pools]
+  )
+  const [targetPool, setTargetPool] = useState(defaultPool)
   const [url, setUrl] = useState("")
   const [displayName, setDisplayName] = useState("")
   const [submitting, setSubmitting] = useState(false)
@@ -31,14 +40,19 @@ export function ImportUrlDialog({
   }, [])
 
   useEffect(() => {
-    if (!open) {
+    if (open) {
+      const validDefault = writablePools.some((p) => p.name === defaultPool)
+        ? defaultPool
+        : (writablePools[0]?.name ?? "default")
+      setTargetPool(validDefault)
+    } else {
       reqIdRef.current += 1
       setUrl("")
       setDisplayName("")
       setError(null)
       setSubmitting(false)
     }
-  }, [open])
+  }, [defaultPool, open, writablePools])
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault()
@@ -49,6 +63,7 @@ export function ImportUrlDialog({
     setError(null)
     try {
       const result = await importAdminImageUrl({
+        pool: targetPool,
         url: trimmedUrl,
         displayName: displayName.trim() || undefined,
       })
@@ -97,6 +112,28 @@ export function ImportUrlDialog({
               onSubmit={(e) => void handleSubmit(e)}
               className="mt-4 space-y-3.5"
             >
+              <div>
+                <label
+                  htmlFor="import-pool-select"
+                  className="block text-xs font-medium text-fg"
+                >
+                  目标资产池
+                </label>
+                <select
+                  id="import-pool-select"
+                  disabled={submitting}
+                  value={targetPool}
+                  onChange={(e) => setTargetPool(e.target.value)}
+                  className="mt-1.5 h-9 w-full rounded-lg border border-border-strong bg-surface-subtle px-3 text-xs text-fg outline-none focus:border-accent focus:ring-2 focus:ring-accent/20 disabled:opacity-60"
+                >
+                  {writablePools.map((pool) => (
+                    <option key={pool.name} value={pool.name}>
+                      {pool.displayName} ({pool.name})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
               <div>
                 <label
                   htmlFor="import-url-input"
