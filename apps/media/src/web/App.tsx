@@ -15,6 +15,7 @@ import {
   type AcceptedImageMime,
   type MediaAssetDto,
   type MediaAssetSort,
+  type MediaGcStatus,
   type MediaPoolDto,
   type MediaStorageStats,
 } from "@level-insouciant/media-client"
@@ -51,15 +52,19 @@ import {
 } from "lucide-react"
 
 import {
+  attachAdminObjectToPool,
   batchRestoreAdminAssets,
   batchTrashAdminAssets,
+  batchUnlinkAdminAssets,
   fetchAdminAssets,
+  fetchGcStatus,
   fetchMe,
   fetchPools,
   fetchStorageStats,
   renameAdminAsset,
   restoreAdminAsset,
   trashAdminAsset,
+  triggerGcRun,
   unlinkAdminAsset,
   uploadAdminFile,
   type AdminMeResponse,
@@ -84,12 +89,17 @@ import {
   StudioToastProvider,
 } from "./components/StudioToast"
 import { TrashView } from "./components/TrashView"
+import { UploadPreprocessPopover } from "./components/UploadPreprocessPopover"
 import {
   EmptyLightTableDropzone,
   GlobalDropOverlay,
   UploadQueueHud,
   type UploadQueueItem,
 } from "./components/UploadHud"
+import {
+  preprocessImageForUpload,
+  useUploadPreprocessSettings,
+} from "./image-preprocess"
 import {
   formatAssetByCopyPreset,
   getCopyPresetLabel,
@@ -292,10 +302,18 @@ function StudioApp() {
     setActivePreset: setActiveCopyPreset,
     setCustomTemplate: setCustomCopyTemplate,
   } = useCopyPreset()
+  const {
+    settings: preprocessSettings,
+    updateSettings: updatePreprocessSettings,
+  } = useUploadPreprocessSettings()
+  const preprocessSettingsRef = useRef(preprocessSettings)
+  preprocessSettingsRef.current = preprocessSettings
   const isMdUp = useMediaQuery("(min-width: 48rem)")
   const isXlUp = useMediaQuery("(min-width: 80rem)")
 
   const [me, setMe] = useState<AdminMeResponse | null>(null)
+  const maxFileSizeRef = useRef<number | undefined>(undefined)
+  maxFileSizeRef.current = me?.maxFileSize
   const [authError, setAuthError] = useState<string | null>(null)
   const [tab, setTab] = useState<TabKey>("library")
 
@@ -327,10 +345,14 @@ function StudioApp() {
   const [loading, setLoading] = useState(false)
   const [inspectorRefreshNonce, setInspectorRefreshNonce] = useState(0)
 
-  // Storage overview & URL import modal
+  // Storage overview, GC status & URL import modal
   const [stats, setStats] = useState<MediaStorageStats | null>(null)
   const [statsLoading, setStatsLoading] = useState(false)
   const [statsError, setStatsError] = useState<string | null>(null)
+  const [gcStatus, setGcStatus] = useState<MediaGcStatus | null>(null)
+  const [gcLoading, setGcLoading] = useState(false)
+  const [gcRunning, setGcRunning] = useState(false)
+  const [gcError, setGcError] = useState<string | null>(null)
   const [storageDialogOpen, setStorageDialogOpen] = useState(false)
   const [importDialogOpen, setImportDialogOpen] = useState(false)
 
@@ -345,6 +367,22 @@ function StudioApp() {
   const [lightboxId, setLightboxId] = useState<string | null>(null)
   const [unlinkTarget, setUnlinkTarget] = useState<MediaAssetDto | null>(null)
   const [unlinking, setUnlinking] = useState(false)
+  const [batchUnlinkConfirm, setBatchUnlinkConfirm] = useState<
+    | {
+        mode: "selected"
+        items: MediaAssetDto[]
+        sharedCount: number
+        zeroRefCount: number
+      }
+    | {
+        mode: "empty-pool"
+        poolName: string
+        poolDisplayName: string
+        totalCount: number
+      }
+    | null
+  >(null)
+  const [batchUnlinking, setBatchUnlinking] = useState(false)
 
   // Persistent upload queue + global drag-and-drop
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -483,6 +521,34 @@ function StudioApp() {
 
   const loadStatsRef = useRef(loadStats)
   loadStatsRef.current = loadStats
+  const gcReqIdRef = useRef(0)
+
+  const loadGcStatus = useCallback(async () => {
+    const reqId = ++gcReqIdRef.current
+    setGcLoading(true)
+    setGcError(null)
+    try {
+      const next = await fetchGcStatus()
+      if (reqId !== gcReqIdRef.current) return
+      setGcStatus(next)
+    } catch (err) {
+      if (reqId !== gcReqIdRef.current) return
+      setGcError(formatMediaError(err, "获取 GC 状态失败"))
+    } finally {
+      if (reqId === gcReqIdRef.current) {
+        setGcLoading(false)
+      }
+    }
+  }, [])
+
+  const loadGcStatusRef = useRef(loadGcStatus)
+  loadGcStatusRef.current = loadGcStatus
+
+  useEffect(() => {
+    if (me && storageDialogOpen) {
+      void loadGcStatus()
+    }
+  }, [loadGcStatus, me, storageDialogOpen])
 
   useEffect(() => {
     if (me) {
@@ -690,8 +756,13 @@ function StudioApp() {
         )
       )
       try {
-        const { asset, deduplicated } = await uploadAdminFile(
+        const processed = await preprocessImageForUpload(
           item.file,
+          preprocessSettingsRef.current,
+          { maxBytes: maxFileSizeRef.current }
+        )
+        const { asset, deduplicated } = await uploadAdminFile(
+          processed.file,
           item.pool
         )
         batchOutcomeRef.current.set(item.id, deduplicated ? "dedup" : "success")
@@ -1317,6 +1388,238 @@ function StudioApp() {
     }
   }
 
+  function handleRequestBatchUnlinkSelected() {
+    if (isExternalPool || batchBusy || batchUnlinking) return
+    const selectedItems = visibleItems.filter(
+      (item) =>
+        effectiveCheckedKeys.has(getAssetSelectionKey(item)) &&
+        item.poolManagedBy !== "external"
+    )
+    if (selectedItems.length === 0) return
+    const sharedCount = selectedItems.filter(
+      (item) => (item.refCount ?? 1) > 1
+    ).length
+    const zeroRefCount = selectedItems.length - sharedCount
+    setBatchUnlinkConfirm({
+      mode: "selected",
+      items: selectedItems,
+      sharedCount,
+      zeroRefCount,
+    })
+  }
+
+  function handleRequestEmptyPoolTrash() {
+    if (
+      !activePoolObj ||
+      activePoolObj.managedBy !== "admin" ||
+      batchBusy ||
+      batchUnlinking
+    ) {
+      return
+    }
+    setBatchUnlinkConfirm({
+      mode: "empty-pool",
+      poolName: activePoolObj.name,
+      poolDisplayName: activePoolObj.displayName,
+      totalCount: visibleTotal,
+    })
+  }
+
+  async function handleConfirmBatchUnlink() {
+    if (!batchUnlinkConfirm || batchUnlinking) return
+    const target = batchUnlinkConfirm
+    const snapshotViewKey = currentViewKeyRef.current
+    setBatchUnlinking(true)
+    setBatchBusy(true)
+    try {
+      let succeededCount = 0
+      let failedCount = 0
+      const unlinkedKeys = new Set<string>()
+      const unlinkedPairs: Array<{ pool: string; id: string }> = []
+
+      if (target.mode === "selected") {
+        const itemsByPool = new Map<
+          string,
+          Array<{ id: string; expectedVersion: number }>
+        >()
+        for (const item of target.items) {
+          const p = item.pool ?? activePool ?? "default"
+          const list = itemsByPool.get(p) ?? []
+          list.push({ id: item.id, expectedVersion: item.version })
+          itemsByPool.set(p, list)
+        }
+
+        for (const [poolName, entries] of itemsByPool) {
+          for (let i = 0; i < entries.length; i += 50) {
+            const slice = entries.slice(i, i + 50)
+            const res = await batchUnlinkAdminAssets(poolName, slice)
+            succeededCount += res.succeeded.length
+            failedCount += res.failed.length
+            for (const row of res.succeeded) {
+              unlinkedKeys.add(`${row.pool}:${row.assetId}`)
+              unlinkedPairs.push({ pool: row.pool, id: row.assetId })
+            }
+          }
+        }
+      } else {
+        // Bounded pagination loop for emptying a single admin-managed pool's trash
+        const MAX_EMPTY_ROUNDS = 40
+        for (let round = 0; round < MAX_EMPTY_ROUNDS; round += 1) {
+          const pageRes = await fetchAdminAssets({
+            pool: target.poolName,
+            status: "trashed",
+            page: 1,
+            pageSize: 50,
+          })
+          if (pageRes.items.length === 0) break
+          const res = await batchUnlinkAdminAssets(
+            target.poolName,
+            pageRes.items.map((item) => ({
+              id: item.id,
+              expectedVersion: item.version,
+            }))
+          )
+          succeededCount += res.succeeded.length
+          failedCount += res.failed.length
+          for (const row of res.succeeded) {
+            unlinkedKeys.add(`${row.pool}:${row.assetId}`)
+            unlinkedPairs.push({ pool: row.pool, id: row.assetId })
+          }
+          // Stop if a round made zero progress to prevent an infinite loop
+          if (res.succeeded.length === 0) break
+        }
+      }
+
+      setBatchUnlinkConfirm(null)
+      if (currentViewKeyRef.current === snapshotViewKey) {
+        setItems((curr) =>
+          curr.filter((row) => !unlinkedKeys.has(getAssetSelectionKey(row)))
+        )
+        setTotal((curr) => Math.max(0, curr - succeededCount))
+        setCheckedKeys((curr) => {
+          if (curr.size === 0 || unlinkedKeys.size === 0) return curr
+          const next = new Set(curr)
+          for (const k of unlinkedKeys) next.delete(k)
+          return next.size === curr.size ? curr : next
+        })
+        if (
+          selectedKeyRef.current &&
+          unlinkedKeys.has(selectedKeyRef.current)
+        ) {
+          setSelectedKey(null)
+          setPinnedAsset(null)
+          setMobileInspectorOpen(false)
+        }
+      }
+      if (unlinkedPairs.length > 0) {
+        setUploadQueue((curr) =>
+          curr.map((row) =>
+            row.asset &&
+            unlinkedPairs.some(
+              (u) => u.id === row.asset?.id && u.pool === row.pool
+            )
+              ? { ...row, asset: undefined, assetRemoved: "unlinked" }
+              : row
+          )
+        )
+      }
+      setInspectorRefreshNonce((n) => n + 1)
+      pushStudioToast({
+        title:
+          failedCount > 0
+            ? `批量移除引用完成：${succeededCount} 成功 / ${failedCount} 失败`
+            : `已批量移除 ${succeededCount} 条池引用`,
+        description: me?.gcEnabled
+          ? "零引用物理原图已进入后台 GC 宽限队列。"
+          : "零引用物理原图将在开启后台 GC 后自动回收。",
+        tone: failedCount > 0 ? "info" : "success",
+      })
+      if (activeTabRef.current === "library" || activeTabRef.current === "trash") {
+        void loadAssetsRef.current({ invalidateOnError: true })
+      }
+      void loadStatsRef.current()
+      void loadPoolsRef.current()
+      if (storageDialogOpen) {
+        void loadGcStatusRef.current()
+      }
+    } catch (err) {
+      pushStudioToast({
+        title: "批量移除引用失败",
+        description: formatMediaError(err),
+        tone: "error",
+      })
+      setBatchUnlinkConfirm(null)
+      if (activeTabRef.current === "library" || activeTabRef.current === "trash") {
+        void loadAssetsRef.current({ invalidateOnError: true })
+      }
+    } finally {
+      setBatchUnlinking(false)
+      setBatchBusy(false)
+    }
+  }
+
+  async function handleRunGc() {
+    if (gcRunning) return
+    setGcRunning(true)
+    try {
+      const res = await triggerGcRun()
+      setGcStatus(res.status)
+      pushStudioToast({
+        title:
+          res.purged > 0
+            ? `后台回收已清理 ${res.purged} 张零引用原图`
+            : "回收巡检完成（暂无已过宽限期的可回收对象）",
+        description:
+          res.recovered > 0 || res.expired > 0
+            ? `恢复上传会话 ${res.recovered} · 清理过期会话 ${res.expired}`
+            : undefined,
+        tone: res.purged > 0 ? "success" : "info",
+      })
+      void loadStatsRef.current()
+      void loadPoolsRef.current()
+    } catch (err) {
+      pushStudioToast({
+        title: "执行后台回收失败",
+        description: formatMediaError(err),
+        tone: "error",
+      })
+    } finally {
+      setGcRunning(false)
+    }
+  }
+
+  async function handleAttachToPool(
+    asset: MediaAssetDto,
+    targetPool: string
+  ): Promise<boolean> {
+    try {
+      const { asset: attached, alreadyAttached } =
+        await attachAdminObjectToPool(asset.id, { pool: targetPool })
+      const poolDisplay =
+        pools.find((p) => p.name === targetPool)?.displayName ?? targetPool
+      pushStudioToast({
+        title: alreadyAttached
+          ? `「${attached.displayName}」已在「${poolDisplay}」池中`
+          : `已将原图引用添加到「${poolDisplay}」池`,
+        tone: "success",
+      })
+      setInspectorRefreshNonce((n) => n + 1)
+      void loadPoolsRef.current()
+      void loadStatsRef.current()
+      if (activeTabRef.current === "library" || activeTabRef.current === "trash") {
+        void loadAssetsRef.current()
+      }
+      return true
+    } catch (err) {
+      pushStudioToast({
+        title: "添加到目标资产池失败",
+        description: formatMediaError(err),
+        tone: "error",
+      })
+      return false
+    }
+  }
+
   async function handleConfirmUnlink() {
     if (!unlinkTarget) return
     const poolName = unlinkTarget.pool ?? activePool
@@ -1925,6 +2228,11 @@ function StudioApp() {
               <span className="hidden sm:inline">转存</span>
             </button>
 
+            <UploadPreprocessPopover
+              settings={preprocessSettings}
+              onChange={updatePreprocessSettings}
+            />
+
             <button
               type="button"
               disabled={isExternalPool}
@@ -2237,6 +2545,8 @@ function StudioApp() {
                       }
                       onRestore={(asset) => void handleRestore(asset)}
                       onRequestUnlink={(asset) => setUnlinkTarget(asset)}
+                      onRequestEmptyPoolTrash={handleRequestEmptyPoolTrash}
+                      emptyingPoolTrash={batchUnlinking}
                     />
                   )}
 
@@ -2338,6 +2648,7 @@ function StudioApp() {
                 asset={selectedAsset}
                 mode={tab === "trash" ? "trash" : "library"}
                 isGlobalObjectView={isGlobalObjectView}
+                pools={pools}
                 refreshNonce={inspectorRefreshNonce}
                 delivery={{
                   publicBaseUrl: me.publicBaseUrl,
@@ -2355,6 +2666,7 @@ function StudioApp() {
                   await handleRestore(asset)
                 }}
                 onRequestUnlink={(asset) => setUnlinkTarget(asset)}
+                onAttachToPool={handleAttachToPool}
                 onJumpToPool={(poolName) => selectPool(poolName)}
                 onCopySuccess={(label) =>
                   pushStudioToast({
@@ -2385,6 +2697,7 @@ function StudioApp() {
           asset={selectedAsset}
           mode={tab === "trash" ? "trash" : "library"}
           isGlobalObjectView={isGlobalObjectView}
+          pools={pools}
           refreshNonce={inspectorRefreshNonce}
           delivery={{
             publicBaseUrl: me.publicBaseUrl,
@@ -2422,6 +2735,7 @@ function StudioApp() {
             setMobileInspectorOpen(false)
             setUnlinkTarget(asset)
           }}
+          onAttachToPool={handleAttachToPool}
           onJumpToPool={(poolName) => selectPool(poolName)}
           onCopySuccess={(label) =>
             pushStudioToast({
@@ -2490,6 +2804,7 @@ function StudioApp() {
           onBatchCopy={() => void handleBatchCopy()}
           onBatchTrash={() => void handleBatchTrash()}
           onBatchRestore={() => void handleBatchRestore()}
+          onBatchUnlink={handleRequestBatchUnlinkSelected}
         />
       ) : null}
 
@@ -2533,11 +2848,19 @@ function StudioApp() {
             stats={stats}
             loading={statsLoading}
             error={statsError}
+            gcStatus={gcStatus}
+            gcLoading={gcLoading}
+            gcRunning={gcRunning}
+            gcError={gcError}
             delivery={{
               publicBaseUrl: me.publicBaseUrl,
               imageTransformsEnabled: Boolean(me.imageTransformsEnabled),
             }}
-            onRefresh={() => void loadStatsRef.current()}
+            onRefresh={() => {
+              void loadStatsRef.current()
+              void loadGcStatusRef.current()
+            }}
+            onRunGc={() => void handleRunGc()}
             onOpenTrash={() => switchTab("trash")}
             onSelectPool={(poolName) =>
               selectPool(poolName, { targetTab: "library" })
@@ -2626,6 +2949,34 @@ function StudioApp() {
         onConfirm={handleConfirmUnlink}
         onOpenChange={(open) => {
           if (!open) setUnlinkTarget(null)
+        }}
+      />
+
+      {/* Batch Unlink / Empty Pool Trash Confirm Dialog */}
+      <ConfirmDialog
+        open={Boolean(batchUnlinkConfirm)}
+        title={
+          batchUnlinkConfirm?.mode === "empty-pool"
+            ? `确认清空「${batchUnlinkConfirm.poolDisplayName}」回收站？`
+            : `确认批量移除 ${batchUnlinkConfirm?.items.length ?? 0} 条池引用？`
+        }
+        description={
+          batchUnlinkConfirm?.mode === "empty-pool"
+            ? `将移除「${batchUnlinkConfirm.poolDisplayName}」池回收站中的全部 ${batchUnlinkConfirm.totalCount} 条引用（不会影响其他资产池正在引用的图片）。所有池引用归零的原图将进入后台 GC 宽限队列并清理 R2 原图与 CDN 缓存。`
+            : batchUnlinkConfirm
+              ? `本次将移除 ${batchUnlinkConfirm.items.length} 条池引用：其中 ${batchUnlinkConfirm.sharedCount} 张仍有其他资产池引用（R2 原图保留），${batchUnlinkConfirm.zeroRefCount} 张将归零引用并在宽限期后由后台 GC 自动清理 R2 原图与 CDN 缓存。`
+              : ""
+        }
+        confirmLabel={
+          batchUnlinkConfirm?.mode === "empty-pool"
+            ? "确认清空回收站"
+            : "确认批量移除"
+        }
+        tone="danger"
+        busy={batchUnlinking}
+        onConfirm={handleConfirmBatchUnlink}
+        onOpenChange={(open) => {
+          if (!open && !batchUnlinking) setBatchUnlinkConfirm(null)
         }}
       />
     </div>

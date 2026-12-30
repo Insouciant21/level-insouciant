@@ -32,6 +32,8 @@ export function TrashView({
   onToggleCheck,
   onRestore,
   onRequestUnlink,
+  onRequestEmptyPoolTrash,
+  emptyingPoolTrash = false,
 }: {
   items: MediaAssetDto[]
   selectedKey: string | null
@@ -45,8 +47,16 @@ export function TrashView({
   onToggleCheck?: (asset: MediaAssetDto, index: number, shiftKey: boolean) => void
   onRestore: (asset: MediaAssetDto) => void
   onRequestUnlink: (asset: MediaAssetDto) => void
+  onRequestEmptyPoolTrash?: () => void
+  emptyingPoolTrash?: boolean
 }) {
   const isExternalPoolView = activePoolObj?.managedBy === "external"
+  const canEmptyPoolTrash =
+    Boolean(activePoolObj) &&
+    !isExternalPoolView &&
+    !activeQuery &&
+    items.length > 0 &&
+    Boolean(onRequestEmptyPoolTrash)
 
   return (
     <div className="space-y-4">
@@ -65,11 +75,24 @@ export function TrashView({
           )}
         </span>
         <div className="min-w-0 flex-1 space-y-1">
-          <p className="font-medium text-fg">
-            {isExternalPoolView
-              ? `外部托管池「${activePoolObj.displayName}」（只读回收站）`
-              : "按池引用计数与服务端后台 GC"}
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="font-medium text-fg">
+              {isExternalPoolView
+                ? `外部托管池「${activePoolObj.displayName}」（只读回收站）`
+                : "按池引用计数与服务端后台 GC"}
+            </p>
+            {canEmptyPoolTrash ? (
+              <button
+                type="button"
+                disabled={emptyingPoolTrash}
+                onClick={onRequestEmptyPoolTrash}
+                className="inline-flex h-7 items-center gap-1 rounded-lg border border-danger/40 bg-danger-soft px-2.5 text-[11px] font-medium text-danger transition hover:bg-danger hover:text-danger-fg focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:opacity-50"
+              >
+                <Trash2 className="size-3" />
+                清空「{activePoolObj!.displayName}」回收站
+              </button>
+            ) : null}
+          </div>
           <p>
             移入回收站仅变更当前资产池的引用状态，R2 原图与直链保持可用且可随时恢复。
             {isExternalPoolView

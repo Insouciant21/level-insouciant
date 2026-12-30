@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react"
 import { Drawer } from "@base-ui/react/drawer"
 import type {
   MediaAssetDto,
+  MediaPoolDto,
   MediaPoolRefSummary,
 } from "@level-insouciant/media-client"
 import {
@@ -15,6 +16,7 @@ import {
   Lock,
   Maximize2,
   Pencil,
+  Plus,
   RotateCcw,
   Trash2,
   X,
@@ -55,6 +57,7 @@ export type AssetInspectorBodyProps = {
   asset: MediaAssetDto | null
   mode: "library" | "trash"
   isGlobalObjectView?: boolean
+  pools?: MediaPoolDto[]
   refreshNonce?: number
   delivery?: DeliveryConfig
   copyPreset?: CopyPresetState
@@ -65,6 +68,7 @@ export type AssetInspectorBodyProps = {
   onTrash: (asset: MediaAssetDto) => Promise<void>
   onRestore: (asset: MediaAssetDto) => Promise<void>
   onRequestUnlink: (asset: MediaAssetDto) => void
+  onAttachToPool?: (asset: MediaAssetDto, targetPool: string) => Promise<boolean>
   onJumpToPool?: (poolName: string) => void
   onCopySuccess: (label: string) => void
   onCopyError: () => void
@@ -97,6 +101,7 @@ function AssetInspectorDetail({
   asset,
   mode,
   isGlobalObjectView = false,
+  pools = [],
   refreshNonce = 0,
   delivery,
   copyPreset,
@@ -107,6 +112,7 @@ function AssetInspectorDetail({
   onTrash,
   onRestore,
   onRequestUnlink,
+  onAttachToPool,
   onJumpToPool,
   onCopySuccess,
   onCopyError,
@@ -116,6 +122,8 @@ function AssetInspectorDetail({
   const [draftName, setDraftName] = useState(asset.displayName)
   const [savingName, setSavingName] = useState(false)
   const [actionBusy, setActionBusy] = useState(false)
+  const [attachingPool, setAttachingPool] = useState(false)
+  const [selectedAttachPool, setSelectedAttachPool] = useState("")
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
   const [naturalDims, setNaturalDims] = useState<{
     w: number
@@ -197,6 +205,29 @@ function AssetInspectorDetail({
   const poolRefs = loadedRefs ?? asset.poolRefs ?? []
   const totalRefCount =
     poolRefs.length > 0 ? poolRefs.length : (asset.refCount ?? 1)
+  const activeRefPoolNames = new Set(
+    poolRefs.filter((r) => r.status === "ACTIVE").map((r) => r.pool)
+  )
+  if (asset.pool && asset.status === "ACTIVE") {
+    activeRefPoolNames.add(asset.pool)
+  }
+  const attachablePools = pools.filter(
+    (p) => p.managedBy === "admin" && !activeRefPoolNames.has(p.name)
+  )
+  const effectiveAttachPool =
+    attachablePools.some((p) => p.name === selectedAttachPool)
+      ? selectedAttachPool
+      : (attachablePools[0]?.name ?? "")
+
+  async function handleAttachSubmit() {
+    if (!onAttachToPool || !effectiveAttachPool || attachingPool) return
+    setAttachingPool(true)
+    try {
+      await onAttachToPool(asset, effectiveAttachPool)
+    } finally {
+      if (mountedRef.current) setAttachingPool(false)
+    }
+  }
 
   async function handleCopy(key: string, text: string, label: string) {
     const ok = await copyToClipboard(text)
@@ -543,6 +574,37 @@ function AssetInspectorDetail({
                 )
               })
             )}
+
+            {onAttachToPool && attachablePools.length > 0 ? (
+              <div className="flex items-center gap-1.5 pt-1">
+                <select
+                  aria-label="选择目标资产池"
+                  value={effectiveAttachPool}
+                  onChange={(e) => setSelectedAttachPool(e.target.value)}
+                  disabled={attachingPool}
+                  className="h-7 min-w-0 flex-1 rounded-lg border border-border-strong bg-surface px-2 text-[11px] text-fg outline-none focus:border-accent"
+                >
+                  {attachablePools.map((pool) => (
+                    <option key={pool.name} value={pool.name}>
+                      {pool.displayName} ({pool.name})
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={attachingPool || !effectiveAttachPool}
+                  onClick={() => void handleAttachSubmit()}
+                  className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border-strong bg-surface px-2 text-[11px] font-medium text-fg transition hover:border-accent hover:text-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:opacity-50"
+                >
+                  {attachingPool ? (
+                    <LoaderCircle className="size-3 animate-spin" />
+                  ) : (
+                    <Plus className="size-3" />
+                  )}
+                  添加到池
+                </button>
+              </div>
+            ) : null}
           </div>
         </div>
 
