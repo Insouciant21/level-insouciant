@@ -11,7 +11,8 @@ declare global {
       DB: D1Database
       BUCKET: R2Bucket
       PUBLIC_BASE_URL: string
-      PURGE_POLICY?: string
+      GC_ENABLED?: string
+      GC_GRACE_SECONDS?: string
       ALLOWED_ORIGINS?: string
       CACHE_CONTROL?: string
       MAX_MULTIPART_BYTES?: string

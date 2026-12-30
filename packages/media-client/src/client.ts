@@ -5,6 +5,7 @@ import type {
   MediaAssetListResponse,
   MediaAssetSort,
   MediaChangesResponse,
+  UnlinkMediaAssetResult,
   UploadSessionDto,
 } from "./types.js"
 
@@ -202,6 +203,43 @@ export function createMediaServiceClient(options: MediaServiceClientOptions) {
         { method: "POST" }
       )
       return res.data
+    },
+
+    async unlinkAsset(
+      id: string,
+      expectedVersion: number
+    ): Promise<UnlinkMediaAssetResult> {
+      const res = await request<unknown>(
+        `/api/v1/assets/${encodeURIComponent(id)}/unlink`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ expectedVersion }),
+        }
+      )
+
+      if (
+        !res ||
+        typeof res !== "object" ||
+        (res as Record<string, unknown>).assetId !== id ||
+        (res as Record<string, unknown>).status !== "REMOVED" ||
+        typeof (res as Record<string, unknown>).pool !== "string" ||
+        typeof (res as Record<string, unknown>).version !== "number"
+      ) {
+        throw new MediaServiceError(
+          "MEDIA_SERVICE_UNAVAILABLE",
+          502,
+          "Invalid unlink response from media service"
+        )
+      }
+
+      const rec = res as Record<string, unknown>
+      return {
+        assetId: id,
+        pool: rec.pool as string,
+        status: "REMOVED",
+        version: rec.version as number,
+      }
     },
 
     async purgeAsset(

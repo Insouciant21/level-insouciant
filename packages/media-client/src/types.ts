@@ -4,12 +4,23 @@ export const MEDIA_SCOPES = [
   "assets:rename",
   "assets:trash",
   "assets:restore",
-  "assets:purge",
+  "assets:delete",
   "changes:read",
   "uploads:delegate",
 ] as const
 
 export type MediaScope = (typeof MEDIA_SCOPES)[number]
+
+export type MediaPoolManagedBy = "admin" | "external"
+
+export type MediaPoolDto = {
+  name: string
+  displayName: string
+  managedBy: MediaPoolManagedBy
+  activeCount?: number
+  trashedCount?: number
+  createdAt: string
+}
 
 export const MEDIA_TOKEN_PRESETS: Record<
   "picgo" | "blog" | "agent",
@@ -22,7 +33,7 @@ export const MEDIA_TOKEN_PRESETS: Record<
     "assets:rename",
     "assets:trash",
     "assets:restore",
-    "assets:purge",
+    "assets:delete",
     "changes:read",
     "uploads:delegate",
   ],
@@ -42,6 +53,7 @@ export type MediaAssetStatus =
   | "PENDING"
   | "ACTIVE"
   | "TRASHED"
+  | "REMOVED"
   | "PURGING"
   | "DELETED"
   | "UPLOAD_FAILED"
@@ -57,8 +69,27 @@ export type MediaAssetSort =
 
 export type PurgePolicy = "protected" | "standalone"
 
+export type MediaPoolRefSummary = {
+  pool: string
+  poolDisplayName?: string
+  poolManagedBy?: MediaPoolManagedBy
+  displayName: string
+  originalFilename: string
+  status: "ACTIVE" | "TRASHED"
+  version: number
+  createdBy: string | null
+  createdAt: string
+  updatedAt: string
+  trashedAt: string | null
+}
+
 export type MediaAssetDto = {
   id: string
+  pool?: string
+  poolDisplayName?: string
+  poolManagedBy?: MediaPoolManagedBy
+  refCount?: number
+  poolRefs?: MediaPoolRefSummary[]
   displayName: string
   objectKey: string
   publicUrl: string
@@ -84,13 +115,26 @@ export type MediaFormatBreakdown = {
   sizeBytes: number
 }
 
+export type MediaPoolStorageBreakdown = {
+  pool: string
+  displayName: string
+  managedBy: MediaPoolManagedBy
+  activeCount: number
+  activeBytes: number
+  trashedCount: number
+  trashedBytes: number
+}
+
 export type MediaStorageStats = {
   activeCount: number
   activeBytes: number
   trashedCount: number
   trashedBytes: number
+  gcPendingCount?: number
+  gcPendingBytes?: number
   quotaBytes: number
   byFormat: MediaFormatBreakdown[]
+  byPool?: MediaPoolStorageBreakdown[]
   largestAssets: MediaAssetDto[]
 }
 
@@ -105,6 +149,7 @@ export type UploadSessionStatus =
 export type UploadSessionDto = {
   uploadId: string
   assetId: string
+  pool?: string
   objectKey: string
   uploadUrl: string
   uploadToken?: string
@@ -133,10 +178,12 @@ export type MediaChangeEventType =
   | "RENAMED"
   | "TRASHED"
   | "RESTORED"
+  | "UNLINKED"
   | "PURGED"
 
 export type MediaChangeEvent = {
   seq: number
+  pool?: string
   assetId: string
   assetVersion: number
   eventType: MediaChangeEventType
@@ -154,6 +201,7 @@ export type MediaTokenDto = {
   id: string
   name: string
   prefix: string
+  pool: string
   scopes: MediaScope[]
   expiresAt: string | null
   revokedAt: string | null
@@ -164,6 +212,13 @@ export type MediaTokenDto = {
 export type CreateMediaTokenResponse = {
   token: MediaTokenDto
   secret: string
+}
+
+export type UnlinkMediaAssetResult = {
+  assetId: string
+  pool: string
+  status: "REMOVED"
+  version: number
 }
 
 export type MediaErrorCode =
@@ -182,6 +237,12 @@ export type MediaErrorCode =
   | "MEDIA_UPLOAD_CONFLICT"
   | "MEDIA_UPLOAD_SIZE_MISMATCH"
   | "MEDIA_PURGE_FORBIDDEN"
+  | "INVALID_MEDIA_POOL"
+  | "MEDIA_POOL_NOT_FOUND"
+  | "MEDIA_POOL_ALREADY_EXISTS"
+  | "MEDIA_POOL_IN_USE"
+  | "MEDIA_POOL_PROTECTED"
+  | "MEDIA_POOL_EXTERNALLY_MANAGED"
   | "INVALID_IMPORT_URL"
   | "IMPORT_URL_BLOCKED"
   | "IMPORT_HOTLINK_FORBIDDEN"

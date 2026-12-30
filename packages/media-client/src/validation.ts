@@ -21,8 +21,14 @@ const SAFE_EXTENSION_TO_MIME: Record<string, AcceptedImageMime> = {
 
 const VALID_SCOPE_SET = new Set<string>(MEDIA_SCOPES)
 
+export const MEDIA_POOL_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/
+
 export function isValidMediaScope(value: string): value is MediaScope {
   return VALID_SCOPE_SET.has(value)
+}
+
+export function isValidPoolName(value: string): boolean {
+  return MEDIA_POOL_NAME_RE.test(value)
 }
 
 export function validateImageFileMetadata(

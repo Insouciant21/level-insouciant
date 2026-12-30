@@ -5,6 +5,9 @@ import {
   MEDIA_TOKEN_PRESETS,
   type CreateMediaTokenResponse,
   type MediaAssetDto,
+  type MediaAssetListResponse,
+  type MediaPoolDto,
+  type MediaStorageStats,
   type MediaTokenDto,
 } from "@level-insouciant/media-client"
 
@@ -51,19 +54,24 @@ async function signTestJwt(
   return `${headerB64}.${payloadB64}.${toBase64Url(sig)}`
 }
 
-async function seedToken(name: string, scopes: readonly string[]) {
+async function seedToken(
+  name: string,
+  scopes: readonly string[],
+  pool = "default"
+) {
   const id = crypto.randomUUID()
   const { secret, displayPrefix } = generateToken("im")
   const digest = await sha256Hex(secret)
   await env.DB.prepare(
-    `INSERT INTO api_tokens (id, name, prefix, digest, scopes, created_at)
-     VALUES (?, ?, ?, ?, ?, ?)`
+    `INSERT INTO api_tokens (id, name, prefix, digest, pool, scopes, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       id,
       name,
       displayPrefix,
       digest,
+      pool,
       scopes.join(","),
       new Date().toISOString()
     )
@@ -79,8 +87,12 @@ beforeEach(async () => {
   await env.DB.batch([
     env.DB.prepare("DELETE FROM asset_events"),
     env.DB.prepare("DELETE FROM upload_sessions"),
-    env.DB.prepare("DELETE FROM assets"),
+    env.DB.prepare("DELETE FROM pool_assets"),
+    env.DB.prepare("DELETE FROM media_objects"),
     env.DB.prepare("DELETE FROM api_tokens"),
+    env.DB.prepare(
+      "DELETE FROM pools WHERE name NOT IN ('default', 'picgo', 'blog')"
+    ),
   ])
 })
 
@@ -199,8 +211,8 @@ describe("Cloudflare Access JWT verification", () => {
   })
 })
 
-describe("Admin API & Token Lifecycle", () => {
-  it("blocks unauthenticated admin requests and lets authenticated admin manage tokens and protected purge", async () => {
+describe("Admin API, Dynamic Pools & Token Lifecycle", () => {
+  it("enforces auth/CSRF, manages dynamic pools, blocks admin writes on external pools, and supports global deduplicated views", async () => {
     expect(
       (await SELF.fetch("https://media.test/admin-api/me")).status
     ).toBe(401)
@@ -213,13 +225,21 @@ describe("Admin API & Token Lifecycle", () => {
 
     const meRes = await adminApp.fetch(
       new Request("https://media.test/admin-api/me"),
-      { ...env, PURGE_POLICY: "protected" }
+      env
     )
     expect(meRes.status).toBe(200)
-    expect(await meRes.json()).toMatchObject({
-      email: "insouciant21@outlook.com",
-      purgePolicy: "protected",
-    })
+    const meJson = (await meRes.json()) as {
+      email: string
+      gcEnabled: boolean
+      pools: MediaPoolDto[]
+    }
+    expect(meJson.email).toBe("insouciant21@outlook.com")
+    expect(meJson.gcEnabled).toBe(true)
+    expect(meJson.pools.map((p) => [p.name, p.managedBy])).toEqual([
+      ["default", "admin"],
+      ["blog", "external"],
+      ["picgo", "admin"],
+    ])
 
     // Cross-origin or missing-Origin mutating requests are rejected (CSRF protection)
     const crossOriginCreate = await adminApp.fetch(
@@ -231,6 +251,7 @@ describe("Admin API & Token Lifecycle", () => {
         },
         body: JSON.stringify({
           name: "evil",
+          pool: "picgo",
           scopes: MEDIA_TOKEN_PRESETS.picgo,
         }),
       }),
@@ -246,75 +267,93 @@ describe("Admin API & Token Lifecycle", () => {
     )
     expect(missingOriginRevoke.status).toBe(403)
 
-    // Protected mode blocks minting assets:purge via Admin UI
-    const protectedMintPurge = await adminApp.fetch(
-      new Request("https://media.test/admin-api/tokens", {
+    // Dynamic pool CRUD: create -> update -> reject delete while in use -> delete when empty
+    const createPoolRes = await adminApp.fetch(
+      new Request("https://media.test/admin-api/pools", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           Origin: "https://media.test",
         },
         body: JSON.stringify({
-          name: "try-purge",
-          scopes: ["assets:purge"],
+          name: "wiki",
+          displayName: "知识库",
+          managedBy: "admin",
         }),
       }),
-      { ...env, PURGE_POLICY: "protected" }
+      env
     )
-    expect(protectedMintPurge.status).toBe(403)
-    expect(await protectedMintPurge.json()).toEqual({
-      error: "MEDIA_PURGE_FORBIDDEN",
+    expect(createPoolRes.status).toBe(201)
+    expect(((await createPoolRes.json()) as { data: MediaPoolDto }).data).toMatchObject({
+      name: "wiki",
+      displayName: "知识库",
+      managedBy: "admin",
     })
 
-    // Protected mode blocks non-whitelisted token from calling REST purge, allows configured blog token
-    const untrustedPurger = await seedToken("untrusted", ["assets:purge"])
-    const trustedBlog = await seedToken("trusted-blog", MEDIA_TOKEN_PRESETS.blog)
-    const nowIso = new Date().toISOString()
-    await env.DB.prepare(
-      `INSERT INTO assets (
-        id, display_name, object_key, public_url, original_filename,
-        mime_type, size_bytes, status, version, search_text, created_at, updated_at, trashed_at
-      ) VALUES ('asset-prot', 'p.png', 'images/2026/12/p.png', 'https://pic-staging.moeblue.top/images/2026/12/p.png', 'p.png', 'image/png', 33, 'TRASHED', 2, 'p.png', ?, ?, ?)`
-    )
-      .bind(nowIso, nowIso, nowIso)
-      .run()
-
-    const blockedPurge = await adminApp.fetch(
-      new Request("https://media.test/api/v1/assets/asset-prot/purge", {
+    const dupPool = await adminApp.fetch(
+      new Request("https://media.test/admin-api/pools", {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${untrustedPurger.secret}`,
           "Content-Type": "application/json",
+          Origin: "https://media.test",
         },
-        body: JSON.stringify({ expectedVersion: 2 }),
+        body: JSON.stringify({
+          name: "wiki",
+          displayName: "Dup",
+        }),
       }),
-      {
-        ...env,
-        PURGE_POLICY: "protected",
-        PROTECTED_PURGE_TOKEN_IDS: trustedBlog.id,
-      }
+      env
     )
-    expect(blockedPurge.status).toBe(403)
+    expect(dupPool.status).toBe(409)
 
-    const allowedPurge = await adminApp.fetch(
-      new Request("https://media.test/api/v1/assets/asset-prot/purge", {
-        method: "POST",
+    const updatePoolRes = await adminApp.fetch(
+      new Request("https://media.test/admin-api/pools/wiki", {
+        method: "PATCH",
         headers: {
-          Authorization: `Bearer ${trustedBlog.secret}`,
           "Content-Type": "application/json",
+          Origin: "https://media.test",
         },
-        body: JSON.stringify({ expectedVersion: 2 }),
+        body: JSON.stringify({ displayName: "Wiki Docs" }),
       }),
-      {
-        ...env,
-        PURGE_POLICY: "protected",
-        PROTECTED_PURGE_TOKEN_IDS: trustedBlog.id,
-      }
+      env
     )
-    expect(allowedPurge.status).toBe(200)
+    expect(updatePoolRes.status).toBe(200)
+    expect(((await updatePoolRes.json()) as { data: MediaPoolDto }).data.displayName).toBe(
+      "Wiki Docs"
+    )
 
-    // Create API token via admin API with matching same-origin header
-    const createTokRes = await adminApp.fetch(
+    // Reserved pool name "all" rejected with 400
+    expect(
+      (
+        await adminApp.fetch(
+          new Request("https://media.test/admin-api/pools", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Origin: "https://media.test",
+            },
+            body: JSON.stringify({ name: "all", displayName: "Reserved" }),
+          }),
+          env
+        )
+      ).status
+    ).toBe(400)
+
+    // Cannot delete built-in default pool or mark it external
+    expect(
+      (
+        await adminApp.fetch(
+          new Request("https://media.test/admin-api/pools/default", {
+            method: "DELETE",
+            headers: { Origin: "https://media.test" },
+          }),
+          env
+        )
+      ).status
+    ).toBe(400)
+
+    // Create pool-bound tokens (including blog pool token with assets:delete directly from admin API)
+    const createBlogTok = await adminApp.fetch(
       new Request("https://media.test/admin-api/tokens", {
         method: "POST",
         headers: {
@@ -322,62 +361,245 @@ describe("Admin API & Token Lifecycle", () => {
           Origin: "https://media.test",
         },
         body: JSON.stringify({
-          name: "picgo-test",
-          scopes: MEDIA_TOKEN_PRESETS.picgo,
+          name: "blog-prod",
+          pool: "blog",
+          scopes: MEDIA_TOKEN_PRESETS.blog,
+        }),
+      }),
+      env
+    )
+    expect(createBlogTok.status).toBe(201)
+    const blogTok = (await createBlogTok.json()) as CreateMediaTokenResponse
+    expect(blogTok.token.pool).toBe("blog")
+    expect(blogTok.token.scopes).toContain("assets:delete")
+
+    const createWikiTok = await adminApp.fetch(
+      new Request("https://media.test/admin-api/tokens", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://media.test",
+        },
+        body: JSON.stringify({
+          name: "wiki-bot",
+          pool: "wiki",
+          scopes: ["assets:upload", "assets:read", "assets:trash", "assets:delete"],
           expiresInDays: 30,
         }),
       }),
       env
     )
-    expect(createTokRes.status).toBe(201)
-    const { token, secret } =
-      (await createTokRes.json()) as CreateMediaTokenResponse
-    expect(secret).toMatch(/^im_/)
+    expect(createWikiTok.status).toBe(201)
+    const wikiTok = (await createWikiTok.json()) as CreateMediaTokenResponse
+    expect(wikiTok.secret).toMatch(/^im_/)
 
-    // Token list does not expose secret/digest
-    const listTokRes = await adminApp.fetch(
-      new Request("https://media.test/admin-api/tokens"),
-      env
-    )
-    const listed = (await listTokRes.json()) as { items: MediaTokenDto[] }
-    expect(listed.items.some((t) => t.id === token.id)).toBe(true)
-    expect("digest" in (listed.items[0] as Record<string, unknown>)).toBe(false)
+    // Pool filter on /admin-api/tokens
+    const filteredTokens = (await (
+      await adminApp.fetch(
+        new Request("https://media.test/admin-api/tokens?pool=wiki"),
+        env
+      )
+    ).json()) as { items: MediaTokenDto[] }
+    expect(filteredTokens.items.map((t) => t.id)).toEqual([wikiTok.token.id])
+    expect("digest" in (filteredTokens.items[0] as Record<string, unknown>)).toBe(false)
 
-    // Revoke token immediately invalidates it on API
-    const revokeRes = await adminApp.fetch(
-      new Request(`https://media.test/admin-api/tokens/${token.id}/revoke`, {
+    // Cannot delete wiki pool while active token exists -> 409
+    expect(
+      (
+        await adminApp.fetch(
+          new Request("https://media.test/admin-api/pools/wiki", {
+            method: "DELETE",
+            headers: { Origin: "https://media.test" },
+          }),
+          env
+        )
+      ).status
+    ).toBe(409)
+
+    // Upload the SAME image into both `blog` (external) and `wiki` (admin)
+    const formBlog = new FormData()
+    formBlog.set("file", new File([VALID_PNG_BYTES], "blog-hero.png", { type: "image/png" }))
+    const blogUp = await adminApp.fetch(
+      new Request("https://media.test/api/v1/assets", {
         method: "POST",
-        headers: { Origin: "https://media.test" },
+        headers: { Authorization: `Bearer ${blogTok.secret}` },
+        body: formBlog,
       }),
       env
     )
-    expect(revokeRes.status).toBe(200)
+    expect(blogUp.status).toBe(201)
+    const { data: sharedAsset } = (await blogUp.json()) as {
+      data: MediaAssetDto
+    }
 
-    const form = new FormData()
-    form.set("file", new File([VALID_PNG_BYTES], "a.png", { type: "image/png" }))
-    const afterRevoke = await SELF.fetch("https://media.test/api/v1/assets", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${secret}` },
-      body: form,
-    })
-    expect(afterRevoke.status).toBe(401)
+    const formWiki = new FormData()
+    formWiki.set("file", new File([VALID_PNG_BYTES], "wiki-hero.png", { type: "image/png" }))
+    const wikiUp = await adminApp.fetch(
+      new Request("https://media.test/api/v1/assets", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${wikiTok.secret}` },
+        body: formWiki,
+      }),
+      env
+    )
+    expect(wikiUp.status).toBe(200)
 
-    // Protected mode rejects admin purge with 403
-    const protectedPurge = await adminApp.fetch(
-      new Request("https://media.test/admin-api/assets/any/purge", {
+    // Global "All Objects" admin view deduplicates shared R2 object into 1 row with both poolRefs
+    const globalList = (await (
+      await adminApp.fetch(
+        new Request("https://media.test/admin-api/assets"),
+        env
+      )
+    ).json()) as MediaAssetListResponse
+    expect(globalList.total).toBe(1)
+    expect(globalList.items[0]?.id).toBe(sharedAsset.id)
+    expect(globalList.items[0]?.refCount).toBe(2)
+    expect(
+      globalList.items[0]?.poolRefs?.map((r) => [r.pool, r.poolManagedBy])
+    ).toEqual([
+      ["blog", "external"],
+      ["wiki", "admin"],
+    ])
+
+    // Global stats counts 1 physical R2 object (no double counting) + per-pool breakdown
+    const statsRes = (await (
+      await adminApp.fetch(
+        new Request("https://media.test/admin-api/stats"),
+        env
+      )
+    ).json()) as { data: MediaStorageStats }
+    expect(statsRes.data.activeCount).toBe(1)
+    expect(statsRes.data.activeBytes).toBe(VALID_PNG_BYTES.byteLength)
+    const byPoolMap = new Map(
+      (statsRes.data.byPool ?? []).map((p) => [p.pool, p.activeCount])
+    )
+    expect(byPoolMap.get("blog")).toBe(1)
+    expect(byPoolMap.get("wiki")).toBe(1)
+
+    // External pool (`blog`) is strictly read-only in Admin API (upload, rename, trash, restore, unlink all 403)
+    const blogAdminUpload = await adminApp.fetch(
+      new Request("https://media.test/admin-api/uploads", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           Origin: "https://media.test",
         },
-        body: JSON.stringify({ expectedVersion: 1 }),
+        body: JSON.stringify({
+          pool: "blog",
+          filename: "blocked.png",
+          mimeType: "image/png",
+          sizeBytes: 33,
+        }),
       }),
-      { ...env, PURGE_POLICY: "protected" }
+      env
     )
-    expect(protectedPurge.status).toBe(403)
-    expect(await protectedPurge.json()).toEqual({
-      error: "MEDIA_PURGE_FORBIDDEN",
+    expect(blogAdminUpload.status).toBe(403)
+    expect(await blogAdminUpload.json()).toEqual({
+      error: "MEDIA_POOL_EXTERNALLY_MANAGED",
     })
+
+    const blogAdminTrash = await adminApp.fetch(
+      new Request(
+        `https://media.test/admin-api/pools/blog/assets/${sharedAsset.id}/trash`,
+        {
+          method: "POST",
+          headers: { Origin: "https://media.test" },
+        }
+      ),
+      env
+    )
+    expect(blogAdminTrash.status).toBe(403)
+    expect(await blogAdminTrash.json()).toEqual({
+      error: "MEDIA_POOL_EXTERNALLY_MANAGED",
+    })
+
+    // Transitional legacy /admin-api/assets/:id/purge also blocks external pool (`blog`)
+    const blogCompatPurge = await adminApp.fetch(
+      new Request(
+        `https://media.test/admin-api/assets/${sharedAsset.id}/purge`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: "https://media.test",
+          },
+          body: JSON.stringify({ pool: "blog", expectedVersion: 1 }),
+        }
+      ),
+      env
+    )
+    expect(blogCompatPurge.status).toBe(403)
+    expect(await blogCompatPurge.json()).toEqual({
+      error: "MEDIA_POOL_EXTERNALLY_MANAGED",
+    })
+
+    // Admin-managed pool (`wiki`) supports trash + unlink directly from Admin API without touching `blog`
+    const wikiAdminTrash = await adminApp.fetch(
+      new Request(
+        `https://media.test/admin-api/pools/wiki/assets/${sharedAsset.id}/trash`,
+        {
+          method: "POST",
+          headers: { Origin: "https://media.test" },
+        }
+      ),
+      env
+    )
+    expect(wikiAdminTrash.status).toBe(200)
+
+    const wikiAdminUnlink = await adminApp.fetch(
+      new Request(
+        `https://media.test/admin-api/pools/wiki/assets/${sharedAsset.id}/unlink`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: "https://media.test",
+          },
+          body: JSON.stringify({ expectedVersion: 2 }),
+        }
+      ),
+      env
+    )
+    expect(wikiAdminUnlink.status).toBe(200)
+
+    // Revoke wiki token -> now wiki pool has 0 active/trashed refs & 0 active tokens -> delete succeeds!
+    const revokeRes = await adminApp.fetch(
+      new Request(
+        `https://media.test/admin-api/tokens/${wikiTok.token.id}/revoke`,
+        {
+          method: "POST",
+          headers: { Origin: "https://media.test" },
+        }
+      ),
+      env
+    )
+    expect(revokeRes.status).toBe(200)
+
+    const afterRevoke = await SELF.fetch("https://media.test/api/v1/assets", {
+      headers: { Authorization: `Bearer ${wikiTok.secret}` },
+    })
+    expect(afterRevoke.status).toBe(401)
+
+    const deleteWikiPool = await adminApp.fetch(
+      new Request("https://media.test/admin-api/pools/wiki", {
+        method: "DELETE",
+        headers: { Origin: "https://media.test" },
+      }),
+      env
+    )
+    expect(deleteWikiPool.status).toBe(200)
+
+    // Blog pool ref is completely intact after wiki pool removal
+    const objDetails = (await (
+      await adminApp.fetch(
+        new Request(
+          `https://media.test/admin-api/objects/${sharedAsset.id}`
+        ),
+        env
+      )
+    ).json()) as { data: MediaAssetDto }
+    expect(objDetails.data.refCount).toBe(1)
+    expect(objDetails.data.poolRefs?.map((r) => r.pool)).toEqual(["blog"])
 
     // Dev entry /local-r2/* serves uploaded object bytes & blocks traversal
     await env.BUCKET.put("images/2026/12/dev.png", VALID_PNG_BYTES, {

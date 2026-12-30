@@ -9,6 +9,7 @@ export type TokenPrincipal = {
   kind: "token"
   tokenId: string
   name: string
+  pool: string
   scopes: Set<MediaScope>
 }
 
@@ -32,11 +33,12 @@ export async function authenticateBearerToken(
   const nowIso = new Date().toISOString()
 
   const row = await c.env.DB.prepare(
-    `SELECT id, name, prefix, digest, scopes, expires_at, revoked_at, last_used_at, created_at
-     FROM api_tokens
-     WHERE digest = ?
-       AND revoked_at IS NULL
-       AND (expires_at IS NULL OR expires_at > ?)
+    `SELECT t.id, t.name, t.prefix, t.digest, t.pool, t.scopes, t.expires_at, t.revoked_at, t.last_used_at, t.created_at
+     FROM api_tokens t
+     INNER JOIN pools p ON p.name = t.pool
+     WHERE t.digest = ?
+       AND t.revoked_at IS NULL
+       AND (t.expires_at IS NULL OR t.expires_at > ?)
      LIMIT 1`
   )
     .bind(digest, nowIso)
@@ -66,6 +68,7 @@ export async function authenticateBearerToken(
     kind: "token",
     tokenId: row.id,
     name: row.name,
+    pool: row.pool,
     scopes: new Set(parseScopes(row.scopes)),
   }
 }

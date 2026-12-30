@@ -51,7 +51,7 @@ const SCOPE_LABELS: Record<MediaScope, string> = {
   "assets:rename": "重命名图片资产",
   "assets:trash": "移入回收站",
   "assets:restore": "从回收站恢复",
-  "assets:purge": "永久删除 R2 原图",
+  "assets:delete": "移除所属池引用",
   "changes:read": "读取增量变更流",
   "uploads:delegate": "签发直传会话",
 }
@@ -95,7 +95,7 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
     () =>
       allowPurgeScope
         ? [...MEDIA_SCOPES]
-        : MEDIA_SCOPES.filter((scope) => scope !== "assets:purge"),
+        : MEDIA_SCOPES.filter((scope) => scope !== "assets:delete"),
     [allowPurgeScope]
   )
 
@@ -104,7 +104,7 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
     setActivePreset("picgo")
     setScopes(
       MEDIA_TOKEN_PRESETS.picgo.filter(
-        (scope) => allowPurgeScope || scope !== "assets:purge"
+        (scope) => allowPurgeScope || scope !== "assets:delete"
       )
     )
     setExpiresInDays("90")
@@ -202,14 +202,14 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
 
   function applyPreset(preset: PresetId) {
     const presetScopes = MEDIA_TOKEN_PRESETS[preset].filter(
-      (scope) => allowPurgeScope || scope !== "assets:purge"
+      (scope) => allowPurgeScope || scope !== "assets:delete"
     )
     setActivePreset(preset)
     setScopes([...presetScopes])
   }
 
   function toggleScope(scope: MediaScope) {
-    if (!allowPurgeScope && scope === "assets:purge") return
+    if (!allowPurgeScope && scope === "assets:delete") return
     setActivePreset("custom")
     setScopes((curr) =>
       curr.includes(scope)
@@ -225,7 +225,7 @@ export function TokenPanel({ purgePolicy }: { purgePolicy: PurgePolicy }) {
     setFormError(null)
     const filteredScopes = allowPurgeScope
       ? scopes
-      : scopes.filter((scope) => scope !== "assets:purge")
+      : scopes.filter((scope) => scope !== "assets:delete")
 
     if (!name.trim() || filteredScopes.length === 0) {
       setFormError("请填写 Token 名称并至少勾选一个权限")

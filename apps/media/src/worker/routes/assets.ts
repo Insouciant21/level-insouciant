@@ -2,23 +2,19 @@ import { Hono, type Context } from "hono"
 import { MAX_MULTIPART_FILE_SIZE } from "@level-insouciant/media-client"
 
 import {
-  getAssetFromDb,
-  getStorageStatsFromDb,
+  getPoolAssetFromDb,
+  getPoolStorageStatsFromDb,
   isPlainObject,
-  listAssetsFromDb,
+  listPoolAssetsFromDb,
   MediaAppError,
-  purgeAssetInDb,
   renameAssetInDb,
   restoreAssetInDb,
   saveBufferedImageWithSession,
   trashAssetInDb,
+  unlinkAssetInDb,
 } from "../asset-service"
 import { requireAnyScope, type AppVariables } from "../auth"
-import {
-  getProtectedPurgeTokenIds,
-  getPurgePolicy,
-  type Env,
-} from "../env"
+import type { Env } from "../env"
 import { readBoundedBody } from "../http-utils"
 import { importImageFromUrl } from "../url-import"
 
@@ -46,9 +42,11 @@ export function createAssetRoutes() {
   const router = new Hono<{ Bindings: Env; Variables: AppVariables }>()
 
   router.get("/api/v1/assets", requireAnyScope("assets:read"), async (c) => {
+    const principal = c.get("principal")!
     const pageRaw = Number(c.req.query("page") ?? "1")
     const pageSizeRaw = Number(c.req.query("pageSize") ?? "24")
-    const result = await listAssetsFromDb(c.env, {
+    const result = await listPoolAssetsFromDb(c.env, {
+      pool: principal.pool,
       query: c.req.query("query"),
       status: c.req.query("status"),
       mimeType: c.req.query("mimeType"),
@@ -60,7 +58,8 @@ export function createAssetRoutes() {
   })
 
   router.get("/api/v1/stats", requireAnyScope("assets:read"), async (c) => {
-    const stats = await getStorageStatsFromDb(c.env)
+    const principal = c.get("principal")!
+    const stats = await getPoolStorageStatsFromDb(c.env, principal.pool)
     return c.json({ data: stats })
   })
 
@@ -81,6 +80,7 @@ export function createAssetRoutes() {
 
       try {
         const { asset, deduplicated } = await importImageFromUrl(c.env, {
+          pool: principal.pool,
           url: rawBody.url,
           displayName:
             typeof rawBody.displayName === "string"
@@ -153,6 +153,7 @@ export function createAssetRoutes() {
       const { asset, deduplicated } = await saveBufferedImageWithSession(
         c.env,
         {
+          pool: principal.pool,
           filename: file.name,
           displayName: customDisplayName || undefined,
           mimeType: file.type,
@@ -176,9 +177,10 @@ export function createAssetRoutes() {
   })
 
   router.get("/api/v1/assets/:id", requireAnyScope("assets:read"), async (c) => {
+    const principal = c.get("principal")!
     const id = c.req.param("id") ?? ""
     try {
-      const asset = await getAssetFromDb(c.env, id)
+      const asset = await getPoolAssetFromDb(c.env, principal.pool, id)
       return c.json({ data: asset })
     } catch (error) {
       return handleError(c, error)
@@ -189,6 +191,7 @@ export function createAssetRoutes() {
     "/api/v1/assets/:id",
     requireAnyScope("assets:rename"),
     async (c) => {
+      const principal = c.get("principal")!
       const id = c.req.param("id") ?? ""
       let rawBody: unknown
       try {
@@ -202,7 +205,12 @@ export function createAssetRoutes() {
       }
 
       try {
-        const updated = await renameAssetInDb(c.env, id, rawBody.displayName)
+        const updated = await renameAssetInDb(
+          c.env,
+          principal.pool,
+          id,
+          rawBody.displayName
+        )
         return c.json({ data: updated })
       } catch (error) {
         return handleError(c, error)
@@ -213,9 +221,10 @@ export function createAssetRoutes() {
   const trashHandler = async (
     c: Context<{ Bindings: Env; Variables: AppVariables }>
   ) => {
+    const principal = c.get("principal")!
     const id = c.req.param("id") ?? ""
     try {
-      const updated = await trashAssetInDb(c.env, id)
+      const updated = await trashAssetInDb(c.env, principal.pool, id)
       return c.json({ data: updated })
     } catch (error) {
       return handleError(c, error)
@@ -237,9 +246,10 @@ export function createAssetRoutes() {
     "/api/v1/assets/:id/restore",
     requireAnyScope("assets:restore"),
     async (c) => {
+      const principal = c.get("principal")!
       const id = c.req.param("id") ?? ""
       try {
-        const updated = await restoreAssetInDb(c.env, id)
+        const updated = await restoreAssetInDb(c.env, principal.pool, id)
         return c.json({ data: updated })
       } catch (error) {
         return handleError(c, error)
@@ -248,18 +258,10 @@ export function createAssetRoutes() {
   )
 
   router.post(
-    "/api/v1/assets/:id/purge",
-    requireAnyScope("assets:purge"),
+    "/api/v1/assets/:id/unlink",
+    requireAnyScope("assets:delete"),
     async (c) => {
       const principal = c.get("principal")!
-      // In protected mode, only explicitly configured blog server token IDs may execute purge.
-      if (getPurgePolicy(c.env) === "protected") {
-        const allowedTokenIds = getProtectedPurgeTokenIds(c.env)
-        if (!allowedTokenIds.has(principal.tokenId)) {
-          return c.json({ error: "MEDIA_PURGE_FORBIDDEN" }, 403)
-        }
-      }
-
       const id = c.req.param("id") ?? ""
       let rawBody: unknown
       try {
@@ -276,12 +278,53 @@ export function createAssetRoutes() {
       }
 
       try {
-        const result = await purgeAssetInDb(
+        const result = await unlinkAssetInDb(
           c.env,
+          principal.pool,
           id,
           rawBody.expectedVersion
         )
         return c.json(result)
+      } catch (error) {
+        return handleError(c, error)
+      }
+    }
+  )
+
+  // Transitional compatibility alias until PR 2 switches Blog (`src/lib/media`) to `/unlink`.
+  // Strictly enforces pool isolation and delegates to per-pool unlink (never directly purges R2).
+  router.post(
+    "/api/v1/assets/:id/purge",
+    requireAnyScope("assets:delete"),
+    async (c) => {
+      const principal = c.get("principal")!
+      const id = c.req.param("id") ?? ""
+      let rawBody: unknown
+      try {
+        rawBody = await c.req.json()
+      } catch {
+        return c.json({ error: "MEDIA_ASSET_VERSION_CONFLICT" }, 400)
+      }
+
+      if (
+        !isPlainObject(rawBody) ||
+        typeof rawBody.expectedVersion !== "number"
+      ) {
+        return c.json({ error: "MEDIA_ASSET_VERSION_CONFLICT" }, 400)
+      }
+
+      try {
+        const result = await unlinkAssetInDb(
+          c.env,
+          principal.pool,
+          id,
+          rawBody.expectedVersion
+        )
+        return c.json({
+          assetId: result.assetId,
+          status: "DELETED" as const,
+          cachePurged: null,
+        })
       } catch (error) {
         return handleError(c, error)
       }
