@@ -43,10 +43,7 @@ export function View({ series }: Awaited<ReturnType<typeof load>>) {
       <MotionReveal variant="fadeUp">
         <ol className="grid gap-5">
           {series.articles.map((article, index) => {
-            const chapterNumber = String(article.seriesOrder ?? index + 1).padStart(
-              2,
-              "0"
-            )
+            const chapterNumber = String(index + 1).padStart(2, "0")
             return (
               <li key={article.slug} className="grid gap-2">
                 <div className="flex items-center gap-2 font-mono text-xs tracking-[0.2em] text-muted-foreground uppercase">

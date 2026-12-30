@@ -26,9 +26,10 @@ export const seriesInputSchema = z.object({
   desc: z.string().trim().max(500).default(""),
   cover: z
     .string()
-    .trim()
-    .max(1000)
-    .default("")
+    .nullable()
+    .optional()
+    .transform((value) => (value ?? "").trim())
+    .refine((value) => value.length <= 1000, { message: "Cover URL too long" })
     .refine(isSafeCoverUrl, { message: "Invalid cover URL" })
     .transform((value) => value || null),
 })

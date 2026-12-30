@@ -25,6 +25,9 @@ const formActions = {
   deleteCommentAction: actions.deleteCommentAction,
   renameTagAction: actions.renameTagAction,
   removeTagAction: actions.removeTagAction,
+  createSeriesAction: actions.createSeriesAction,
+  updateSeriesAction: actions.updateSeriesAction,
+  deleteSeriesAction: actions.deleteSeriesAction,
   updateSiteSettingsAction: actions.updateSiteSettingsAction,
 } as const
 

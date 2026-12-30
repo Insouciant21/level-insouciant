@@ -97,7 +97,7 @@ export function formatCommentNotificationText(
       : normalizedContent
 
   const kindLabel = payload.parentId ? "新评论回复" : "新评论"
-  const articleUrl = `${siteUrl}/articles/${encodeURIComponent(payload.articleSlug)}#comments`
+  const articleUrl = `${siteUrl}/articles/${encodeURIComponent(payload.articleSlug)}#article-comment`
 
   return [
     `[${kindLabel}] ${payload.articleTitle}`,

@@ -35,9 +35,16 @@ function parseOptionalSeriesOrder(raw: string): number | null {
 export function parseManagedArticleFormData(
   formData: FormData
 ): ManagedArticleInput {
-  const seriesId = getFormString(formData, "seriesId").trim() || null
+  const hasSeriesField = formData.has("seriesId")
+  const seriesId = hasSeriesField
+    ? getFormString(formData, "seriesId").trim() || null
+    : undefined
   const rawOrder = getFormString(formData, "seriesOrder")
-  const seriesOrder = seriesId ? parseOptionalSeriesOrder(rawOrder) : null
+  const seriesOrder = hasSeriesField
+    ? seriesId
+      ? parseOptionalSeriesOrder(rawOrder)
+      : null
+    : undefined
 
   return managedArticleInputSchema.parse({
     slug: getFormString(formData, "slug"),
@@ -49,8 +56,7 @@ export function parseManagedArticleFormData(
     publishedAt: getFormString(formData, "publishedAt"),
     content: getFormString(formData, "content"),
     draft: getFormString(formData, "intent").trim() !== "publish",
-    seriesId,
-    seriesOrder,
+    ...(hasSeriesField ? { seriesId, seriesOrder } : {}),
   })
 }
 

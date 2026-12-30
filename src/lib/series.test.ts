@@ -41,7 +41,7 @@ describe("series ordering, validation, and SEO modifiedTime", () => {
     ])
   })
 
-  it("validates series slug format and normalizes empty cover to null", () => {
+  it("validates series slug/cover idempotently across form and domain parsing", () => {
     const parsed = seriesInputSchema.parse({
       slug: "true-final-ascent",
       title: "TrueFinalAscent 攻略合集",
@@ -49,10 +49,20 @@ describe("series ordering, validation, and SEO modifiedTime", () => {
       cover: "   ",
     })
     expect(parsed.cover).toBeNull()
+    // Re-parsing already-normalized SeriesInput (with cover: null) must succeed
+    expect(seriesInputSchema.parse(parsed)).toEqual(parsed)
+
     expect(
       seriesInputSchema.safeParse({
         slug: "bad/slug with spaces",
         title: "Invalid",
+      }).success
+    ).toBe(false)
+    expect(
+      seriesInputSchema.safeParse({
+        slug: "valid-slug",
+        title: "Valid",
+        cover: "javascript:alert(1)",
       }).success
     ).toBe(false)
   })

@@ -35,12 +35,18 @@ describe("validation form-data adapters", () => {
       publishedAt: "2026-08-02",
       content: "# Body",
       draft: true,
-      seriesId: null,
-      seriesOrder: null,
     })
     expect(
       parseManagedArticleFormData(createArticleFormData("publish")).draft
     ).toBe(false)
+
+    const detachedSeries = createArticleFormData()
+    detachedSeries.set("seriesId", "")
+    detachedSeries.set("seriesOrder", "3")
+    expect(parseManagedArticleFormData(detachedSeries)).toMatchObject({
+      seriesId: null,
+      seriesOrder: null,
+    })
 
     const withSeries = createArticleFormData()
     withSeries.set("seriesId", "series_1")

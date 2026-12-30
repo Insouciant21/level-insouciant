@@ -79,7 +79,7 @@ describe("comment notification (Bot Gateway Protocol v1)", () => {
     })
     expect(sentBody.message.text).toContain("[新评论回复] 测试文章")
     expect(sentBody.message.text).toContain(
-      "https://blog.example.com/articles/hello-world#comments"
+      "https://blog.example.com/articles/hello-world#article-comment"
     )
   })
 
