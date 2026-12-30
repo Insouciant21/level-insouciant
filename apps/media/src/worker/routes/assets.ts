@@ -291,45 +291,5 @@ export function createAssetRoutes() {
     }
   )
 
-  // Transitional compatibility alias until PR 2 switches Blog (`src/lib/media`) to `/unlink`.
-  // Strictly enforces pool isolation and delegates to per-pool unlink (never directly purges R2).
-  router.post(
-    "/api/v1/assets/:id/purge",
-    requireAnyScope("assets:delete"),
-    async (c) => {
-      const principal = c.get("principal")!
-      const id = c.req.param("id") ?? ""
-      let rawBody: unknown
-      try {
-        rawBody = await c.req.json()
-      } catch {
-        return c.json({ error: "MEDIA_ASSET_VERSION_CONFLICT" }, 400)
-      }
-
-      if (
-        !isPlainObject(rawBody) ||
-        typeof rawBody.expectedVersion !== "number"
-      ) {
-        return c.json({ error: "MEDIA_ASSET_VERSION_CONFLICT" }, 400)
-      }
-
-      try {
-        const result = await unlinkAssetInDb(
-          c.env,
-          principal.pool,
-          id,
-          rawBody.expectedVersion
-        )
-        return c.json({
-          assetId: result.assetId,
-          status: "DELETED" as const,
-          cachePurged: null,
-        })
-      } catch (error) {
-        return handleError(c, error)
-      }
-    }
-  )
-
   return router
 }

@@ -192,12 +192,14 @@ describe("remote media backend config & projection sync", () => {
           events: [
             {
               seq: 6,
+              pool: "blog",
               assetId: sampleDto.id,
               assetVersion: 3,
-              eventType: "PURGED",
+              eventType: "UNLINKED",
               payload: {
                 ...sampleDto,
-                status: "DELETED",
+                pool: "blog",
+                status: "REMOVED",
                 version: 3,
                 deletedAt: "2026-12-25T11:00:00.000Z",
               },

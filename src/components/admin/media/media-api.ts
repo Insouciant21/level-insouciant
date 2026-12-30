@@ -157,7 +157,6 @@ export async function deleteMediaAsset(
   assetId: string
   status: string
   affectedArticleCount: number
-  cachePurged?: boolean | null
   pendingReferenceCleanup?: boolean
 }> {
   const params = new URLSearchParams()

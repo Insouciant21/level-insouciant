@@ -149,19 +149,20 @@ function buildCanonicalUrlCandidates(publicUrl: string): string[] {
   return canonical.endsWith("://") ? [canonical] : [canonical, `${canonical}/`]
 }
 
-async function writeDeletedTombstone(
+export async function writeDeletedTombstone(
   tx: Prisma.TransactionClient,
   input: {
     id: string
     asset: MediaAssetRecord
     expectedVersion: number
+    nextRemoteVersion?: number
     claimTime: Date | null
   }
 ): Promise<void> {
   const now = new Date()
   const nextVersion = Math.max(
     input.asset.remoteVersion,
-    input.expectedVersion + 1
+    input.nextRemoteVersion ?? input.expectedVersion + 1
   )
   const txMedia = tx.mediaAsset as typeof tx.mediaAsset & {
     updateMany?: typeof tx.mediaAsset.updateMany
@@ -171,9 +172,8 @@ async function writeDeletedTombstone(
       where: input.claimTime
         ? {
             id: input.id,
-            status: "DELETING",
+            status: { in: ["DELETING", "DELETE_FAILED"] },
             remoteVersion: input.expectedVersion,
-            updatedAt: input.claimTime,
           }
         : { id: input.id, status: { not: "DELETED" } },
       data: {
@@ -196,7 +196,7 @@ async function writeDeletedTombstone(
   }
 }
 
-async function hasRemainingPendingReferences(
+export async function hasRemainingPendingReferences(
   assetId: string,
   urlCandidates: string[]
 ): Promise<boolean> {
@@ -223,38 +223,27 @@ async function hasRemainingPendingReferences(
 }
 
 /**
- * After Worker has authoritatively confirmed `DELETED`, cleans up linked
- * articles in bounded committed batches (computing MDX rewrites outside the
- * write transaction), writes `ArticleRevision` snapshots with the acting
- * `editorUserId`, removes reference rows, and persists the local `DELETED`
- * tombstone.
+ * Blog-owned article reference cleanup executed BEFORE calling the media
+ * service `/unlink` endpoint. Rewrites linked articles in bounded committed
+ * batches, writes `ArticleRevision` snapshots, removes reference rows, and
+ * invalidates public page cache — WITHOUT marking the local asset `DELETED`.
+ *
+ * The caller receives `affectedArticleCount` via `progress` even if a later
+ * batch throws, so it can distinguish between zero-modification rollback
+ * (`TRASHED`) and partial-cleanup failure (`DELETE_FAILED`).
  */
-export async function finalizeRemotePurgedAsset(input: {
+export async function cleanupArticleReferencesBeforeUnlink(input: {
   id: string
   asset: MediaAssetRecord
-  expectedVersion: number
-  claimTime: Date | null
   editorUserId: string | null
-  cachePurged?: boolean | null
-  requirePendingReferences?: boolean
   maxBatches?: number
   batchSize?: number
+  progress?: { affectedArticleCount: number }
 }): Promise<{
-  assetId: string
-  status: "DELETED"
   affectedArticleCount: number
-  cachePurged?: boolean | null
-  pendingReferenceCleanup?: boolean
+  hasRemainingReferences: boolean
 }> {
-  const {
-    id,
-    asset,
-    expectedVersion,
-    claimTime,
-    editorUserId,
-    cachePurged,
-    requirePendingReferences,
-  } = input
+  const { id, asset, editorUserId, progress } = input
   const maxAttemptsPerBatch = 4
   const maxBatches = Math.max(1, input.maxBatches ?? DEFAULT_MAX_CLEANUP_BATCHES)
   const batchSize = Math.max(1, input.batchSize ?? CLEANUP_BATCH_SIZE)
@@ -265,7 +254,6 @@ export async function finalizeRemotePurgedAsset(input: {
   }
 
   let totalRewrittenCount = 0
-  let tombstoneWritten = false
   let stoppedEarlyByCap = false
   const versionConflictCounts = new Map<string, number>()
 
@@ -334,21 +322,6 @@ export async function finalizeRemotePurgedAsset(input: {
       }
 
       if (articleById.size === 0 && discoveredUnresolvedTotal === 0) {
-        if (batchIndex === 0 && requirePendingReferences) {
-          throw new Error("MEDIA_ASSET_NOT_RETRYABLE")
-        }
-
-        if (!tombstoneWritten) {
-          await prisma.$transaction(async (tx) => {
-            await writeDeletedTombstone(tx, {
-              id,
-              asset,
-              expectedVersion,
-              claimTime,
-            })
-          })
-          tombstoneWritten = true
-        }
         break
       }
 
@@ -407,7 +380,7 @@ export async function finalizeRemotePurgedAsset(input: {
                     tx,
                     updated,
                     editorUserId ?? null,
-                    `Media asset permanently deleted: ${asset.displayName}`
+                    `Media asset unlinked from blog: ${asset.displayName}`
                   )
                   committedCleanIds.push(rewrite.article.id)
                   attemptRewrittenCount += 1
@@ -446,20 +419,10 @@ export async function finalizeRemotePurgedAsset(input: {
                   })
                 }
               }
-
-              if (!tombstoneWritten) {
-                await writeDeletedTombstone(tx, {
-                  id,
-                  asset,
-                  expectedVersion,
-                  claimTime,
-                })
-              }
             },
             { timeout: CLEANUP_BATCH_TX_TIMEOUT_MS }
           )
 
-          tombstoneWritten = true
           batchCommittedRewrites = attemptRewrittenCount
           for (const cid of attemptConflicted) {
             conflictedArticleIds.add(cid)
@@ -477,6 +440,9 @@ export async function finalizeRemotePurgedAsset(input: {
       }
 
       totalRewrittenCount += batchCommittedRewrites
+      if (progress) {
+        progress.affectedArticleCount = totalRewrittenCount
+      }
       if (batchCommittedRewrites > 0) {
         invalidatePublicPages()
       }
@@ -505,23 +471,76 @@ export async function finalizeRemotePurgedAsset(input: {
     }
   }
 
-  if (stoppedEarlyByCap) {
-    const remaining = await hasRemainingPendingReferences(id, urlCandidates)
-    if (remaining) {
-      return {
-        assetId: id,
-        status: "DELETED",
-        affectedArticleCount: totalRewrittenCount,
-        pendingReferenceCleanup: true,
-        ...(cachePurged !== undefined ? { cachePurged } : {}),
-      }
+  const hasRemainingReferences = stoppedEarlyByCap
+    ? await hasRemainingPendingReferences(id, urlCandidates)
+    : false
+
+  return {
+    affectedArticleCount: totalRewrittenCount,
+    hasRemainingReferences,
+  }
+}
+
+/**
+ * Reconciles leftover local article references for an asset that is ALREADY
+ * remotely `REMOVED`/`DELETED` (e.g. from a delayed `UNLINKED` sync event) and
+ * ensures the local `DELETED` tombstone is persisted.
+ */
+export async function finalizeRemotePurgedAsset(input: {
+  id: string
+  asset: MediaAssetRecord
+  expectedVersion: number
+  claimTime: Date | null
+  editorUserId: string | null
+  requirePendingReferences?: boolean
+  maxBatches?: number
+  batchSize?: number
+}): Promise<{
+  assetId: string
+  status: "DELETED"
+  affectedArticleCount: number
+  pendingReferenceCleanup?: boolean
+}> {
+  const {
+    id,
+    asset,
+    expectedVersion,
+    claimTime,
+    editorUserId,
+    requirePendingReferences,
+  } = input
+  const urlCandidates = buildCanonicalUrlCandidates(asset.publicUrl)
+
+  if (requirePendingReferences) {
+    const hasPending = await hasRemainingPendingReferences(id, urlCandidates)
+    if (!hasPending) {
+      throw new Error("MEDIA_ASSET_NOT_RETRYABLE")
     }
   }
+
+  const cleanup = await cleanupArticleReferencesBeforeUnlink({
+    id,
+    asset,
+    editorUserId,
+    maxBatches: input.maxBatches,
+    batchSize: input.batchSize,
+  })
+
+  await prisma.$transaction(async (tx) => {
+    await writeDeletedTombstone(tx, {
+      id,
+      asset,
+      expectedVersion,
+      claimTime,
+    })
+  })
 
   return {
     assetId: id,
     status: "DELETED",
-    affectedArticleCount: totalRewrittenCount,
-    ...(cachePurged !== undefined ? { cachePurged } : {}),
+    affectedArticleCount: cleanup.affectedArticleCount,
+    ...(cleanup.hasRemainingReferences
+      ? { pendingReferenceCleanup: true }
+      : {}),
   }
 }

@@ -242,49 +242,6 @@ export function createMediaServiceClient(options: MediaServiceClientOptions) {
       }
     },
 
-    async purgeAsset(
-      id: string,
-      expectedVersion: number
-    ): Promise<{
-      assetId: string
-      status: "DELETED"
-      cachePurged?: boolean | null
-    }> {
-      const res = await request<unknown>(
-        `/api/v1/assets/${encodeURIComponent(id)}/purge`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ expectedVersion }),
-        }
-      )
-
-      if (
-        !res ||
-        typeof res !== "object" ||
-        (res as Record<string, unknown>).assetId !== id ||
-        (res as Record<string, unknown>).status !== "DELETED"
-      ) {
-        throw new MediaServiceError(
-          "MEDIA_SERVICE_UNAVAILABLE",
-          502,
-          "Invalid purge response from media service"
-        )
-      }
-
-      const rawCachePurged = (res as Record<string, unknown>).cachePurged
-      const cachePurged =
-        typeof rawCachePurged === "boolean" || rawCachePurged === null
-          ? rawCachePurged
-          : undefined
-
-      return {
-        assetId: id,
-        status: "DELETED",
-        ...(cachePurged !== undefined ? { cachePurged } : {}),
-      }
-    },
-
     async listChanges(
       afterSeq: number,
       limit = 100
