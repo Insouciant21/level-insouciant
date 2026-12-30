@@ -14,6 +14,7 @@ export function PoolManageDialog({
   open,
   mode,
   pool,
+  activeTokenCount = 0,
   onOpenChange,
   onSaved,
   onDeleted,
@@ -21,6 +22,7 @@ export function PoolManageDialog({
   open: boolean
   mode: "create" | "edit"
   pool: MediaPoolDto | null
+  activeTokenCount?: number
   onOpenChange: (open: boolean) => void
   onSaved: (saved: MediaPoolDto, isNew: boolean) => void
   onDeleted: (poolName: string) => void
@@ -38,6 +40,14 @@ export function PoolManageDialog({
     mode === "edit" && pool
       ? (pool.activeCount ?? 0) + (pool.trashedCount ?? 0)
       : 0
+  const cannotDeleteReason =
+    totalRefCount > 0 && activeTokenCount > 0
+      ? `当前仍有 ${totalRefCount} 条引用与 ${activeTokenCount} 个未吊销 Token，需先清空并吊销关联 Token。`
+      : totalRefCount > 0
+        ? `当前仍有 ${totalRefCount} 条引用（含回收站），需先清空后再删除。`
+        : activeTokenCount > 0
+          ? `当前仍有 ${activeTokenCount} 个未吊销 Token 绑定此池，需先吊销后再删除。`
+          : null
 
   useEffect(() => {
     if (!open) {
@@ -289,15 +299,16 @@ export function PoolManageDialog({
                     <div className="min-w-0">
                       <p className="text-xs font-medium text-fg">删除资产池</p>
                       <p className="mt-0.5 text-[11px] text-muted">
-                        {totalRefCount > 0
-                          ? `当前仍有 ${totalRefCount} 条引用（含回收站），需先清空并吊销关联 Token。`
-                          : "仅当池内无图片引用且无未吊销 Token 时可删除。"}
+                        {cannotDeleteReason ??
+                          "该资产池当前无引用且无未吊销 Token，可以安全删除。"}
                       </p>
                     </div>
                     {!confirmDelete ? (
                       <button
                         type="button"
-                        disabled={submitting || deleting || totalRefCount > 0}
+                        disabled={
+                          submitting || deleting || Boolean(cannotDeleteReason)
+                        }
                         onClick={() => setConfirmDelete(true)}
                         className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-danger/40 bg-danger-soft px-2.5 text-xs font-medium text-danger transition hover:bg-danger hover:text-danger-fg disabled:cursor-not-allowed disabled:opacity-45"
                       >

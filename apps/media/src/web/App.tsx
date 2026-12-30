@@ -42,10 +42,8 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   PanelRight,
-  Plus,
   RefreshCw,
   Search,
-  Settings2,
   Sun,
   Trash2,
   Upload,
@@ -81,7 +79,6 @@ import { ConfirmDialog } from "./components/ConfirmDialog"
 import { CopyPresetPopover } from "./components/CopyPresetPopover"
 import { FilmstripBar } from "./components/FilmstripBar"
 import { ImportUrlDialog } from "./components/ImportUrlDialog"
-import { PoolManageDialog } from "./components/PoolManageDialog"
 import {
   pushStudioToast,
   StudioToastProvider,
@@ -159,7 +156,7 @@ const NAV_ITEMS: Array<{
 }> = [
   { key: "library", label: "媒体库", icon: Images },
   { key: "trash", label: "回收站", icon: Trash2 },
-  { key: "tokens", label: "API Tokens", icon: KeyRound },
+  { key: "tokens", label: "Token 与资产池", icon: KeyRound },
   { key: "guides", label: "接入指南", icon: BookOpen },
 ]
 
@@ -305,11 +302,6 @@ function StudioApp() {
   // Dynamic pools state (null = "全部原图" global deduplicated view)
   const [pools, setPools] = useState<MediaPoolDto[]>([])
   const [activePool, setActivePool] = useState<string | null>(null)
-  const [poolDialogState, setPoolDialogState] = useState<{
-    open: boolean
-    mode: "create" | "edit"
-    pool: MediaPoolDto | null
-  }>({ open: false, mode: "create", pool: null })
 
   // Chrome & layout state
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
@@ -1490,7 +1482,7 @@ function StudioApp() {
           })}
         </nav>
 
-        {/* Scrollable Dynamic Pools Section */}
+        {/* Scrollable Pool Filter Navigation (read-only browse; pool CRUD lives in Token & Pools tab) */}
         {!compact ? (
           <div className="flex min-h-0 flex-1 flex-col border-t border-border px-2.5 py-3">
             <div className="flex items-center justify-between px-2 pb-1.5">
@@ -1498,17 +1490,6 @@ function StudioApp() {
                 <Layers className="size-3" />
                 资产池 ({pools.length})
               </span>
-              <button
-                type="button"
-                onClick={() =>
-                  setPoolDialogState({ open: true, mode: "create", pool: null })
-                }
-                title="新建资产池"
-                aria-label="新建资产池"
-                className="inline-flex size-6 items-center justify-center rounded-md text-muted transition hover:bg-surface hover:text-accent focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
-              >
-                <Plus className="size-3.5" />
-              </button>
             </div>
 
             <div className="space-y-0.5 overflow-y-auto pr-0.5">
@@ -1552,55 +1533,34 @@ function StudioApp() {
                 const isExt = pool.managedBy === "external"
 
                 return (
-                  <div
+                  <button
                     key={pool.name}
-                    className={`group flex items-center gap-1 rounded-lg transition ${
+                    type="button"
+                    onClick={() => selectPool(pool.name)}
+                    title={`${pool.displayName} (${pool.name})${isExt ? " · 外部托管只读" : ""}`}
+                    aria-current={isSelected ? "true" : undefined}
+                    className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none ${
                       isSelected
-                        ? "bg-surface ring-1 ring-border-strong"
-                        : "hover:bg-surface/60"
+                        ? "bg-surface font-semibold text-fg ring-1 ring-border-strong"
+                        : "text-muted hover:bg-surface/60 hover:text-fg"
                     }`}
                   >
-                    <button
-                      type="button"
-                      onClick={() => selectPool(pool.name)}
-                      title={`${pool.displayName} (${pool.name})${isExt ? " · 外部托管只读" : ""}`}
-                      aria-current={isSelected ? "true" : undefined}
-                      className={`flex min-w-0 flex-1 items-center justify-between gap-2 py-1.5 pr-1 pl-2.5 text-left text-xs focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none ${
-                        isSelected ? "font-semibold text-fg" : "text-muted group-hover:text-fg"
-                      }`}
-                    >
-                      <span className="flex min-w-0 items-center gap-1.5">
-                        {isExt ? (
-                          <Lock className="size-3 shrink-0 text-warning" />
-                        ) : (
-                          <span
-                            className={`size-1.5 shrink-0 rounded-full ${
-                              isSelected ? "bg-accent" : "bg-border-strong"
-                            }`}
-                          />
-                        )}
-                        <span className="truncate">{pool.displayName}</span>
-                      </span>
-                      <span className="shrink-0 font-mono text-[10px] text-subtle tabular-nums">
-                        {count}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setPoolDialogState({
-                          open: true,
-                          mode: "edit",
-                          pool,
-                        })
-                      }
-                      title={`管理池「${pool.displayName}」`}
-                      aria-label={`管理资产池 ${pool.displayName}`}
-                      className="mr-1 inline-flex size-6 shrink-0 items-center justify-center rounded-md text-subtle opacity-0 transition group-focus-within:opacity-100 group-hover:opacity-100 hover:bg-surface-subtle hover:text-fg focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
-                    >
-                      <Settings2 className="size-3" />
-                    </button>
-                  </div>
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      {isExt ? (
+                        <Lock className="size-3 shrink-0 text-warning" />
+                      ) : (
+                        <span
+                          className={`size-1.5 shrink-0 rounded-full ${
+                            isSelected ? "bg-accent" : "bg-border-strong"
+                          }`}
+                        />
+                      )}
+                      <span className="truncate">{pool.displayName}</span>
+                    </span>
+                    <span className="shrink-0 font-mono text-[10px] text-subtle tabular-nums">
+                      {count}
+                    </span>
+                  </button>
                 )
               })}
             </div>
@@ -2316,11 +2276,40 @@ function StudioApp() {
                   fallback={
                     <div className="flex items-center justify-center py-16 text-xs text-muted">
                       <LoaderCircle className="mr-2 size-4 animate-spin text-accent" />
-                      加载 API Tokens…
+                      加载 Token 与资产池…
                     </div>
                   }
                 >
-                  <TokenPanel pools={pools} initialPoolFilter={activePool} />
+                  <TokenPanel
+                    pools={pools}
+                    initialPoolFilter={activePool}
+                    onPoolSaved={(saved, isNew) => {
+                      setPools((curr) =>
+                        isNew
+                          ? [...curr.filter((p) => p.name !== saved.name), saved]
+                          : curr.map((p) =>
+                              p.name === saved.name ? { ...p, ...saved } : p
+                            )
+                      )
+                      void loadPoolsRef.current()
+                      void loadStatsRef.current()
+                      setInspectorRefreshNonce((n) => n + 1)
+                    }}
+                    onPoolDeleted={(deletedName) => {
+                      setPools((curr) =>
+                        curr.filter((p) => p.name !== deletedName)
+                      )
+                      if (activePool === deletedName) {
+                        setActivePool(null)
+                      }
+                      void loadPoolsRef.current()
+                      void loadStatsRef.current()
+                      setInspectorRefreshNonce((n) => n + 1)
+                    }}
+                    onJumpToPool={(poolName) =>
+                      selectPool(poolName, { targetTab: "library" })
+                    }
+                  />
                 </Suspense>
               ) : null}
 
@@ -2503,46 +2492,6 @@ function StudioApp() {
           onBatchRestore={() => void handleBatchRestore()}
         />
       ) : null}
-
-      {/* Dynamic Pool Create / Edit Dialog */}
-      <PoolManageDialog
-        open={poolDialogState.open}
-        mode={poolDialogState.mode}
-        pool={poolDialogState.pool}
-        onOpenChange={(open) =>
-          setPoolDialogState((curr) => ({ ...curr, open }))
-        }
-        onSaved={(saved, isNew) => {
-          pushStudioToast({
-            title: isNew
-              ? `已创建资产池「${saved.displayName}」`
-              : `已更新资产池「${saved.displayName}」`,
-            tone: "success",
-          })
-          void loadPoolsRef.current()
-          void loadStatsRef.current()
-          setInspectorRefreshNonce((n) => n + 1)
-          if (isNew) {
-            selectPool(saved.name, { targetTab: "library" })
-          } else if (
-            activeTabRef.current === "library" ||
-            activeTabRef.current === "trash"
-          ) {
-            void loadAssetsRef.current({ invalidateOnError: true })
-          }
-        }}
-        onDeleted={(deletedName) => {
-          pushStudioToast({
-            title: `已删除资产池「${deletedName}」`,
-            tone: "info",
-          })
-          if (activePool === deletedName) {
-            selectPool(null)
-          }
-          void loadPoolsRef.current()
-          void loadStatsRef.current()
-        }}
-      />
 
       {/* External URL Fetch-to-R2 Import Dialog */}
       <ImportUrlDialog
