@@ -51,11 +51,11 @@ export function UploadPreprocessPopover({
                 上传前浏览器预处理
               </Popover.Title>
               <span className="font-mono text-[10px] text-subtle">
-                自动跳过 GIF
+                自动跳过动图
               </span>
             </div>
             <p className="mt-1 text-[11px] leading-relaxed text-muted">
-              在本地浏览器完成处理后再上传，不经过第三方服务。
+              在本地浏览器完成处理后再上传，不经过第三方服务（GIF / APNG / 动图 WebP 将保持原文件跳过处理）。
             </p>
 
             <div className="mt-3 space-y-2.5">

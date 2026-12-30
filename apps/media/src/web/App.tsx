@@ -100,6 +100,7 @@ import {
   preprocessImageForUpload,
   useUploadPreprocessSettings,
 } from "./image-preprocess"
+import { summarizeBatchUnlinkSelection } from "./image-preprocess-utils"
 import {
   formatAssetByCopyPreset,
   getCopyPresetLabel,
@@ -371,8 +372,9 @@ function StudioApp() {
     | {
         mode: "selected"
         items: MediaAssetDto[]
-        sharedCount: number
-        zeroRefCount: number
+        uniqueObjectCount: number
+        sharedObjectCount: number
+        zeroRefObjectCount: number
       }
     | {
         mode: "empty-pool"
@@ -1396,15 +1398,13 @@ function StudioApp() {
         item.poolManagedBy !== "external"
     )
     if (selectedItems.length === 0) return
-    const sharedCount = selectedItems.filter(
-      (item) => (item.refCount ?? 1) > 1
-    ).length
-    const zeroRefCount = selectedItems.length - sharedCount
+    const summary = summarizeBatchUnlinkSelection(selectedItems)
     setBatchUnlinkConfirm({
       mode: "selected",
       items: selectedItems,
-      sharedCount,
-      zeroRefCount,
+      uniqueObjectCount: summary.uniqueObjectCount,
+      sharedObjectCount: summary.sharedObjectCount,
+      zeroRefObjectCount: summary.zeroRefObjectCount,
     })
   }
 
@@ -2964,7 +2964,7 @@ function StudioApp() {
           batchUnlinkConfirm?.mode === "empty-pool"
             ? `将移除「${batchUnlinkConfirm.poolDisplayName}」池回收站中的全部 ${batchUnlinkConfirm.totalCount} 条引用（不会影响其他资产池正在引用的图片）。所有池引用归零的原图将进入后台 GC 宽限队列并清理 R2 原图与 CDN 缓存。`
             : batchUnlinkConfirm
-              ? `本次将移除 ${batchUnlinkConfirm.items.length} 条池引用：其中 ${batchUnlinkConfirm.sharedCount} 张仍有其他资产池引用（R2 原图保留），${batchUnlinkConfirm.zeroRefCount} 张将归零引用并在宽限期后由后台 GC 自动清理 R2 原图与 CDN 缓存。`
+              ? `本次将移除 ${batchUnlinkConfirm.items.length} 条池引用（涉及 ${batchUnlinkConfirm.uniqueObjectCount} 张物理原图）：其中 ${batchUnlinkConfirm.sharedObjectCount} 张仍有其他资产池引用（R2 原图保留），${batchUnlinkConfirm.zeroRefObjectCount} 张将归零引用并在宽限期后由后台 GC 自动清理 R2 原图与 CDN 缓存。`
               : ""
         }
         confirmLabel={

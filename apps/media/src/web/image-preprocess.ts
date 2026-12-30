@@ -3,6 +3,7 @@ import { useCallback, useState } from "react"
 import {
   computeTargetDimensions,
   DEFAULT_PREPROCESS_SETTINGS,
+  isAnimatedImageBytes,
   MAX_DIMENSION_OPTIONS,
   parsePreprocessSettingsJson,
   PROCESSABLE_IMAGE_MIMES,
@@ -14,6 +15,7 @@ import {
 export {
   computeTargetDimensions,
   DEFAULT_PREPROCESS_SETTINGS,
+  isAnimatedImageBytes,
   MAX_DIMENSION_OPTIONS,
   parsePreprocessSettingsJson,
   rewriteFilenameExtension,
@@ -128,9 +130,12 @@ async function encodeCanvasBlob(
   })
 }
 
+const ANIMATION_HEADER_PROBE_BYTES = 512 * 1024
+
 /**
  * Browser-native pre-upload image processor:
- * - Always skips GIF (preserves animation) and unsupported MIME types.
+ * - Always skips animated images (GIF, APNG, animated WebP) so multi-frame
+ *   animations are never flattened to a single static frame.
  * - Re-encodes static JPEG/PNG/WebP via Canvas to strip EXIF/GPS metadata
  *   while preserving visual orientation (`imageOrientation: "from-image"`).
  * - Optionally converts to WebP and/or downscales to `maxDimension`.
@@ -147,6 +152,21 @@ export async function preprocessImageForUpload(
 
   if (typeof document === "undefined") {
     return { file, modified: false }
+  }
+
+  if (file.type === "image/png" || file.type === "image/webp") {
+    try {
+      const headerSlice = file.slice(
+        0,
+        Math.min(file.size, ANIMATION_HEADER_PROBE_BYTES)
+      )
+      const headerBytes = new Uint8Array(await headerSlice.arrayBuffer())
+      if (isAnimatedImageBytes(headerBytes, file.type)) {
+        return { file, modified: false }
+      }
+    } catch {
+      return { file, modified: false }
+    }
   }
 
   let decoded: Awaited<ReturnType<typeof decodeImageSource>> | null = null
