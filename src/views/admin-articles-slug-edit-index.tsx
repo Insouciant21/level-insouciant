@@ -34,16 +34,22 @@ const errorMessages: Record<string, string> = {
   MEDIA_REQUEST_FAILED: "媒体操作失败，请稍后重试。",
   MEDIA_STORAGE_NOT_CONFIGURED: "图片存储尚未配置，请联系管理员。",
   ARTICLE_SLUG_TAKEN: "这个 slug 已经存在了，请换一个新的。",
+  SERIES_NOT_FOUND: "所选专题不存在或已被删除。",
   VERSION_CONFLICT: "文章已被其他操作修改，请刷新后重试。",
 }
 import type { load } from "@/server/pages/admin-articles-slug-edit-index"
 import { IslandProvider } from "@/components/providers/island-provider"
-function View({ query, article }: Awaited<ReturnType<typeof load>>) {
+function View({
+  query,
+  article,
+  seriesOptions,
+}: Awaited<ReturnType<typeof load>>) {
   return (
     <AdminArticleEditorForm
       mode="edit"
       action={updateArticleAction}
       defaultIntent={article.draft ? "draft" : "publish"}
+      seriesOptions={seriesOptions}
       values={{
         slug: article.slug,
         title: article.title,
@@ -53,6 +59,9 @@ function View({ query, article }: Awaited<ReturnType<typeof load>>) {
         cover: article.cover ?? "",
         publishedAt: article.date.slice(0, 10),
         content: article.content,
+        seriesId: article.seriesId ?? "",
+        seriesOrder:
+          article.seriesOrder !== null ? String(article.seriesOrder) : "",
       }}
       statusLabel={article.draft ? "草稿 / 已隐藏" : "已发布"}
       lastEditedByName={article.lastEditedByName}

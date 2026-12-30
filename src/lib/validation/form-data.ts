@@ -13,6 +13,7 @@ import {
   type ProfileInput,
   type RegistrationInput,
 } from "@/lib/validation/auth"
+import { seriesInputSchema, type SeriesInput } from "@/lib/validation/series"
 import { type SiteConfigData } from "@/lib/site"
 import { siteConfigDataSchema } from "@/lib/validation/site-settings"
 
@@ -24,9 +25,20 @@ function getFormTags(formData: FormData) {
   return getFormString(formData, "tags").split(/[\n,]/)
 }
 
+function parseOptionalSeriesOrder(raw: string): number | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  if (!/^\d+$/.test(trimmed)) return Number.NaN
+  return Number.parseInt(trimmed, 10)
+}
+
 export function parseManagedArticleFormData(
   formData: FormData
 ): ManagedArticleInput {
+  const seriesId = getFormString(formData, "seriesId").trim() || null
+  const rawOrder = getFormString(formData, "seriesOrder")
+  const seriesOrder = seriesId ? parseOptionalSeriesOrder(rawOrder) : null
+
   return managedArticleInputSchema.parse({
     slug: getFormString(formData, "slug"),
     title: getFormString(formData, "title"),
@@ -37,6 +49,17 @@ export function parseManagedArticleFormData(
     publishedAt: getFormString(formData, "publishedAt"),
     content: getFormString(formData, "content"),
     draft: getFormString(formData, "intent").trim() !== "publish",
+    seriesId,
+    seriesOrder,
+  })
+}
+
+export function parseSeriesFormData(formData: FormData): SeriesInput {
+  return seriesInputSchema.parse({
+    slug: getFormString(formData, "slug"),
+    title: getFormString(formData, "title"),
+    desc: getFormString(formData, "desc"),
+    cover: getFormString(formData, "cover"),
   })
 }
 

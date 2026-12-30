@@ -35,10 +35,20 @@ describe("validation form-data adapters", () => {
       publishedAt: "2026-08-02",
       content: "# Body",
       draft: true,
+      seriesId: null,
+      seriesOrder: null,
     })
     expect(
       parseManagedArticleFormData(createArticleFormData("publish")).draft
     ).toBe(false)
+
+    const withSeries = createArticleFormData()
+    withSeries.set("seriesId", "series_1")
+    withSeries.set("seriesOrder", "3")
+    expect(parseManagedArticleFormData(withSeries)).toMatchObject({
+      seriesId: "series_1",
+      seriesOrder: 3,
+    })
   })
 
   it("parses authentication forms and comment JSON at their boundaries", () => {

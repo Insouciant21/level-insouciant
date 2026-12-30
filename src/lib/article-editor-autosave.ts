@@ -7,6 +7,8 @@ export type ArticleEditorDraftValues = {
   cover: string
   publishedAt: string
   content: string
+  seriesId?: string
+  seriesOrder?: string
 }
 
 export type StoredArticleDraft = {
@@ -18,7 +20,7 @@ export type StoredArticleDraft = {
 const STORAGE_PREFIX = "level-insouciant:editor-draft:v1:"
 const MAX_DRAFT_AGE_MS = 30 * 24 * 60 * 60 * 1000
 
-const DRAFT_FIELDS: ReadonlyArray<keyof ArticleEditorDraftValues> = [
+const REQUIRED_DRAFT_FIELDS: ReadonlyArray<keyof ArticleEditorDraftValues> = [
   "slug",
   "title",
   "desc",
@@ -27,6 +29,12 @@ const DRAFT_FIELDS: ReadonlyArray<keyof ArticleEditorDraftValues> = [
   "cover",
   "publishedAt",
   "content",
+]
+
+const ALL_DRAFT_FIELDS: ReadonlyArray<keyof ArticleEditorDraftValues> = [
+  ...REQUIRED_DRAFT_FIELDS,
+  "seriesId",
+  "seriesOrder",
 ]
 
 export function getEditorDraftStorageKey(
@@ -51,8 +59,8 @@ export function areArticleDraftsEqual(
   a: ArticleEditorDraftValues,
   b: ArticleEditorDraftValues
 ): boolean {
-  for (const field of DRAFT_FIELDS) {
-    if (a[field] !== b[field]) return false
+  for (const field of ALL_DRAFT_FIELDS) {
+    if ((a[field] ?? "") !== (b[field] ?? "")) return false
   }
   return true
 }
@@ -60,7 +68,13 @@ export function areArticleDraftsEqual(
 function isValidDraftValues(value: unknown): value is ArticleEditorDraftValues {
   if (!value || typeof value !== "object") return false
   const record = value as Record<string, unknown>
-  return DRAFT_FIELDS.every((field) => typeof record[field] === "string")
+  if (!REQUIRED_DRAFT_FIELDS.every((field) => typeof record[field] === "string")) {
+    return false
+  }
+  return (
+    (record.seriesId === undefined || typeof record.seriesId === "string") &&
+    (record.seriesOrder === undefined || typeof record.seriesOrder === "string")
+  )
 }
 
 export function readLocalArticleDraft(

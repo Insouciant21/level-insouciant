@@ -28,6 +28,14 @@ export const managedArticleInputSchema = z.object({
   publishedAt: validDate,
   draft: z.boolean(),
   slug: z.string().trim().default(""),
+  seriesId: z
+    .string()
+    .trim()
+    .nullable()
+    .optional(),
+  seriesOrder: z
+    .union([z.number().int().min(1).max(9999), z.null()])
+    .optional(),
 })
 
 export type ManagedArticleInput = z.infer<typeof managedArticleInputSchema>

@@ -7,7 +7,8 @@ import {
   isBehaviorStorageEnabled,
   listComments,
 } from "@/lib/behavior"
-import { isArticlePublished } from "@/lib/content"
+import { getArticleSummaryBySlug, isArticlePublished } from "@/lib/content"
+import { notifyNewComment } from "@/lib/notifications/comment-webhook"
 import { parseCommentRequestBody } from "@/lib/validation/form-data"
 
 export async function GET({
@@ -48,7 +49,8 @@ export async function POST({
   params,
 }: Pick<APIContext, "request" | "params">) {
   const slug = params.slug ?? ""
-  if (!(await isArticlePublished(slug))) {
+  const article = await getArticleSummaryBySlug(slug)
+  if (!article) {
     return Response.json({ error: "NOT_FOUND" }, { status: 404 })
   }
 
@@ -80,6 +82,15 @@ export async function POST({
       authorName: getUserDisplayName(user),
       content: body.content ?? "",
       parentId: body.parentId ?? null,
+    })
+
+    void notifyNewComment({
+      commentId: comment.id,
+      articleSlug: slug,
+      articleTitle: article.title,
+      authorName: comment.authorName,
+      content: comment.content,
+      parentId: comment.parentId,
     })
 
     return Response.json({ comment }, { status: 201 })

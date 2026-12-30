@@ -17,7 +17,11 @@ import {
 } from "@/lib/content-admin"
 import { toFormErrorKey } from "@/lib/form-error-keys"
 import { hasMissingImageAlt } from "@/lib/media/references"
-import { parseManagedArticleFormData } from "@/lib/validation/form-data"
+import { createSeries, deleteSeries, updateSeries } from "@/lib/series"
+import {
+  parseManagedArticleFormData,
+  parseSeriesFormData,
+} from "@/lib/validation/form-data"
 import { requireActionAdmin } from "@/server/actions/action-guards"
 import { throwFormError } from "@/server/actions/actions-auth"
 
@@ -219,5 +223,62 @@ export async function removeTagAction(formData: FormData) {
 
   return {
     redirectTo: `/admin/tags${buildRedirectQuery({ notice: "tag-removed" })}`,
+  }
+}
+
+function getSeriesPayload(formData: FormData) {
+  try {
+    return parseSeriesFormData(formData)
+  } catch (error) {
+    if (error instanceof ZodError) {
+      throwFormError("INVALID_SERIES_INPUT", "UNPROCESSABLE_CONTENT")
+    }
+    throw error
+  }
+}
+
+export async function createSeriesAction(formData: FormData) {
+  await requireActionAdmin()
+
+  try {
+    const payload = getSeriesPayload(formData)
+    await createSeries(payload)
+  } catch (error) {
+    throwDomainError(error)
+  }
+
+  return {
+    redirectTo: `/admin/series${buildRedirectQuery({ notice: "series-created" })}`,
+  }
+}
+
+export async function updateSeriesAction(formData: FormData) {
+  await requireActionAdmin()
+  const id = getString(formData, "id")
+
+  try {
+    const payload = getSeriesPayload(formData)
+    await updateSeries(id, payload)
+  } catch (error) {
+    throwDomainError(error)
+  }
+
+  return {
+    redirectTo: `/admin/series${buildRedirectQuery({ notice: "series-updated" })}`,
+  }
+}
+
+export async function deleteSeriesAction(formData: FormData) {
+  await requireActionAdmin()
+  const id = getString(formData, "id")
+
+  try {
+    await deleteSeries(id)
+  } catch (error) {
+    throwDomainError(error)
+  }
+
+  return {
+    redirectTo: `/admin/series${buildRedirectQuery({ notice: "series-deleted" })}`,
   }
 }

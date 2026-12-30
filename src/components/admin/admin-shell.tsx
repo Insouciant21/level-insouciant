@@ -2,6 +2,7 @@ import { type ReactNode } from "react"
 import Link from "@/lib/navigation"
 import {
   BarChart3,
+  BookOpen,
   ChevronRight,
   ExternalLink,
   FileText,
@@ -49,6 +50,11 @@ const navigationItems = [
     href: "/admin/articles",
     label: "文章",
     icon: FileText,
+  },
+  {
+    href: "/admin/series",
+    label: "专题",
+    icon: BookOpen,
   },
   {
     href: "/admin/media",

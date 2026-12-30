@@ -1,0 +1,21 @@
+---
+import BaseLayout from "@/layouts/BaseLayout.astro"
+import Page from "@/views/admin-series-index"
+import { load, generateMetadata } from "@/server/pages/admin-series-index"
+import { requireAdmin } from "@/lib/auth"
+
+await requireAdmin()
+const input = {
+  searchParams: Object.fromEntries(Astro.url.searchParams.entries()),
+}
+const data = await load(input)
+const metadata = await generateMetadata()
+---
+
+<BaseLayout metadata={metadata} protectedAdmin={true}>
+  <Page
+    {...data}
+    location={Astro.url.pathname + Astro.url.search}
+    client:load
+  />
+</BaseLayout>

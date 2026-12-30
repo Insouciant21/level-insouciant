@@ -14,7 +14,7 @@ type CachedPage = {
 }
 
 const publicPath =
-  /^\/(?:about|articles(?:\/[^/]+)?|tags(?:\/[^/]+)?|categories(?:\/[^/]+)?)?\/?$/
+  /^\/(?:about|articles(?:\/[^/]+)?|series(?:\/[^/]+)?|tags(?:\/[^/]+)?|categories(?:\/[^/]+)?)?\/?$/
 
 function cacheKey(request: Request) {
   const url = new URL(request.url)

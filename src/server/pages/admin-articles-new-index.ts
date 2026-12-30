@@ -1,5 +1,6 @@
 import type { Metadata } from "@/types/seo"
 import { createPageMetadata } from "@/lib/seo"
+import { getManagedSeriesOptions } from "@/lib/series"
 import { getSiteConfig } from "@/lib/site-config"
 type AdminNewArticlePageProps = {
   searchParams: {
@@ -13,13 +14,19 @@ const errorMessages: Record<string, string> = {
     "文章信息不完整，请补全标题、摘要、分类、标签、发布日期和正文。",
   MEDIA_REQUEST_FAILED: "媒体操作失败，请稍后重试。",
   MEDIA_STORAGE_NOT_CONFIGURED: "图片存储尚未配置，请联系管理员。",
+  SERIES_NOT_FOUND: "所选专题不存在或已被删除。",
 }
 export async function load({ searchParams }: AdminNewArticlePageProps) {
+  const seriesOptions = await getManagedSeriesOptions()
   const message = searchParams.error
     ? (errorMessages[searchParams.error] ?? "创建失败，请稍后再试。")
     : null
 
-  return { message, publishedAt: new Date().toISOString().slice(0, 10) }
+  return {
+    message,
+    publishedAt: new Date().toISOString().slice(0, 10),
+    seriesOptions,
+  }
 }
 export async function generateMetadata(): Promise<Metadata> {
   const siteConfig = await getSiteConfig()

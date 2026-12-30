@@ -6,14 +6,17 @@ type Sitemap = Array<{
 }>
 
 import { getArchiveOverview } from "@/lib/content"
-import { absoluteUrl } from "@/lib/seo"
+import { absoluteUrl, resolveArticleModifiedTime } from "@/lib/seo"
+import { getAllPublicSeries } from "@/lib/series"
 import { getSiteConfig } from "@/lib/site-config"
 
 export default async function sitemap(): Promise<Sitemap> {
-  const [siteConfig, { articles, tags, categories }] = await Promise.all([
-    getSiteConfig(),
-    getArchiveOverview(),
-  ])
+  const [siteConfig, { articles, tags, categories }, seriesList] =
+    await Promise.all([
+      getSiteConfig(),
+      getArchiveOverview(),
+      getAllPublicSeries(),
+    ])
 
   const staticRoutes: Sitemap = [
     {
@@ -25,6 +28,11 @@ export default async function sitemap(): Promise<Sitemap> {
       url: absoluteUrl("/articles", siteConfig),
       changeFrequency: "weekly",
       priority: 0.9,
+    },
+    {
+      url: absoluteUrl("/series", siteConfig),
+      changeFrequency: "weekly",
+      priority: 0.8,
     },
     {
       url: absoluteUrl("/about", siteConfig),
@@ -45,9 +53,16 @@ export default async function sitemap(): Promise<Sitemap> {
 
   const articleRoutes: Sitemap = articles.map((article) => ({
     url: absoluteUrl(`/articles/${article.slug}`, siteConfig),
-    lastModified: new Date(article.date),
+    lastModified: new Date(resolveArticleModifiedTime(article)),
     changeFrequency: "monthly",
     priority: 0.8,
+  }))
+
+  const seriesRoutes: Sitemap = seriesList.map((series) => ({
+    url: absoluteUrl(`/series/${series.slug}`, siteConfig),
+    lastModified: new Date(series.updatedAt),
+    changeFrequency: "weekly",
+    priority: 0.7,
   }))
 
   function archiveRoutes(path: string, groups: typeof tags): Sitemap {
@@ -61,6 +76,7 @@ export default async function sitemap(): Promise<Sitemap> {
 
   return [
     ...staticRoutes,
+    ...seriesRoutes,
     ...articleRoutes,
     ...archiveRoutes("tags", tags),
     ...archiveRoutes("categories", categories),

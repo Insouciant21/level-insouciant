@@ -24,6 +24,9 @@ import {
   deleteCommentAction,
   renameTagAction,
   removeTagAction,
+  createSeriesAction,
+  updateSeriesAction,
+  deleteSeriesAction,
 } from "@/server/actions/admin-actions"
 import { updateSiteSettingsAction } from "@/server/actions/admin-settings-actions"
 
@@ -96,5 +99,8 @@ export const server = {
   deleteCommentAction: formAction(deleteCommentAction),
   renameTagAction: formAction(renameTagAction),
   removeTagAction: formAction(removeTagAction),
+  createSeriesAction: formAction(createSeriesAction),
+  updateSeriesAction: formAction(updateSeriesAction),
+  deleteSeriesAction: formAction(deleteSeriesAction),
   updateSiteSettingsAction: formAction(updateSiteSettingsAction),
 }
