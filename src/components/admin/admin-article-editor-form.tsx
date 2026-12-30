@@ -105,6 +105,7 @@ function AdminArticleEditorForm({
   recoveredDraftRef.current = recoveredDraft
   const submittedSnapshotRef = React.useRef<typeof values | null>(null)
   const submittedIntentRef = React.useRef<"draft" | "publish">(defaultIntent)
+  const preservePropDraftRef = React.useRef(false)
 
   const propStorageKey = React.useMemo(
     () => getEditorDraftStorageKey(mode, values.slug),
@@ -258,6 +259,10 @@ function AdminArticleEditorForm({
         : storageKey
 
       if (createdSlug) {
+        if (hasPendingRecovery) {
+          preservePropDraftRef.current = true
+          setRecoveredDraft(null)
+        }
         setActiveMode("edit")
         setActiveAction(updateArticleAction)
         setActiveSlug(createdSlug)
@@ -268,7 +273,7 @@ function AdminArticleEditorForm({
       setActiveStatusLabel(
         submittedIntentRef.current === "publish" ? "已发布" : "草稿"
       )
-      if (!hasPendingRecovery) {
+      if (!hasPendingRecovery || createdSlug) {
         const stored = writeLocalArticleDraft(
           nextStorageKey,
           nextLatest,
@@ -289,7 +294,7 @@ function AdminArticleEditorForm({
     submittedRef.current = true
     if (!hasPendingRecovery) {
       clearLocalArticleDraft(storageKey)
-      if (propStorageKey !== storageKey) {
+      if (propStorageKey !== storageKey && !preservePropDraftRef.current) {
         clearLocalArticleDraft(propStorageKey)
       }
       setAutosavedAt(null)
@@ -424,8 +429,12 @@ function AdminArticleEditorForm({
                 type="button"
                 size="sm"
                 onClick={() => {
-                  setDraft(recoveredDraft.values)
-                  if (!canUseVisualEditor(recoveredDraft.values.content)) {
+                  const restored =
+                    activeMode === "edit"
+                      ? { ...recoveredDraft.values, slug: activeSlug }
+                      : recoveredDraft.values
+                  setDraft(restored)
+                  if (!canUseVisualEditor(restored.content)) {
                     setActiveEditorView("source")
                   }
                   setAutosavedAt(recoveredDraft.savedAt)

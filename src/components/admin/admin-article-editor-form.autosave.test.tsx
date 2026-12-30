@@ -320,6 +320,79 @@ describe("AdminArticleEditorForm autosave & recovery safety", () => {
     expect(secondFormData.get("intent")).toBe("draft")
   })
 
+  it("hides stale create-mode recovery banner on create->edit transition without deleting the older new-draft entry", async () => {
+    let resolveCreateRpc!: (value: { data: { redirectTo: string } }) => void
+    runClientFormActionMock
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveCreateRpc = resolve
+          })
+      )
+      .mockResolvedValueOnce({
+        data: { redirectTo: "/admin/articles/My-Post/edit?saved=1" },
+      })
+
+    const createKey = getEditorDraftStorageKey("create", "")
+    writeLocalArticleDraft(
+      createKey,
+      { ...baseValues, slug: "older-post", title: "Older Unfinished Draft" },
+      { ...baseValues, slug: "" }
+    )
+
+    render(
+      <AdminArticleEditorForm
+        mode="create"
+        action="/forms?_action=createArticleAction"
+        statusLabel="新建"
+        values={{ ...baseValues, slug: "" }}
+      />
+    )
+
+    // Leave recovery banner unresolved, fill in a new article and submit
+    expect(screen.getByText(/发现未提交的本地暂存草稿/)).toBeTruthy()
+    fireEvent.change(screen.getByLabelText("Slug"), {
+      target: { value: "My-Post" },
+    })
+    fireEvent.change(screen.getByLabelText("标题"), {
+      target: { value: "New Article" },
+    })
+    fireEvent.submit(screen.getByLabelText("标题").closest("form")!)
+
+    // Keep editing while create request is in-flight
+    fireEvent.change(screen.getByLabelText("标题"), {
+      target: { value: "New Article Edited In Flight" },
+    })
+
+    await act(async () => {
+      resolveCreateRpc({
+        data: { redirectTo: "/admin/articles/My-Post/edit?created=1" },
+      })
+      await Promise.resolve()
+    })
+
+    // Create-scoped recovery banner is dismissed so it cannot clobber My-Post's slug,
+    // while the older new-draft entry remains untouched in localStorage for future /new visits.
+    expect(screen.queryByText(/发现未提交的本地暂存草稿/)).toBeNull()
+    const preservedCreateDraft = window.localStorage.getItem(createKey)
+    expect(preservedCreateDraft).not.toBeNull()
+    expect(JSON.parse(preservedCreateDraft!).values.slug).toBe("older-post")
+
+    // Saving again updates My-Post and STILL preserves the untouched older create draft
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "s", ctrlKey: true })
+      await Promise.resolve()
+    })
+    expect(runClientFormActionMock).toHaveBeenCalledTimes(2)
+    expect(runClientFormActionMock.mock.calls[1][0]).toBe(
+      "/forms?_action=updateArticleAction"
+    )
+    expect(
+      (runClientFormActionMock.mock.calls[1][1] as FormData).get("slug")
+    ).toBe("My-Post")
+    expect(window.localStorage.getItem(createKey)).not.toBeNull()
+  })
+
   it("mounts safely when accessing window.localStorage throws SecurityError", () => {
     const descriptor = Object.getOwnPropertyDescriptor(window, "localStorage")
     Object.defineProperty(window, "localStorage", {
