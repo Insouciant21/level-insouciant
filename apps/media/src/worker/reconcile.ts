@@ -481,18 +481,20 @@ export async function reconcileStaleUploadSessions(
 
     const { results: gcCandidates } = await env.DB.prepare(
       `SELECT * FROM media_objects
-       WHERE (gc_state = 'LIVE'
-              AND unreferenced_at IS NOT NULL
-              AND unreferenced_at <= ?
-              AND NOT EXISTS (
-                SELECT 1 FROM pool_assets p
-                WHERE p.object_id = media_objects.id AND p.status IN ('ACTIVE', 'TRASHED')
-              ))
-          OR (gc_state = 'PURGING' AND (
-                (purge_lease_expires_at IS NOT NULL AND purge_lease_expires_at <= ?)
-                OR (purge_lease_expires_at IS NULL AND updated_at < ?)
-              ))
-          OR (gc_state = 'PURGE_FAILED' AND updated_at < ?)
+       WHERE NOT EXISTS (
+         SELECT 1 FROM pool_assets p
+         WHERE p.object_id = media_objects.id AND p.status IN ('ACTIVE', 'TRASHED')
+       )
+       AND (
+         (gc_state = 'LIVE'
+          AND unreferenced_at IS NOT NULL
+          AND unreferenced_at <= ?)
+         OR (gc_state = 'PURGING' AND (
+               (purge_lease_expires_at IS NOT NULL AND purge_lease_expires_at <= ?)
+               OR (purge_lease_expires_at IS NULL AND updated_at < ?)
+             ))
+         OR (gc_state = 'PURGE_FAILED' AND updated_at < ?)
+       )
        ORDER BY COALESCE(unreferenced_at, updated_at) ASC, id ASC
        LIMIT 25`
     )
@@ -511,14 +513,14 @@ export async function reconcileStaleUploadSessions(
           `UPDATE media_objects
            SET gc_state = 'PURGING', claim_token = ?, purge_lease_expires_at = ?, updated_at = ?
            WHERE id = ?
+             AND NOT EXISTS (
+               SELECT 1 FROM pool_assets p
+               WHERE p.object_id = media_objects.id AND p.status IN ('ACTIVE', 'TRASHED')
+             )
              AND (
                (gc_state = 'LIVE'
                 AND unreferenced_at IS NOT NULL
-                AND unreferenced_at <= ?
-                AND NOT EXISTS (
-                  SELECT 1 FROM pool_assets p
-                  WHERE p.object_id = media_objects.id AND p.status IN ('ACTIVE', 'TRASHED')
-                ))
+                AND unreferenced_at <= ?)
                OR gc_state = 'PURGE_FAILED'
                OR (gc_state = 'PURGING' AND (purge_lease_expires_at IS NULL OR purge_lease_expires_at <= ?))
              )`
@@ -554,7 +556,13 @@ export async function reconcileStaleUploadSessions(
         const finalizeRes = await env.DB.prepare(
           `UPDATE media_objects
            SET gc_state = 'PURGED', purged_at = ?, claim_token = NULL, purge_lease_expires_at = NULL, updated_at = ?
-           WHERE id = ? AND claim_token = ? AND gc_state = 'PURGING'`
+           WHERE id = ?
+             AND claim_token = ?
+             AND gc_state = 'PURGING'
+             AND NOT EXISTS (
+               SELECT 1 FROM pool_assets p
+               WHERE p.object_id = media_objects.id AND p.status IN ('ACTIVE', 'TRASHED')
+             )`
         )
           .bind(nowIso, nowIso, obj.id, claimToken)
           .run()

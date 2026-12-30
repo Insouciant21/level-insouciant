@@ -20,7 +20,10 @@ import {
   sha256Hex,
   sha256HexBytes,
 } from "../src/worker/crypto"
-import { saveBufferedImageWithSession } from "../src/worker/asset-service"
+import {
+  commitUploadedAssetAtomically,
+  saveBufferedImageWithSession,
+} from "../src/worker/asset-service"
 import { reconcileStaleUploadSessions } from "../src/worker/reconcile"
 import {
   streamValidatedImageToR2,
@@ -463,8 +466,8 @@ describe("media worker core", () => {
     )
     expect(staleUnlink.status).toBe(409)
 
-    // Legacy /purge endpoint is removed (404)
-    const oldPurge = await SELF.fetch(
+    // Transitional /purge compatibility alias delegates to pool unlink (no direct R2 purge) and enforces expectedVersion
+    const staleCompatPurge = await SELF.fetch(
       `https://media.test/api/v1/assets/${asset.id}/purge`,
       {
         method: "POST",
@@ -472,10 +475,10 @@ describe("media worker core", () => {
           Authorization: `Bearer ${blog.secret}`,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ expectedVersion: 5 }),
+        body: JSON.stringify({ expectedVersion: 4 }),
       }
     )
-    expect(oldPurge.status).toBe(404)
+    expect(staleCompatPurge.status).toBe(409)
 
     // Unlink with matching version 5 -> REMOVED; R2 object stays alive until background GC grace window passes
     const unlinkOk = await SELF.fetch(
@@ -2244,5 +2247,169 @@ describe("media worker core", () => {
       .first<{ gc_state: string; purged_at: string | null }>()
     expect(objState?.gc_state).toBe("PURGED")
     expect(objState?.purged_at).not.toBeNull()
+  })
+
+  it("handles re-upload after last unlink, GC fail-closed when active ref exists on PURGE_FAILED, and GC-vs-dedup fallback", async () => {
+    const blog = await seedToken("blog", MEDIA_TOKEN_PRESETS.blog, {
+      pool: "blog",
+    })
+    const bytes = makePngBytes(200)
+    const hash = await sha256HexBytes(bytes)
+
+    // 1. Upload -> trash -> unlink (now 0 refs, unreferenced_at stamped, waiting for GC)
+    const form1 = new FormData()
+    form1.set("file", new File([bytes], "first-life.png", { type: "image/png" }))
+    const up1 = await SELF.fetch("https://media.test/api/v1/assets", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${blog.secret}` },
+      body: form1,
+    })
+    expect(up1.status).toBe(201)
+    const { data: asset1 } = (await up1.json()) as { data: MediaAssetDto }
+
+    await SELF.fetch(`https://media.test/api/v1/assets/${asset1.id}/trash`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${blog.secret}` },
+    })
+    const compatPurge = await SELF.fetch(
+      `https://media.test/api/v1/assets/${asset1.id}/purge`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${blog.secret}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ expectedVersion: 2 }),
+      }
+    )
+    expect(compatPurge.status).toBe(200)
+    expect(await compatPurge.json()).toEqual({
+      assetId: asset1.id,
+      status: "DELETED",
+      cachePurged: null,
+    })
+
+    // Immediately re-upload identical bytes BEFORE GC runs -> must succeed cleanly with a fresh object
+    const form2 = new FormData()
+    form2.set("file", new File([bytes], "second-life.png", { type: "image/png" }))
+    const up2 = await SELF.fetch("https://media.test/api/v1/assets", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${blog.secret}` },
+      body: form2,
+    })
+    expect(up2.status).toBe(201)
+    const { data: asset2 } = (await up2.json()) as { data: MediaAssetDto }
+    expect(asset2.id).not.toBe(asset1.id)
+    expect(asset2.objectKey).not.toBe(asset1.objectKey)
+
+    // GC removes ONLY the old unreferenced object; the newly uploaded object remains intact
+    const gcRes = await reconcileStaleUploadSessions(
+      env,
+      new Date(Date.now() + 10 * 60_000)
+    )
+    expect(gcRes.purged).toBe(1)
+    expect(await env.BUCKET.head(asset1.objectKey)).toBeNull()
+    expect(await env.BUCKET.head(asset2.objectKey)).not.toBeNull()
+
+    // 2. Fail-closed GC retry: a PURGE_FAILED or expired PURGING object with an ACTIVE ref is NEVER deleted by GC
+    const guardedKey = "images/2026/12/guarded-active.png"
+    await env.BUCKET.put(guardedKey, bytes)
+    const staleIso = new Date(Date.now() - 30 * 60_000).toISOString()
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO media_objects (
+          id, object_key, public_url, mime_type, size_bytes, gc_state, unreferenced_at, created_at, updated_at
+        ) VALUES ('obj-guarded', ?, 'https://pic-staging.moeblue.top/images/2026/12/guarded-active.png', 'image/png', ?, 'PURGE_FAILED', ?, ?, ?)`
+      ).bind(guardedKey, bytes.byteLength, staleIso, staleIso, staleIso),
+      env.DB.prepare(
+        `INSERT INTO pool_assets (
+          object_id, pool, display_name, original_filename, search_text,
+          status, version, created_by, created_at, updated_at
+        ) VALUES ('obj-guarded', 'blog', 'guarded.png', 'guarded.png', 'guarded.png', 'ACTIVE', 1, ?, ?, ?)`
+      ).bind(blog.id, staleIso, staleIso),
+    ])
+
+    const guardedGc = await reconcileStaleUploadSessions(
+      env,
+      new Date(Date.now() + 60 * 60_000)
+    )
+    expect(guardedGc.purged).toBe(0)
+    expect(await env.BUCKET.head(guardedKey)).not.toBeNull()
+
+    // 3. Concurrent GC-vs-dedup fallback: if a candidate object is concurrently claimed as PURGING
+    //    between dedup lookup and batch commit, commitUploadedAssetAtomically falls back to creating the temp object
+    const raceTempKey = "images/2026/12/gc-race-temp.png"
+    await env.BUCKET.put(raceTempKey, bytes)
+    const nowIso = new Date().toISOString()
+    const expIso = new Date(Date.now() + 5 * 60_000).toISOString()
+    await env.DB.prepare(
+      `INSERT INTO upload_sessions (
+        id, token_digest, asset_id, pool, object_key, original_filename,
+        display_name, mime_type, expected_size, created_by,
+        status, expires_at, created_at, updated_at
+      ) VALUES ('sess-gc-race', 'd-gcr', 'asset-gc-race', 'picgo', ?, 'race.png', 'race.png', 'image/png', ?, 'tok-p', 'UPLOADING', ?, ?, ?)`
+    )
+      .bind(raceTempKey, bytes.byteLength, expIso, nowIso, nowIso)
+      .run()
+
+    // Intercept the first batch call after candidate lookup to simulate GC claiming asset2 as PURGING
+    let racedOnce = false
+    const origBatch = env.DB.batch.bind(env.DB)
+    const racingDb = new Proxy(env.DB, {
+      get(target, prop, receiver) {
+        if (prop === "batch") {
+          return async (stmts: D1PreparedStatement[]) => {
+            if (!racedOnce) {
+              racedOnce = true
+              await target
+                .prepare(
+                  `UPDATE media_objects SET gc_state = 'PURGING' WHERE id = ?`
+                )
+                .bind(asset2.id)
+                .run()
+            }
+            return origBatch(stmts)
+          }
+        }
+        const value = Reflect.get(target, prop, receiver)
+        return typeof value === "function" ? value.bind(target) : value
+      },
+    }) as D1Database
+
+    const commitRes = await commitUploadedAssetAtomically(
+      { ...env, DB: racingDb },
+      {
+        sessionId: "sess-gc-race",
+        pool: "picgo",
+        tempObjectKey: raceTempKey,
+        asset: {
+          id: "asset-gc-race",
+          pool: "picgo",
+          displayName: "race.png",
+          objectKey: raceTempKey,
+          publicUrl: `https://pic-staging.moeblue.top/${raceTempKey}`,
+          originalFilename: "race.png",
+          mimeType: "image/png",
+          sizeBytes: bytes.byteLength,
+          sha256: hash,
+          etag: "etag-race",
+          status: "ACTIVE",
+          version: 1,
+          createdBy: "tok-p",
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          trashedAt: null,
+          deletedAt: null,
+        },
+        sha256: hash,
+        searchText: "race.png",
+        completedAt: nowIso,
+      }
+    )
+    expect(commitRes.outcome).toBe("created")
+    expect(commitRes.outcome === "created" && commitRes.asset.id).toBe(
+      "asset-gc-race"
+    )
+    expect(await env.BUCKET.head(raceTempKey)).not.toBeNull()
   })
 })

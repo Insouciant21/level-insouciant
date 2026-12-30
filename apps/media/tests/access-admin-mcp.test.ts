@@ -513,6 +513,26 @@ describe("Admin API, Dynamic Pools & Token Lifecycle", () => {
       error: "MEDIA_POOL_EXTERNALLY_MANAGED",
     })
 
+    // Transitional legacy /admin-api/assets/:id/purge also blocks external pool (`blog`)
+    const blogCompatPurge = await adminApp.fetch(
+      new Request(
+        `https://media.test/admin-api/assets/${sharedAsset.id}/purge`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: "https://media.test",
+          },
+          body: JSON.stringify({ pool: "blog", expectedVersion: 1 }),
+        }
+      ),
+      env
+    )
+    expect(blogCompatPurge.status).toBe(403)
+    expect(await blogCompatPurge.json()).toEqual({
+      error: "MEDIA_POOL_EXTERNALLY_MANAGED",
+    })
+
     // Admin-managed pool (`wiki`) supports trash + unlink directly from Admin API without touching `blog`
     const wikiAdminTrash = await adminApp.fetch(
       new Request(

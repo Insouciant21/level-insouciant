@@ -1877,11 +1877,11 @@ async function tryBufferedDedupInDb(
   }
 
   if (candidate.pool_status === "ACTIVE") {
-    const row = await getPoolAssetRowOrNull(
-      env,
-      input.pool,
-      candidate.object_id
+    const row = await env.DB.prepare(
+      `${POOL_ASSET_SELECT} WHERE p.object_id = ? AND p.pool = ? AND p.status = 'ACTIVE' AND o.gc_state = 'LIVE'`
     )
+      .bind(candidate.object_id, input.pool)
+      .first<PoolAssetJoinRow>()
     return row ? toPoolAssetDto(row) : null
   }
 

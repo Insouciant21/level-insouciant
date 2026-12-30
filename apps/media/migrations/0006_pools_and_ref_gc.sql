@@ -101,6 +101,8 @@ CREATE INDEX IF NOT EXISTS idx_pool_assets_object_status
   ON pool_assets (object_id, status);
 
 -- Backfill physical objects from legacy assets table, preserving IDs and public URLs.
+-- Fail-closed for legacy PURGE_FAILED rows: keep them LIVE with a TRASHED holding reference
+-- so GC never deletes an R2 blob while external callers (e.g. Blog) have not finished cleanup.
 INSERT INTO media_objects (
   id, object_key, public_url, mime_type, size_bytes, width, height, sha256, etag,
   gc_state, unreferenced_at, claim_token, purge_lease_expires_at,
@@ -119,18 +121,17 @@ SELECT
   CASE status
     WHEN 'DELETED' THEN 'PURGED'
     WHEN 'PURGING' THEN 'PURGING'
-    WHEN 'PURGE_FAILED' THEN 'PURGE_FAILED'
     ELSE 'LIVE'
   END,
   CASE
-    WHEN status IN ('ACTIVE', 'TRASHED', 'DELETED', 'PURGING', 'PURGE_FAILED') THEN NULL
+    WHEN status IN ('ACTIVE', 'TRASHED', 'PURGE_FAILED', 'DELETED', 'PURGING') THEN NULL
     ELSE updated_at
   END,
-  claim_token,
-  purge_lease_expires_at,
+  CASE WHEN status = 'PURGING' THEN claim_token ELSE NULL END,
+  CASE WHEN status = 'PURGING' THEN purge_lease_expires_at ELSE NULL END,
   created_at,
   updated_at,
-  deleted_at
+  CASE WHEN status = 'DELETED' THEN deleted_at ELSE NULL END
 FROM assets;
 
 -- Backfill per-pool references from legacy assets table.
@@ -151,28 +152,81 @@ SELECT
   a.original_filename,
   a.search_text,
   CASE
-    WHEN a.status IN ('ACTIVE', 'TRASHED') THEN a.status
+    WHEN a.status = 'ACTIVE' THEN 'ACTIVE'
+    WHEN a.status IN ('TRASHED', 'PURGE_FAILED') THEN 'TRASHED'
     ELSE 'REMOVED'
   END,
-  a.version,
+  CASE
+    WHEN a.status = 'PURGING' THEN a.version + 1
+    ELSE a.version
+  END,
   a.created_by,
   a.created_at,
   a.updated_at,
-  a.trashed_at,
   CASE
-    WHEN a.status IN ('ACTIVE', 'TRASHED') THEN NULL
+    WHEN a.status IN ('TRASHED', 'PURGE_FAILED') THEN COALESCE(a.trashed_at, a.updated_at)
+    ELSE a.trashed_at
+  END,
+  CASE
+    WHEN a.status IN ('ACTIVE', 'TRASHED', 'PURGE_FAILED') THEN NULL
     ELSE COALESCE(a.deleted_at, a.updated_at)
   END
 FROM assets a;
 
--- Scope asset_events by pool.
+-- Scope asset_events by pool deterministically (matching pool_assets backfill rules even for orphaned events).
 ALTER TABLE asset_events ADD COLUMN pool TEXT NOT NULL DEFAULT 'default';
 
 UPDATE asset_events
 SET pool = COALESCE(
   (SELECT p.pool FROM pool_assets p WHERE p.object_id = asset_events.asset_id LIMIT 1),
-  'default'
+  (
+    SELECT t.pool
+    FROM api_tokens t
+    WHERE json_valid(asset_events.payload)
+      AND t.id = json_extract(asset_events.payload, '$.createdBy')
+  ),
+  CASE
+    WHEN json_valid(asset_events.payload)
+      AND json_extract(asset_events.payload, '$.createdBy') IS NULL
+      THEN 'blog'
+    ELSE 'default'
+  END
 );
+
+-- Emit an UNLINKED event for any legacy in-flight PURGING rows whose pool reference was marked REMOVED
+-- so incremental consumers (e.g. Blog) observe the terminal transition before GC finishes R2 deletion.
+INSERT INTO asset_events (pool, asset_id, asset_version, event_type, payload, created_at)
+SELECT
+  p.pool,
+  p.object_id,
+  p.version,
+  'UNLINKED',
+  json_object(
+    'id', p.object_id,
+    'pool', p.pool,
+    'displayName', p.display_name,
+    'objectKey', o.object_key,
+    'publicUrl', o.public_url,
+    'originalFilename', p.original_filename,
+    'mimeType', o.mime_type,
+    'sizeBytes', o.size_bytes,
+    'width', o.width,
+    'height', o.height,
+    'sha256', o.sha256,
+    'etag', o.etag,
+    'status', 'REMOVED',
+    'version', p.version,
+    'createdBy', p.created_by,
+    'createdAt', p.created_at,
+    'updatedAt', p.updated_at,
+    'trashedAt', p.trashed_at,
+    'deletedAt', p.removed_at
+  ),
+  p.updated_at
+FROM assets a
+INNER JOIN pool_assets p ON p.object_id = a.id
+INNER JOIN media_objects o ON o.id = a.id
+WHERE a.status = 'PURGING';
 
 CREATE INDEX IF NOT EXISTS idx_asset_events_pool_seq
   ON asset_events (pool, seq);

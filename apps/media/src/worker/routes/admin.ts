@@ -648,6 +648,45 @@ export function createAdminRoutes(
     }
   })
 
+  // Transitional compatibility alias until PR 3 updates Media Studio web UI to `/admin-api/pools/:pool/assets/:id/unlink`.
+  // Strictly enforces admin-managed pool check and delegates to per-pool unlink (never directly purges R2).
+  router.post("/admin-api/assets/:id/purge", async (c) => {
+    const id = c.req.param("id") ?? ""
+    let rawBody: unknown
+    try {
+      rawBody = await c.req.json()
+    } catch {
+      return c.json({ error: "MEDIA_ASSET_VERSION_CONFLICT" }, 400)
+    }
+    if (
+      !isPlainObject(rawBody) ||
+      typeof rawBody.expectedVersion !== "number"
+    ) {
+      return c.json({ error: "MEDIA_ASSET_VERSION_CONFLICT" }, 400)
+    }
+    const rawPool =
+      typeof rawBody.pool === "string" && rawBody.pool.trim()
+        ? rawBody.pool
+        : c.req.query("pool")?.trim() || DEFAULT_POOL
+
+    try {
+      const pool = await assertAdminManagedPool(c.env, rawPool)
+      const result = await unlinkAssetInDb(
+        c.env,
+        pool.name,
+        id,
+        rawBody.expectedVersion
+      )
+      return c.json({
+        assetId: result.assetId,
+        status: "DELETED" as const,
+        cachePurged: null,
+      })
+    } catch (error) {
+      return handleError(c, error)
+    }
+  })
+
   router.get("/admin-api/tokens", async (c) => {
     const poolParam = c.req.query("pool")?.trim().toLowerCase()
     if (poolParam) {
