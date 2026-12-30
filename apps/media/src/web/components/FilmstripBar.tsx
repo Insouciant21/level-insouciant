@@ -11,12 +11,14 @@ import {
 export function FilmstripBar({
   items,
   selectedKey,
+  isGlobalObjectView = false,
   delivery,
   onSelect,
   onOpenLightbox,
 }: {
   items: MediaAssetDto[]
   selectedKey: string | null
+  isGlobalObjectView?: boolean
   delivery?: DeliveryConfig
   onSelect: (asset: MediaAssetDto) => void
   onOpenLightbox: (asset: MediaAssetDto) => void
@@ -24,7 +26,9 @@ export function FilmstripBar({
   const activeRef = useRef<HTMLButtonElement | null>(null)
 
   const selectedIndex = selectedKey
-    ? items.findIndex((item) => getAssetSelectionKey(item) === selectedKey)
+    ? items.findIndex(
+        (item) => getAssetSelectionKey(item, isGlobalObjectView) === selectedKey
+      )
     : -1
   const currentAsset =
     selectedIndex >= 0 ? items[selectedIndex] : (items[0] ?? null)
@@ -74,7 +78,7 @@ export function FilmstripBar({
 
       <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto px-1 py-0.5">
         {items.map((asset) => {
-          const itemKey = getAssetSelectionKey(asset)
+          const itemKey = getAssetSelectionKey(asset, isGlobalObjectView)
           const isSelected = itemKey === selectedKey
           return (
             <button

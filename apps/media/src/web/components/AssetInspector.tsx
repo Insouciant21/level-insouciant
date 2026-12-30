@@ -54,6 +54,7 @@ const BACKDROP_OPTIONS: Array<{
 export type AssetInspectorBodyProps = {
   asset: MediaAssetDto | null
   mode: "library" | "trash"
+  isGlobalObjectView?: boolean
   refreshNonce?: number
   delivery?: DeliveryConfig
   copyPreset?: CopyPresetState
@@ -95,6 +96,7 @@ function toPoolAssetView(
 function AssetInspectorDetail({
   asset,
   mode,
+  isGlobalObjectView = false,
   refreshNonce = 0,
   delivery,
   copyPreset,
@@ -189,8 +191,8 @@ function AssetInspectorDetail({
   }, [asset.id, asset.publicUrl, previewIsOriginal, serverDims?.w, serverDims?.h])
 
   const displayDims = serverDims ?? (previewIsOriginal ? naturalDims : null)
-  const hasExplicitPool = Boolean(asset.pool)
-  const isExternalPool = asset.poolManagedBy === "external"
+  const hasExplicitPool = !isGlobalObjectView && Boolean(asset.pool)
+  const isExternalPool = hasExplicitPool && asset.poolManagedBy === "external"
   const canMutatePoolEntry = hasExplicitPool && !isExternalPool
   const poolRefs = loadedRefs ?? asset.poolRefs ?? []
   const totalRefCount =
@@ -434,14 +436,14 @@ function AssetInspectorDetail({
           <div className="mt-2 space-y-1.5">
             {poolRefs.length === 0 ? (
               <div className="rounded-xl border border-border bg-surface-subtle/60 px-3 py-2 text-[11px] text-muted">
-                {asset.pool
+                {hasExplicitPool
                   ? `当前池：${asset.poolDisplayName ?? asset.pool}`
                   : "暂无活跃或回收站池引用（等待后台 GC 回收）"}
               </div>
             ) : (
               poolRefs.map((ref) => {
                 const refExternal = ref.poolManagedBy === "external"
-                const isCurrent = asset.pool === ref.pool
+                const isCurrent = hasExplicitPool && asset.pool === ref.pool
                 const refAssetView = toPoolAssetView(asset, ref, totalRefCount)
 
                 return (
@@ -497,7 +499,7 @@ function AssetInspectorDetail({
                     ) : null}
 
                     {/* In All-Objects view, expose per-pool actions for admin-managed refs */}
-                    {!hasExplicitPool && !refExternal ? (
+                    {isGlobalObjectView && !refExternal ? (
                       <div className="mt-2 flex items-center gap-1.5">
                         {ref.status === "ACTIVE" ? (
                           <button
@@ -719,7 +721,11 @@ function AssetInspectorDetail({
 
       {/* Footer lifecycle actions */}
       <div className="border-t border-border bg-surface-subtle/50 p-3.5">
-        {isExternalPool ? (
+        {isGlobalObjectView ? (
+          <p className="text-center text-[11px] leading-relaxed text-muted">
+            全部原图视图按 R2 物理对象去重展示；请在上方各池引用列表执行单池操作，或点击进入对应资产池。
+          </p>
+        ) : isExternalPool ? (
           <div className="flex items-center gap-2 rounded-lg border border-warning/30 bg-warning-soft px-3 py-2 text-[11px] leading-relaxed text-warning">
             <Lock className="size-3.5 shrink-0" />
             <span>
@@ -728,7 +734,7 @@ function AssetInspectorDetail({
           </div>
         ) : !hasExplicitPool ? (
           <p className="text-center text-[11px] leading-relaxed text-muted">
-            全部原图视图按 R2 物理对象去重展示；请在上方各池引用列表执行单池操作，或点击进入对应资产池。
+            未关联具体资产池，请在上方各池引用列表进入对应资产池。
           </p>
         ) : mode === "library" ? (
           <button
@@ -814,7 +820,7 @@ export function AssetInspectorBody(props: AssetInspectorBodyProps) {
 
   return (
     <AssetInspectorDetail
-      key={getAssetSelectionKey(asset)}
+      key={`${props.isGlobalObjectView ? "global" : "pool"}:${getAssetSelectionKey(asset, Boolean(props.isGlobalObjectView))}`}
       {...props}
       asset={asset}
     />

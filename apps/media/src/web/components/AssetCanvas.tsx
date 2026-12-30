@@ -224,6 +224,7 @@ export function AssetCanvas({
   items,
   selectedKey,
   checkedKeys,
+  isGlobalObjectView = false,
   allowTrash = true,
   showPoolBadge = false,
   viewMode,
@@ -240,6 +241,7 @@ export function AssetCanvas({
   items: MediaAssetDto[]
   selectedKey: string | null
   checkedKeys?: ReadonlySet<string>
+  isGlobalObjectView?: boolean
   allowTrash?: boolean
   showPoolBadge?: boolean
   viewMode: ViewMode
@@ -295,7 +297,7 @@ export function AssetCanvas({
 
         <div className="divide-y divide-border">
           {items.map((asset, index) => {
-            const itemKey = getAssetSelectionKey(asset)
+            const itemKey = getAssetSelectionKey(asset, isGlobalObjectView)
             const selected = itemKey === selectedKey
             const checked = checkedKeys?.has(itemKey) ?? false
             const copiedDefault = copiedKey === `${itemKey}:${defaultCopyLabel}`
@@ -463,7 +465,7 @@ export function AssetCanvas({
   return (
     <div className={`grid ${gridClass}`}>
       {items.map((asset, index) => {
-        const itemKey = getAssetSelectionKey(asset)
+        const itemKey = getAssetSelectionKey(asset, isGlobalObjectView)
         const selected = itemKey === selectedKey
         const checked = checkedKeys?.has(itemKey) ?? false
         const copiedDefault = copiedKey === `${itemKey}:${defaultCopyLabel}`

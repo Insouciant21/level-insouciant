@@ -585,14 +585,16 @@ function StudioApp() {
   const visibleTotal = viewMatchesLoaded ? total : 0
   const visibleTotalPages = viewMatchesLoaded ? totalPages : 1
 
+  const isGlobalObjectView = tab === "library" && activePool === null
+
   const selectableVisibleKeys = useMemo(() => {
     if (isExternalPool) return new Set<string>()
     return new Set(
       visibleItems
         .filter((item) => tab !== "trash" || item.poolManagedBy !== "external")
-        .map((item) => getAssetSelectionKey(item))
+        .map((item) => getAssetSelectionKey(item, isGlobalObjectView))
     )
-  }, [isExternalPool, tab, visibleItems])
+  }, [isExternalPool, isGlobalObjectView, tab, visibleItems])
 
   const effectiveCheckedKeys = useMemo(() => {
     if (checkedKeys.size === 0) return checkedKeys
@@ -624,15 +626,16 @@ function StudioApp() {
     () =>
       selectedKey
         ? (visibleItems.find(
-            (item) => getAssetSelectionKey(item) === selectedKey
+            (item) =>
+              getAssetSelectionKey(item, isGlobalObjectView) === selectedKey
           ) ?? null)
         : null,
-    [selectedKey, visibleItems]
+    [isGlobalObjectView, selectedKey, visibleItems]
   )
   const selectedAsset =
     selectedFromList ??
     (pinnedAsset &&
-    getAssetSelectionKey(pinnedAsset) === selectedKey &&
+    getAssetSelectionKey(pinnedAsset, isGlobalObjectView) === selectedKey &&
     tab === "library"
       ? pinnedAsset
       : null)
@@ -641,12 +644,12 @@ function StudioApp() {
     if (
       selectedFromList &&
       pinnedAsset &&
-      getAssetSelectionKey(selectedFromList) ===
-        getAssetSelectionKey(pinnedAsset)
+      getAssetSelectionKey(selectedFromList, isGlobalObjectView) ===
+        getAssetSelectionKey(pinnedAsset, isGlobalObjectView)
     ) {
       setPinnedAsset(null)
     }
-  }, [pinnedAsset, selectedFromList])
+  }, [isGlobalObjectView, pinnedAsset, selectedFromList])
 
   useEffect(() => {
     if (selectedKey && viewMatchesLoaded && !selectedAsset) {
@@ -947,7 +950,7 @@ function StudioApp() {
     options?: { openInspector?: boolean }
   ) {
     setPinnedAsset(null)
-    setSelectedKey(getAssetSelectionKey(asset))
+    setSelectedKey(getAssetSelectionKey(asset, isGlobalObjectView))
     if (options?.openInspector) {
       if (!isXlUp) {
         setMobileInspectorOpen(true)
@@ -1110,15 +1113,17 @@ function StudioApp() {
     shiftKey: boolean
   ) {
     if (isExternalPool) return
-    const assetKey = getAssetSelectionKey(asset)
+    const assetKey = getAssetSelectionKey(asset, isGlobalObjectView)
     const prevAnchorKey = lastCheckedKeyRef.current
     const anchorIndex = prevAnchorKey
       ? visibleItems.findIndex(
-          (item) => getAssetSelectionKey(item) === prevAnchorKey
+          (item) =>
+            getAssetSelectionKey(item, isGlobalObjectView) === prevAnchorKey
         )
       : -1
     const snapshotItems = visibleItems
     const currentTab = tab
+    const globalViewSnapshot = isGlobalObjectView
 
     lastCheckedKeyRef.current = assetKey
 
@@ -1134,7 +1139,7 @@ function StudioApp() {
           if (currentTab === "trash" && target.poolManagedBy === "external") {
             continue
           }
-          const k = getAssetSelectionKey(target)
+          const k = getAssetSelectionKey(target, globalViewSnapshot)
           if (shouldSelect) next.add(k)
           else next.delete(k)
         }
@@ -1149,7 +1154,7 @@ function StudioApp() {
 
   async function handleBatchCopy() {
     const selectedAssets = visibleItems.filter((item) =>
-      effectiveCheckedKeys.has(getAssetSelectionKey(item))
+      effectiveCheckedKeys.has(getAssetSelectionKey(item, isGlobalObjectView))
     )
     if (selectedAssets.length === 0) return
     const text = selectedAssets
@@ -2170,8 +2175,9 @@ function StudioApp() {
                           items={visibleItems}
                           selectedKey={selectedKey}
                           checkedKeys={effectiveCheckedKeys}
+                          isGlobalObjectView={isGlobalObjectView}
                           allowTrash={allowBatchTrash}
-                          showPoolBadge={activePool === null}
+                          showPoolBadge={isGlobalObjectView}
                           viewMode={viewMode}
                           density={density}
                           delivery={{
@@ -2187,7 +2193,9 @@ function StudioApp() {
                           }
                           onOpenLightbox={(asset) => {
                             setPinnedAsset(null)
-                            setSelectedKey(getAssetSelectionKey(asset))
+                            setSelectedKey(
+                              getAssetSelectionKey(asset, isGlobalObjectView)
+                            )
                             setLightboxId(asset.id)
                           }}
                           onCopySuccess={(label) =>
@@ -2215,6 +2223,7 @@ function StudioApp() {
                           <FilmstripBar
                             items={visibleItems}
                             selectedKey={selectedKey}
+                            isGlobalObjectView={isGlobalObjectView}
                             delivery={{
                               publicBaseUrl: me.publicBaseUrl,
                               imageTransformsEnabled: Boolean(
@@ -2223,11 +2232,15 @@ function StudioApp() {
                             }}
                             onSelect={(asset) => {
                               setPinnedAsset(null)
-                              setSelectedKey(getAssetSelectionKey(asset))
+                              setSelectedKey(
+                                getAssetSelectionKey(asset, isGlobalObjectView)
+                              )
                             }}
                             onOpenLightbox={(asset) => {
                               setPinnedAsset(null)
-                              setSelectedKey(getAssetSelectionKey(asset))
+                              setSelectedKey(
+                                getAssetSelectionKey(asset, isGlobalObjectView)
+                              )
                               setLightboxId(asset.id)
                             }}
                           />
@@ -2335,6 +2348,7 @@ function StudioApp() {
               <AssetInspectorBody
                 asset={selectedAsset}
                 mode={tab === "trash" ? "trash" : "library"}
+                isGlobalObjectView={isGlobalObjectView}
                 refreshNonce={inspectorRefreshNonce}
                 delivery={{
                   publicBaseUrl: me.publicBaseUrl,
@@ -2381,6 +2395,7 @@ function StudioApp() {
           onOpenChange={setMobileInspectorOpen}
           asset={selectedAsset}
           mode={tab === "trash" ? "trash" : "library"}
+          isGlobalObjectView={isGlobalObjectView}
           refreshNonce={inspectorRefreshNonce}
           delivery={{
             publicBaseUrl: me.publicBaseUrl,
@@ -2398,6 +2413,7 @@ function StudioApp() {
             const ok = await handleTrash(asset)
             if (
               ok &&
+              !isGlobalObjectView &&
               selectedKeyRef.current === getAssetSelectionKey(asset)
             ) {
               setMobileInspectorOpen(false)
@@ -2407,6 +2423,7 @@ function StudioApp() {
             const ok = await handleRestore(asset)
             if (
               ok &&
+              !isGlobalObjectView &&
               selectedKeyRef.current === getAssetSelectionKey(asset)
             ) {
               setMobileInspectorOpen(false)
@@ -2443,7 +2460,7 @@ function StudioApp() {
             backdrop={backdrop}
             onBackdropChange={setBackdrop}
             onSelectAsset={(asset) => {
-              setSelectedKey(getAssetSelectionKey(asset))
+              setSelectedKey(getAssetSelectionKey(asset, isGlobalObjectView))
               setLightboxId(asset.id)
             }}
             onClose={() => setLightboxId(null)}
@@ -2584,7 +2601,7 @@ function StudioApp() {
               setMimeFilter("")
               setPage(1)
               setPinnedAsset(asset)
-              setSelectedKey(getAssetSelectionKey(asset))
+              setSelectedKey(getAssetSelectionKey(asset, true))
               if (!isXlUp) setMobileInspectorOpen(true)
               else setShowInspector(true)
             }}

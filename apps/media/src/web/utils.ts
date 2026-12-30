@@ -6,8 +6,10 @@ import {
 } from "@level-insouciant/media-client"
 
 export function getAssetSelectionKey(
-  asset: Pick<MediaAssetDto, "id" | "pool">
+  asset: Pick<MediaAssetDto, "id" | "pool">,
+  isGlobalObjectView = false
 ): string {
+  if (isGlobalObjectView) return asset.id
   return asset.pool ? `${asset.pool}:${asset.id}` : asset.id
 }
 
