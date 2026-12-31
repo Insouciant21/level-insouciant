@@ -15,16 +15,22 @@ import {
 
 export const onRequest = defineMiddleware(async (context, next) => {
   const { request, url } = context
-  const agentRequest =
+  const isJsonPost =
     request.method === "POST" &&
-    url.pathname === "/mcp" &&
     !url.search &&
     request.headers.get("content-type")?.split(";")[0].trim() ===
       "application/json"
+  const agentRequest = isJsonPost && url.pathname === "/mcp"
+  // Server-to-server Bot Gateway callbacks carry an HMAC signature header
+  // instead of browser Origin headers; they are verified in the route handler.
+  const gatewayWebhookRequest =
+    isJsonPost && url.pathname === "/api/bot/gateway"
   if (!["GET", "HEAD", "OPTIONS"].includes(request.method)) {
     const origin = request.headers.get("origin")
+    const missingOriginAllowed =
+      origin === null && (agentRequest || gatewayWebhookRequest)
     if (
-      (origin !== url.origin && !(agentRequest && origin === null)) ||
+      (origin !== url.origin && !missingOriginAllowed) ||
       request.headers.get("sec-fetch-site") === "cross-site"
     ) {
       return new Response("Forbidden origin", { status: 403 })
@@ -39,6 +45,7 @@ export const onRequest = defineMiddleware(async (context, next) => {
           const { action } = getActionContext(context)
           if (
             !agentRequest &&
+            !gatewayWebhookRequest &&
             action?.calledFrom === "form" &&
             url.pathname !== "/forms"
           ) {
