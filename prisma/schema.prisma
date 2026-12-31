@@ -256,3 +256,13 @@ model CommentPushSubscription {
   @@unique([botId, scene, targetId, threadId], map: "CommentPushSubscription_target_key")
   @@index([enabled], map: "CommentPushSubscription_enabled_idx")
 }
+
+model CommentBindCode {
+  id        String    @id @default(cuid())
+  codeHash  String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([expiresAt], map: "CommentBindCode_expiresAt_idx")
+}

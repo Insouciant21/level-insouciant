@@ -5,6 +5,7 @@ import {
 } from "@/lib/action-links"
 import { Check, EyeOff, Trash2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { CommentNotificationPushCard } from "@/components/admin/comment-notification-push-card"
 function formatCommentDate(value: string) {
   return new Intl.DateTimeFormat("zh-CN", {
     timeZone: "Asia/Shanghai",
@@ -23,6 +24,10 @@ function View({ comments }: Awaited<ReturnType<typeof load>>) {
       <div className="flex flex-col gap-2">
         <p className="admin-kicker-accent">Comment Moderation</p>
         <h1 className="admin-title">评论管理</h1>
+      </div>
+
+      <div className="mt-6">
+        <CommentNotificationPushCard />
       </div>
 
       <div className="mt-6 grid gap-4">

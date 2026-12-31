@@ -1,4 +1,8 @@
 import {
+  consumeCommentBindCode,
+  type consumeCommentBindCode as ConsumeFn,
+} from "@/lib/notifications/bind-codes"
+import {
   bindSubscription,
   findSubscription,
   isSubscriptionScene,
@@ -8,18 +12,18 @@ import {
 
 export const BLOG_BOT_MANIFEST = {
   name: "Blog Comment Notifications",
-  description: "博客新评论通知订阅与解绑",
+  description: "博客新评论通知订阅与解绑（需配对码）",
   namespace: "blog",
   commands: [
     {
       name: "bind",
-      description: "将当前会话绑定为博客评论通知接收方",
-      usage: "/blog bind",
+      description: "凭后台配对码将当前会话绑定为博客评论通知接收方",
+      usage: "/blog bind <配对码>",
     },
     {
       name: "unbind",
-      description: "取消当前会话的博客评论通知",
-      usage: "/blog unbind",
+      description: "取消当前会话的博客评论通知（群聊需附带配对码）",
+      usage: "/blog unbind [配对码]",
     },
     {
       name: "status",
@@ -31,9 +35,10 @@ export const BLOG_BOT_MANIFEST = {
 
 export const BLOG_COMMANDS_REPLY_TEXT = [
   "博客评论通知指令：",
-  "• /blog bind — 绑定当前聊天接收新评论通知",
-  "• /blog unbind — 取消当前聊天的通知",
+  "• /blog bind <配对码> — 绑定当前聊天（配对码在博客后台「评论管理」页生成）",
+  "• /blog unbind — 取消当前私聊通知（群聊请用 /blog unbind <配对码>）",
   "• /blog status — 查看当前聊天是否已绑定",
+  "后台入口：https://blog.moeblue.top/admin/comments",
   "支持同时绑定多个私聊或群聊，绑定后立即生效。",
 ].join("\n")
 
@@ -51,6 +56,7 @@ function asString(value: unknown): string {
 
 function resolveCommandAction(envelope: JsonRecord): {
   action: string
+  rawArg: string
 } | null {
   const event = asRecord(envelope.event)
   if (!event) return null
@@ -59,13 +65,18 @@ function resolveCommandAction(envelope: JsonRecord): {
   if (cmd) {
     const cmdName = asString(cmd.name).toLowerCase()
     const matchedRoute = asString(cmd.matchedRoute).toLowerCase()
+    const rawArgsStr = asString(cmd.rawArgs).trim()
+    const argsArr = Array.isArray(cmd.args)
+      ? cmd.args.filter((v): v is string => typeof v === "string")
+      : []
+    const rawArg = rawArgsStr || argsArr.join(" ")
 
-    // Only handle commands routed to this worker's own prefix / explicit alias.
+    // Only handle commands routed to this worker's own prefix (/blog).
     if (matchedRoute === "/blog") {
       if (["bind", "unbind", "status"].includes(cmdName)) {
-        return { action: cmdName }
+        return { action: cmdName, rawArg }
       }
-      return { action: "help" }
+      return { action: "help", rawArg: "" }
     }
     return null
   }
@@ -78,11 +89,13 @@ function resolveCommandAction(envelope: JsonRecord): {
 
   if (cleanHead === "/blog") {
     const rest = rawText.slice(firstToken.length).trim()
-    const sub = rest.split(/\s+/)[0]?.toLowerCase() ?? ""
+    const parts = rest ? rest.split(/\s+/) : []
+    const sub = (parts[0] ?? "").toLowerCase()
+    const restArg = parts.slice(1).join(" ").trim()
     if (["bind", "unbind", "status"].includes(sub)) {
-      return { action: sub }
+      return { action: sub, rawArg: restArg }
     }
-    return { action: "help" }
+    return { action: "help", rawArg: "" }
   }
 
   return null
@@ -136,9 +149,16 @@ function textReply(text: string): GatewayReplyResult {
   }
 }
 
+const DEFAULT_DEPS = {
+  consumeCode: consumeCommentBindCode as typeof ConsumeFn,
+}
+
 export async function handleGatewayEvent(
-  raw: unknown
+  raw: unknown,
+  deps: Partial<typeof DEFAULT_DEPS> = {}
 ): Promise<GatewayReplyResult> {
+  const { consumeCode } = { ...DEFAULT_DEPS, ...deps }
+
   const envelope = asRecord(raw)
   if (!envelope || envelope.version !== 1) {
     return { status: 200, body: { action: "ignore" } }
@@ -158,30 +178,57 @@ export async function handleGatewayEvent(
   }
 
   try {
-    const { target, platform } = extractTargetFromEnvelope(envelope)
+    const { target } = extractTargetFromEnvelope(envelope)
     const sceneLabel =
       target.scene === "c2c"
         ? "当前私聊"
         : target.scene === "group"
           ? "当前群聊"
           : "当前会话"
+    const isDirect = target.scene === "c2c"
 
     if (resolved.action === "bind") {
+      const code = resolved.rawArg.trim()
+      if (!code) {
+        return textReply(
+          `为防止陌生人把群聊绑成通知接收方，绑定需要提供一次性配对码。\n请登录博客后台「评论管理」生成 10 分钟有效的配对码，然后发送：\n/blog bind 配对码\n${"https://blog.moeblue.top/admin/comments"}`
+        )
+      }
+      const consumed = await consumeCode(code)
+      if (!consumed) {
+        return textReply(
+          "配对码无效、已过期或已被使用。请前往后台「评论管理」重新生成配对码后再试。\nhttps://blog.moeblue.top/admin/comments"
+        )
+      }
+
       await bindSubscription(target)
       const lines = [
         `绑定成功：${sceneLabel}已订阅博客新评论通知。`,
         "有新评论时我会主动发消息到这里。",
       ]
-      if (platform === "qq" && target.scene === "c2c") {
-        lines.push(
-          "提示：QQ 官方对主动私聊消息有月度条数配额，超出后当月后续通知可能发送失败；群聊不受此限制。"
-        )
-      }
-      lines.push("取消订阅：/blog unbind")
+      lines.push(
+        isDirect
+          ? "取消订阅：/blog unbind"
+          : "取消订阅（群聊需带配对码）：/blog unbind <配对码>"
+      )
       return textReply(lines.join("\n"))
     }
 
     if (resolved.action === "unbind") {
+      // In group chats, any member could type /blog unbind — require a valid
+      // pairing code to prove blog-owner authorization.
+      if (!isDirect) {
+        const code = resolved.rawArg.trim()
+        if (!code) {
+          return textReply(
+            "群聊解绑需要附带后台生成的一次性配对码（防止群成员误取消群通知）：\n/blog unbind <配对码>"
+          )
+        }
+        const consumed = await consumeCode(code)
+        if (!consumed) {
+          return textReply("配对码无效或已过期，无法解绑。请重新生成后再试。")
+        }
+      }
       const removed = await unbindSubscription(target)
       return textReply(
         removed
@@ -194,8 +241,10 @@ export async function handleGatewayEvent(
     const bound = Boolean(existing?.enabled)
     return textReply(
       bound
-        ? `${sceneLabel}已订阅博客评论通知（正常接收中）。发送 /blog unbind 可取消。`
-        : `${sceneLabel}未订阅博客评论通知。发送 /blog bind 即可绑定。`
+        ? `${sceneLabel}已订阅博客评论通知（正常接收中）。${
+            isDirect ? "发送 /blog unbind 可取消。" : ""
+          }`
+        : `${sceneLabel}未订阅博客评论通知。发送 /blog bind <配对码>（后台评论管理页生成）即可绑定。`
     )
   } catch (error) {
     console.error("[comment-notify] failed to handle gateway command", error)
