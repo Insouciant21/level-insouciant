@@ -103,3 +103,48 @@ export async function listEnabledSubscriptions(): Promise<
       threadId: row.threadId,
     }))
 }
+
+export type SubscriptionListItem = SubscriptionTarget & {
+  id: string
+  label: string | null
+  createdAt: string
+}
+
+export async function listSubscriptionsForAdmin(): Promise<
+  SubscriptionListItem[]
+> {
+  const rows = await prisma.commentPushSubscription.findMany({
+    where: { enabled: true },
+    orderBy: { createdAt: "desc" },
+    select: {
+      id: true,
+      botId: true,
+      scene: true,
+      targetId: true,
+      threadId: true,
+      label: true,
+      createdAt: true,
+    },
+  })
+  return rows
+    .filter((row): row is typeof row & { scene: SubscriptionScene } =>
+      isSubscriptionScene(row.scene)
+    )
+    .map((row) => ({
+      id: row.id,
+      botId: row.botId,
+      scene: row.scene,
+      targetId: row.targetId,
+      threadId: row.threadId,
+      label: row.label,
+      createdAt: row.createdAt.toISOString(),
+    }))
+}
+
+export async function deleteSubscriptionById(id: string): Promise<boolean> {
+  if (!id.trim()) return false
+  const result = await prisma.commentPushSubscription.deleteMany({
+    where: { id: id.trim() },
+  })
+  return result.count > 0
+}
