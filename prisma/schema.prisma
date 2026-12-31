@@ -241,3 +241,18 @@ model MediaSyncState {
   lastSyncedAt DateTime?
   updatedAt    DateTime  @updatedAt
 }
+
+model CommentPushSubscription {
+  id         String   @id @default(cuid())
+  botId      String
+  scene      String
+  targetId   String
+  threadId   Int      @default(0)
+  enabled    Boolean  @default(true)
+  label      String?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@unique([botId, scene, targetId, threadId], map: "CommentPushSubscription_target_key")
+  @@index([enabled], map: "CommentPushSubscription_enabled_idx")
+}

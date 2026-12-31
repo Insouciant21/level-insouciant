@@ -199,4 +199,42 @@ describe("middleware form action handling", () => {
     expect(next).not.toHaveBeenCalled()
     expect(res.status).toBe(400)
   })
+
+  it("allows HMAC-signed Bot Gateway webhook POSTs without Origin and blocks cross-site ones", async () => {
+    const okRes = await callMiddleware(
+      makeContext("http://localhost/api/bot/gateway", {
+        method: "POST",
+        headers: { "content-type": "application/json; charset=utf-8" },
+        body: "{}",
+      }),
+      vi.fn(async () => new Response("ok", { status: 200 }))
+    )
+    expect(okRes.status).toBe(200)
+
+    const crossOrigin = await callMiddleware(
+      makeContext("http://localhost/api/bot/gateway", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: "https://evil.example",
+        },
+        body: "{}",
+      }),
+      vi.fn(async () => new Response("ok"))
+    )
+    expect(crossOrigin.status).toBe(403)
+
+    const secFetchCross = await callMiddleware(
+      makeContext("http://localhost/api/bot/gateway", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "sec-fetch-site": "cross-site",
+        },
+        body: "{}",
+      }),
+      vi.fn(async () => new Response("ok"))
+    )
+    expect(secFetchCross.status).toBe(403)
+  })
 })
